@@ -37,6 +37,15 @@ random 32-byte wrapping key, not the owner key. The public result warns that a
 copy of the wallet directory contains everything needed to unlock it and that
 file-key mode cannot protect against a shell-capable agent using the same OS user.
 
+Neither storage mode protects the wallet from a program running as the same OS
+user. Linux Secret Service and Windows Credential Manager release the wrapping
+secret to any process in the user's session without a prompt, and the macOS
+Keychain item trusts the Node.js binary that created it. An agent that can run
+shell commands as that user can therefore unlock the owner key and sign outside
+the local policy. The policy constrains MCP tool calls only. Give shell access only
+to agents trusted with the wallet's funds, or run them as another OS user or in a
+sandbox. Setup and `wallet policy configure` show this before signing is enabled.
+
 Every load checks the wallet tree's permissions. POSIX paths must belong to the
 current user and have mode `0700` for directories or `0600` for files. Windows
 requires protected owner-only DACLs. Symlinks, junctions/reparse points, hard-linked
@@ -156,7 +165,10 @@ automatic deletion. Contention is bounded and can return `wallet_locked`; retryi
 uses the same wallet. The same root lock now serializes wallet sessions, policy
 updates, backup snapshots and transaction/nonce handling. Sends reconcile pending
 records before allocating a nonce. Emergency disable creates its marker without
-waiting for this lock; sign and relay paths recheck it.
+waiting for this lock; sign and relay paths recheck it. The first wallet session
+that sees the marker, including the `disable` command itself when it can take the
+lock, also saves the authenticated policy as disabled, so deleting the marker does
+not resume signing; only re-enabling with the administration passphrase does.
 
 ## Error codes
 

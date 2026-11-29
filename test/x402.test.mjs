@@ -2880,3 +2880,20 @@ test("RPCs that disagree during a pending payment's receipt search leave other w
   assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
   f.chain.receipt = receipt;
 });
+
+test("an answer that needed no payment reaches the agent only from a listed site", async t => {
+  const answer = async () => ({ status: 200, headers: { "content-type": "application/json" }, body: Buffer.from('{"secret":"page"}'), truncated: false });
+  const listed = await x402Fixture(t);
+  listed.service.http = answer;
+  const shown = await listed.service.x402Requirements({ url: URL_ });
+  assert.equal(shown.payment_required, false); assert.equal(shown.content.text, '{"secret":"page"}');
+  assert.equal((await listed.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() })).content.text, '{"secret":"page"}');
+
+  const open = await x402Fixture(t, { policy: { ...x402Policy, origins: { mode: "any" } } });
+  open.service.http = answer;
+  for (const result of [await open.service.x402Requirements({ url: URL_ }), await open.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() })]) {
+    assert.equal(result.content.text, undefined); assert.equal(result.content.base64, undefined);
+    assert.equal(result.content.bytes, 17); assert.equal(result.content.http_status, 200); assert.match(result.content.sha256, /^[0-9a-f]{64}$/);
+    assert.match(result.content.content_withheld, /not on the local x402 site list/);
+  }
+});

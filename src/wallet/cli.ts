@@ -18,6 +18,9 @@ import { approveImplementation, reviewImplementation, type implementationReview 
 import { localWalletStore, type WalletStore } from "./store.js";
 import { walletProfile } from "../wallet-profile.js";
 
+/** What the wallet policy cannot stop, shown before signing is enabled. Terminal only: never part of MCP output. */
+export const SAME_USER_LIMIT = "Policy limits bind what your AI app asks this wallet to do through MCP. They do not stop a program running as your OS user: an agent that can run shell commands as you can read the wallet's secret from the OS credential store (or the key file) and sign outside the policy. Give shell access only to agents you trust with the wallet's funds, or run them as another OS user or in a sandbox.";
+
 export function requireTerminal() {
   if (!process.stdin.isTTY || !process.stderr.isTTY) throw new WalletError("policy_denied", "Administration requires a local TTY; passphrases are never accepted through arguments, environment or piped stdin");
 }
@@ -166,7 +169,15 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
     if (checks.some(check => check.status === "rejected")) process.exitCode = 1;
     return;
   }
-  if (args.length === 1 && args[0] === "disable") { await service.store.disable(); console.error("Wallet disabled. Already-submitted signatures cannot be revoked."); return; }
+  if (args.length === 1 && args[0] === "disable") {
+    await service.store.disable();
+    console.error("Wallet disabled. Already-submitted signatures cannot be revoked.");
+    // The marker alone stops signing at once. Recording it in the authenticated policy, which can need the lock
+    // and a network check, keeps a deleted marker from re-enabling the wallet.
+    const latched = await service.latchDisable().catch(() => false);
+    console.error(latched ? "Recorded in the wallet policy: re-enabling requires the administration passphrase." : "The wallet policy records the disable on the wallet's next use.");
+    return;
+  }
   if (args.length === 3 && args[0] === "test-transfer" && args[1] === "--request") { requireTerminal(); await testTransfer(service, args[2]); return; }
   if (args[0] === "x402" && (args[1] === "clear-bindings" || args[1] === "clear-archive") && (args.length === 2 || (args.length === 4 && args[2] === "--older-than-days"))) {
     requireTerminal();
@@ -260,7 +271,7 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
   if (replacing) console.error("The displayed replacement sends zero value to this account at the SAME nonce and uses the displayed gas token and payment (native gas up to maxGasCost, or gasToken/gasCharge for token gas). Either the original or replacement can win, as can an earlier signed token-paid replacement this one follows; no reservation is released until a receipt is verified.");
   console.error(JSON.stringify(review, null, 2));
   if (approve && review.records[0]) assertNeedsApproval(review.records[0]);
-  if (review.wallet.storage === "file") console.error("File-key mode does not protect against a shell-capable agent running as this OS user.");
+  if (configure) console.error(SAME_USER_LIMIT);
   let limits;
   if (configure) {
     limits = await policyPrompt();

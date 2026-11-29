@@ -156,6 +156,7 @@ export async function promptX402(config: Config, limits: Pick<Limits, "tokens">,
       return url.origin;
     }), "origins");
   });
+  if (!origins.length) tell("Any site: the agent can send requests, including POST bodies it chooses, to any public HTTPS site from this computer. Answers from sites that need no payment are withheld from it; list sites to receive them.");
   const payTo = await answer(ask, tell, "Seller payment addresses the agent may pay, separated by commas (blank allows any): ", value => {
     const addresses = value ? [...new Set(value.split(",").map(s => s.trim()))] : [];
     if (!addresses.every(a => isAddress(a))) throw new WalletError("validation_failed", "Enter complete valid EVM addresses");
