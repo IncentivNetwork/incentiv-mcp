@@ -309,7 +309,7 @@ export class WalletService {
       const journal = await Journal.open(s);
       const intent = intentSchema.parse(await this.chain.normalize(kind, args).catch((error: unknown) => { throw rpcOutage(error); }));
       let r = journal.data.records.find(r => r.requestId === requestId);
-      if ((r && r.intentHash !== digest(intent)) || (!r && (journal.data.probes?.some(p => p.requestId === requestId) || journal.data.archived?.some(a => a.requestId === requestId)))) throw new WalletError("idempotency_conflict", "This request ID is permanently bound to a different intent");
+      if ((r && r.intentHash !== digest(intent)) || (!r && (journal.data.probes?.some(p => p.requestId === requestId) || journal.data.archived?.some(a => a.requestId === requestId)))) throw new WalletError("idempotency_conflict", "This request ID is bound to a different intent");
       // A finished request is returned as it is; only work that can still spend needs the strict settlement recheck.
       if (r && terminal(r.status)) return result(r);
       await this.reconcile(journal, true);
@@ -349,7 +349,8 @@ export class WalletService {
       r ??= draft ? journal.draft(requestId, intent) : await journal.create(requestId, intent);
       // A new review request is refused, unjournaled, once too many already await review.
       const review = async (record: OperationRecord) => {
-        if (!journal.saved(record) && journal.openReviews() >= MAX_OPEN_REVIEWS) throw new WalletError("policy_denied", `${MAX_OPEN_REVIEWS} transfers or swaps already await local review. Approve one locally with incentiv-mcp wallet approve REQUEST_ID, or wait: unapproved reviews lapse a day after their last change`);
+        // The user's own local test transfer is not capped.
+        if (!prepareOnly && !journal.saved(record) && journal.openReviews() >= MAX_OPEN_REVIEWS) throw new WalletError("policy_denied", `${MAX_OPEN_REVIEWS} transfers or swaps already await local review or were refused after it. Approve one locally with incentiv-mcp wallet approve REQUEST_ID, or wait: unsigned ones are removed a day after they were first recorded`);
         await journal.transition(record, "approval_required"); return result(record);
       };
       try {

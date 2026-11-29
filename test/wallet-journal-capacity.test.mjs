@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
-import { fixture, args } from "../scripts/wallet-pipeline-fixture.mjs";
-import { Journal, UNSIGNED_RETENTION_MS } from "../src/wallet/journal.ts";
+import { fixture, args, password } from "../scripts/wallet-pipeline-fixture.mjs";
+import { Journal, UNSIGNED_RETENTION_MS, digest } from "../src/wallet/journal.ts";
 
 // Above the fixture policy's per-transaction limit, so each request needs local review.
 const overLimit = id => ({ ...args(id), amount: "0.00000000000002" });
 const journalOf = f => f.store.session(async s => { const j = await Journal.open(s); return { records: j.data.records, bytes: j.bytes }; });
 const age = (f, ms) => f.store.session(async s => {
   const j = await Journal.open(s);
-  for (const r of j.data.records) r.updatedAt -= ms;
+  for (const r of j.data.records) { r.createdAt -= ms; r.updatedAt -= ms; }
   j.data.sequence++; await j.save();
 });
 
@@ -27,7 +27,7 @@ test("refused transfers and swaps never take journal capacity", async t => {
   assert.equal(f.submissions.length, 0);
 });
 
-test("review requests are capped, kept for their own retries, and lapse a day after their last change", async t => {
+test("review requests are capped, kept for their own retries, and lapse a day after they were first recorded", async t => {
   const f = await fixture(t), ids = [];
   for (let i = 0; i < 32; i++) {
     const id = randomUUID(); ids.push(id);
@@ -59,4 +59,36 @@ test("a signed main-lane operation records the block its receipt search starts f
   assert.equal((await f.service.send("transfer", args(id))).status, "submitted");
   const [record] = (await journalOf(f)).records;
   assert.equal(record.fromBlock, "1");
+});
+
+test("retrying a review does not extend its lapse, and an approved review is kept", async t => {
+  const f = await fixture(t), retried = randomUUID(), approved = randomUUID();
+  assert.equal((await f.service.send("transfer", overLimit(retried))).status, "approval_required");
+  assert.equal((await f.service.send("transfer", overLimit(approved))).status, "approval_required");
+  await age(f, UNSIGNED_RETENTION_MS + 1000);
+  assert.equal((await f.service.send("transfer", overLimit(retried))).status, "approval_required");
+  await f.service.approve(approved, password, digest((await f.service.review(approved)).records[0]));
+  assert.equal((await f.service.send("transfer", overLimit(randomUUID()))).status, "approval_required");
+  const ids = (await journalOf(f)).records.map(r => r.requestId);
+  assert.ok(!ids.includes(retried));
+  assert.ok(ids.includes(approved));
+});
+
+test("reviews refused on retry still count against the cap until they are removed", async t => {
+  const f = await fixture(t), ids = [];
+  for (let i = 0; i < 32; i++) {
+    const id = randomUUID(); ids.push(id);
+    assert.equal((await f.service.send("transfer", overLimit(id))).status, "approval_required");
+  }
+  const balances = f.chain.balances;
+  f.chain.balances = async () => ({ native: "1" });
+  for (const id of ids) await f.service.send("transfer", overLimit(id)).catch(() => undefined);
+  f.chain.balances = balances;
+  assert.ok((await journalOf(f)).records.every(r => r.status === "failed"));
+  await assert.rejects(f.service.send("transfer", overLimit(randomUUID())), e => e.code === "policy_denied" && /already await local review/.test(e.message));
+  // The user's own local test transfer is not capped.
+  assert.equal((await f.service.send("transfer", overLimit(randomUUID()), true)).status, "approval_required");
+  await age(f, UNSIGNED_RETENTION_MS + 1000);
+  assert.equal((await f.service.send("transfer", overLimit(randomUUID()))).status, "approval_required");
+  assert.equal((await journalOf(f)).records.length, 1);
 });

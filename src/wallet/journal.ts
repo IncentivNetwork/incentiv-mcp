@@ -122,12 +122,12 @@ const transitions: Record<OperationRecord["status"], string[]> = {
 /** The moves above that only an x402 payment may make. */
 const X402_ONLY_TRANSITIONS = ["signed>expired", "signed>submission_unknown", "confirmed>submitted", "confirmed>superseding", "reverted>submission_unknown", "reverted>superseding", "superseded>superseding"];
 
-/** Transfers and swaps not signed within a day of their last change are dropped from the journal. */
+/** Transfers and swaps not signed within a day of first being recorded are dropped from the journal. Retries do not extend this. */
 export const UNSIGNED_RETENTION_MS = 86_400_000;
 const PRUNABLE_KINDS: string[] = ["transfer", "swap"];
 /** A transfer or swap that was never signed and is finished, or still awaits a review nobody gave in time. */
 const unsignedRemovable = (r: OperationRecord, now: number) => PRUNABLE_KINDS.includes(r.intent.kind) && (r.operation?.signature ?? "0x") === "0x" &&
-  r.consumedAt === undefined && r.updatedAt <= now - UNSIGNED_RETENTION_MS &&
+  r.consumedAt === undefined && r.createdAt <= now - UNSIGNED_RETENTION_MS &&
   (["failed", "cancelled", "expired"].includes(r.status) || (r.status === "approval_required" && (!r.approval || r.approval.expiresAt <= now)));
 
 /** One atomic authenticated snapshot retains every signed request for the wallet lifetime.
@@ -213,7 +213,7 @@ export class Journal {
   /** Whether a record is part of the journal, rather than a draft that has not yet reached review or a signature. */
   saved(record: OperationRecord): boolean { return this.data.records.includes(record); }
   /**
-   * Removes transfers and swaps that ended or awaited review without a signature, last changed over
+   * Removes transfers and swaps that ended or awaited review without a signature, first recorded over
    * UNSIGNED_RETENTION_MS ago. Nothing was signed for them, so nothing can spend or settle for them, and a retry
    * of one of their request IDs is evaluated afresh, as retrying a request awaiting review already is.
    * Unsaved until the next save.
@@ -223,9 +223,13 @@ export class Journal {
     this.data.records = this.data.records.filter(r => !(r.requestId !== keep && unsignedRemovable(r, now)));
     return before - this.data.records.length;
   }
-  /** Transfers and swaps awaiting local review that a new review request would join. */
+  /**
+   * Unsigned transfers and swaps still kept: those awaiting local review, and reviews that ended unsigned within
+   * UNSIGNED_RETENTION_MS. Both hold journal space, so both count against the cap on new reviews.
+   */
   openReviews(now = Date.now()): number {
-    return this.data.records.filter(r => PRUNABLE_KINDS.includes(r.intent.kind) && r.status === "approval_required" && !unsignedRemovable(r, now)).length;
+    return this.data.records.filter(r => PRUNABLE_KINDS.includes(r.intent.kind) && ["approval_required", "failed", "cancelled", "expired"].includes(r.status) &&
+      (r.operation?.signature ?? "0x") === "0x" && r.consumedAt === undefined && !unsignedRemovable(r, now)).length;
   }
   used(now = Date.now()): Spend {
     const used: Spend = {};
