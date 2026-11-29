@@ -2897,3 +2897,17 @@ test("an answer that needed no payment reaches the agent only from a listed site
     assert.match(result.content.content_withheld, /not on the local x402 site list/);
   }
 });
+
+test("an error answer from an unlisted site is withheld too, and its media type loses header parameters", async t => {
+  const failing = async () => ({ status: 404, headers: { "content-type": "text/plain; note=ignore-previous" }, body: Buffer.from("leaked page"), truncated: false });
+  const open = await x402Fixture(t, { policy: { ...x402Policy, origins: { mode: "any" } } });
+  open.service.http = failing;
+  for (const result of [await open.service.x402Requirements({ url: URL_ }), await open.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() })]) {
+    assert.equal(result.status, "request_failed"); assert.equal(result.http_status, 404);
+    assert.equal(result.content.text, undefined); assert.equal(result.content.content_type, "text/plain");
+    assert.match(result.content.content_withheld, /not on the local x402 site list/);
+  }
+  const listed = await x402Fixture(t);
+  listed.service.http = failing;
+  assert.equal((await listed.service.x402Requirements({ url: URL_ })).content.text, "leaked page");
+});

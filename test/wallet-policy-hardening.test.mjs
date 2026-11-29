@@ -25,16 +25,24 @@ test("the disable command records the disable in the policy when it can", async 
   await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
 });
 
+test("a wallet status check that sees the marker records the disable", async t => {
+  const f = await fixture(t);
+  await f.store.disable();
+  assert.equal((await f.service.get()).reason, "wallet_disabled");
+  await rm(join(f.root, "wallet", "disabled"));
+  assert.equal(await f.store.session(async s => s.envelope.policy.enabled), false);
+});
+
 test("remote endpoints require HTTPS; plain HTTP is accepted only for loopback", () => {
   const withEndpoints = endpoints => ({ ...MAINNET, endpoints: { ...MAINNET.endpoints, ...endpoints } });
-  for (const url of ["http://rpc.example.com", "http://10.0.0.5:8545", "http://192.168.1.2"]) {
+  for (const url of ["http://rpc.example.com", "http://10.0.0.5:8545", "http://192.168.1.2", "http://node.localhost:3000"]) {
     assert.throws(() => parseConfig(withEndpoints({ rpcUrls: [url] })), /Invalid network configuration: endpoints/, url);
     assert.throws(() => parseConfig(withEndpoints({ bundlerUrl: url })), /Invalid network configuration: endpoints/, url);
     assert.throws(() => loadConfig({ INCENTIV_RPC_URL: url }), /Invalid network configuration: endpoints/, url);
     assert.throws(() => loadConfig({ INCENTIV_BUNDLER_URL: url }), /Invalid network configuration: endpoints/, url);
     assert.throws(() => loadConfig({ INCENTIV_EXPLORER_API_URL: url }), /Invalid network configuration: endpoints/, url);
   }
-  for (const url of ["http://localhost:8545", "http://127.0.0.1:8545", "http://[::1]:8545", "http://node.localhost:3000", "https://rpc.example.com"]) {
+  for (const url of ["http://localhost:8545", "http://127.0.0.1:8545", "http://[::1]:8545", "https://rpc.example.com"]) {
     assert.equal(loadConfig({ INCENTIV_RPC_URL: url }).endpoints.rpcUrls[0], new URL(url).href, url);
   }
 });

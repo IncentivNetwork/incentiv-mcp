@@ -559,7 +559,7 @@ export class WalletService {
     if ("error" in result) throw result.error;
     const { response } = result;
     if (httpSucceeded(response.status) && !response.incomplete) return { url: req.url, payment_required: false, content: unpaidContent(response, listed), next_action: listed ? "This request needs no payment; its answer is in content." : "This request needs no payment. Its answer is withheld because the site is not on the local x402 site list." };
-    if (response.status !== 402) return { url: req.url, ...unpaidHttpFailure(response) };
+    if (response.status !== 402) return { url: req.url, ...unpaidHttpFailure(response, listed) };
     const required = parsePaymentRequired(response);
     let accepted: PaymentRequirements | undefined, unsupported: string | undefined;
     try { accepted = selectRequirements(required, this.ctx.config); }
@@ -568,7 +568,7 @@ export class WalletService {
     const reasons = accepted ? await this.store.session(async s => {
       const policy = s.envelope.policy;
       if (!policy.configured) return ["policy_not_configured"];
-      const disabled = !policy.enabled || await s.disabled();
+      const disabled = !policy.enabled || await latchDisabled(s);
       const usdc = x402Config(this.ctx.config).usdc;
       const violations = (o: PaymentRequirements) => x402QuoteViolations(policy.limits, usdc, req.origin, o.payTo, o.amount);
       accepted = selectRequirements(required, this.ctx.config, o => !violations(o).length);
@@ -689,7 +689,7 @@ export class WalletService {
     }
     if (unpaid.status !== 402) {
       // An HTTP error or redirect can follow a POST side effect. Keep its existing uncertain binding.
-      const failure = unpaidHttpFailure(unpaid);
+      const failure = unpaidHttpFailure(unpaid, siteListed(limits));
       const nextAction = replayable(req) ? failure.next_action : `${failure.next_action} The resource may already have acted on this POST, so the wallet keeps its request ID bound.`;
       return { request_id: requestId, ...failure, next_action: nextAction };
     }
@@ -952,7 +952,7 @@ export class WalletService {
       const reserved: Spend = {};
       for (const r of journal.data.records.filter(r => ownsNonce(r.status))) for (const [token, amount] of Object.entries(r.reservation)) addSpend(reserved, token, BigInt(amount));
       const spendable = Object.fromEntries(Object.entries(balances).map(([token, amount]) => [token, (BigInt(amount) > BigInt(reserved[token] ?? "0") ? BigInt(amount) - BigInt(reserved[token] ?? "0") : 0n).toString()]));
-      const disabled = await s.disabled() || !policy.enabled;
+      const disabled = await latchDisabled(s) || !policy.enabled;
       const gasDeposit = await this.chain.gasDeposit(s.envelope);
       // release_approved is retained as a legacy alias for the local signing gate.
       // It never attests to public release review or npm publication.
@@ -1198,15 +1198,17 @@ export class WalletService {
 const httpSucceeded = (status: number) => status >= 200 && status < 300;
 
 /** An unpaid error body is seller-written text the tool screens. A non-text body can't be screened, so it is only described. */
-function errorContent(response: HttpResponse) {
+function errorContent(response: HttpResponse, siteListed: boolean) {
+  if (!siteListed) return unpaidContent(response, false);
   const { base64: _binary, ...content } = responseContent(response) as ReturnType<typeof responseContent> & { base64?: string };
   return content;
 }
-function unpaidHttpFailure(response: HttpResponse) {
+/** An unpaid error answer is still the site's content, so it is withheld like a free answer unless the site is listed. */
+function unpaidHttpFailure(response: HttpResponse, siteListed: boolean) {
   return {
     status: "request_failed",
     http_status: response.status,
-    content: errorContent(response),
+    content: errorContent(response, siteListed),
     next_action: response.incomplete
       ? "The resource response was interrupted before a payment was sent. Check the resource before retrying."
       : `The resource returned HTTP ${response.status} before a payment was sent. Check the resource response before retrying.`,
@@ -1390,7 +1392,8 @@ const siteListed = (limits: Limits) => limits.x402?.origins.mode === "allowlist"
 async function latchDisabled(s: WalletSession): Promise<boolean> {
   if (!await s.disabled()) return false;
   const policy = s.envelope.policy;
-  if (policy.configured && policy.enabled) await s.savePolicy({ ...policy, enabled: false });
+  // A failed save still refuses this call; the next session that sees the marker tries again.
+  if (policy.configured && policy.enabled) await s.savePolicy({ ...policy, enabled: false }).catch(() => undefined);
   return true;
 }
 

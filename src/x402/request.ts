@@ -75,8 +75,9 @@ export function responseContent(response: HttpResponse) {
  */
 export function unpaidContent(response: HttpResponse, siteListed: boolean) {
   if (siteListed) return responseContent(response);
-  const { text: _text, base64: _base64, ...summary } = responseContent(response) as ReturnType<typeof responseContent> & { text?: string; base64?: string };
-  return { ...summary, content_withheld: "This site is not on the local x402 site list, so an answer that needed no payment is not returned. The user can list the site with incentiv-mcp setup." };
+  const { text: _text, base64: _base64, content_type, ...summary } = responseContent(response) as ReturnType<typeof responseContent> & { text?: string; base64?: string };
+  // Header parameters are seller text too, so only the media type is kept.
+  return { ...summary, content_type: content_type?.split(";")[0].trim() || undefined, content_withheld: "This site is not on the local x402 site list, so an answer that needed no payment is not returned. The user can list the site with incentiv-mcp setup." };
 }
 
 function utf8(body: Buffer, truncated: boolean): string | undefined {

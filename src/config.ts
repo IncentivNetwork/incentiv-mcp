@@ -13,7 +13,7 @@ const chainId = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 /** A host on this computer, which plain HTTP may reach for local development. */
 export function isLoopbackHost(hostname: string): boolean {
   const host = hostname.toLowerCase();
-  return host === "localhost" || host.endsWith(".localhost") || host === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(host);
+  return host === "localhost" || host === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(host);
 }
 // Endpoint answers feed signing checks, so a remote one must use HTTPS; plain HTTP is accepted only for loopback.
 const url = z.string().url().refine((value) => {
