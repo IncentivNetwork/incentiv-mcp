@@ -343,7 +343,15 @@ export class WalletService {
         if (r.approval && r.approval.expiresAt <= Date.now()) { await journal.transition(r, "expired"); return result(r); }
         await journal.transition(r, "preparing");
       }
-      r ??= await journal.create(requestId, intent);
+      // Transfers and swaps are journaled only once they await review or are signed: refusals take no capacity.
+      const draft = !r && (kind === "transfer" || kind === "swap");
+      if (draft) journal.pruneUnsigned(requestId);
+      r ??= draft ? journal.draft(requestId, intent) : await journal.create(requestId, intent);
+      // A new review request is refused, unjournaled, once too many already await review.
+      const review = async (record: OperationRecord) => {
+        if (!journal.saved(record) && journal.openReviews() >= MAX_OPEN_REVIEWS) throw new WalletError("policy_denied", `${MAX_OPEN_REVIEWS} transfers or swaps already await local review. Approve one locally with incentiv-mcp wallet approve REQUEST_ID, or wait: unapproved reviews lapse a day after their last change`);
+        await journal.transition(record, "approval_required"); return result(record);
+      };
       try {
         if (existing && isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent);
         const state = await this.chain.state(s.envelope);
@@ -370,7 +378,7 @@ export class WalletService {
         if (violations.includes("exposure_limit")) delete r.approval;
         if (violations.length && (!r.approval || r.approval.liveTest)) {
           delete r.approval;
-          r.reasons = violations; await journal.transition(r, "approval_required"); return result(r);
+          r.reasons = violations; return await review(r);
         }
         if (r.approval && (r.approval.intentHash !== r.intentHash || r.approval.userOpHash !== validated.hash || r.approval.operationDigest !== digest(r.operation) || r.approval.expiresAt <= Date.now())) throw new WalletError("approval_required", "Approval no longer matches the exact operation");
         // Cross-check nonce again immediately before the signature, after asynchronous simulation.
@@ -383,23 +391,27 @@ export class WalletService {
         assertDeploysOnce(fresh.deployed, journal);
         const finalViolations = policyViolations(limits, { ...this.registryPolicy(intent), token: intent.token, tokenOut: intent.tokenOut, amount: intent.amount, to: intent.to, swap: kind === "swap", slippage: intent.slippageBps, spend: validated.spend, used: journal.used(), balances: freshBalances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
         if (finalViolations.includes("exposure_limit") || (finalViolations.length && (!r.approval || r.approval.liveTest))) {
-          r.reasons = finalViolations; delete r.approval; await journal.transition(r, "approval_required"); return result(r);
+          r.reasons = finalViolations; delete r.approval; return await review(r);
         }
         if (!covers(freshBalances, journal, validated.spend, r)) throw new WalletError("policy_denied", "Balance changed before signing");
         if (prepareOnly || (!this.signingEnabled && !this.liveTestApproved(s, r))) {
-          r.reasons = ["release_test_approval_required"]; await journal.transition(r, "approval_required"); return result(r);
+          r.reasons = ["release_test_approval_required"]; return await review(r);
         }
         await this.canSubmit(s, r);
         if (r.approval && r.approval.expiresAt <= Date.now()) throw new WalletError("approval_required", "Exact-operation approval expired before signing");
         if (r.deadline && r.deadline <= Math.floor(Date.now() / 1000) + MIN_SWAP_REMAINING_SECONDS) throw new WalletError("validation_failed", "Operation deadline is too close");
         r.operation!.signature = await this.signRaw(s, validated.hash);
         await this.canSubmit(s, r);
+        // The receipt search starts here if the bundler cannot report this operation.
+        r.fromBlock = fresh.block.toString();
         await journal.transition(r, "signed"); // fsync completes before any submission.
       } catch (error) {
         // An RPC outage says nothing about the request, so its ID and any local approval stay usable.
         const mapped = rpcOutage(error), failure = mapped instanceof WalletError ? mapped : undefined;
         // Without an approval the operation may have been rebuilt, so earlier reasons may not describe it; a retry evaluates it again.
-        if (r.status === "preparing" && TEMPORARY_ERRORS.includes(failure?.code ?? "")) { r.lastError = failure!.code; if (!r.approval) delete r.reasons; await journal.transition(r, "approval_required"); }
+        // A draft is dropped: a retry of its request ID is evaluated afresh.
+        if (!journal.saved(r)) { /* nothing journaled */ }
+        else if (r.status === "preparing" && TEMPORARY_ERRORS.includes(failure?.code ?? "")) { r.lastError = failure!.code; if (!r.approval) delete r.reasons; await journal.transition(r, "approval_required"); }
         else if (r.status === "preparing") { r.lastError = failure?.code ?? "validation_failed"; await journal.transition(r, "failed"); }
         if (failure) throw failure;
         throw new WalletError("validation_failed", "Local operation preparation failed");
@@ -1238,6 +1250,8 @@ async function confirmationRead<T>(read: () => Promise<T>): Promise<T | undefine
 }
 
 const MAX_LINK_ATTEMPTS = 8;
+/** Transfers and swaps that may await local review at once; new review requests beyond it are refused unjournaled. */
+const MAX_OPEN_REVIEWS = 32;
 /** A failed read in the checks before a signed payment is sent or resent: this call sends nothing, and the record keeps its request ID. */
 function rethrowSendCheckError(error: unknown): never {
   if (!rpcFault(error)) throw error;

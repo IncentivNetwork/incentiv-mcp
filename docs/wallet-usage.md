@@ -99,7 +99,7 @@ Token-paid gas needs a nonzero gas allowance and sufficient daily budget in that
 
 > Check Incentiv request REQUEST_ID. If it is still pending, keep the same request ID and arguments.
 
-A timeout does not mean a transfer failed. Never use a new request ID to retry an uncertain operation. Confirmed requests cannot execute again with the same ID. An `approval_required` result can be reviewed locally with `incentiv-mcp wallet approve REQUEST_ID`; that approval cannot override the maximum-holdings limit.
+A timeout does not mean a transfer failed. Never use a new request ID to retry an uncertain operation. Confirmed requests cannot execute again with the same ID. An `approval_required` result can be reviewed locally with `incentiv-mcp wallet approve REQUEST_ID`; that approval cannot override the maximum-holdings limit. At most 32 transfers and swaps can await review at once, and a review nobody approves lapses a day after its last change. A transfer or swap refused before it awaits review or is signed, for example by a failed simulation or an insufficient balance, is not recorded, so retrying its request ID evaluates it again.
 
 ### Stop, back up, restore or change permissions
 

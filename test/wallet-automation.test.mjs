@@ -78,8 +78,8 @@ test("a gas token the paymaster cannot take reaches the agent with its reason, n
   f.chain.build = async () => { throw new WalletError("gas_token_unavailable", "Could not price gas in USDT: no USDT/WCENT pool at the paymaster's 0.3% fee quotes it. Use a new request ID with gas in CENT or USDC"); };
   await assert.rejects(f.service.send("transfer", args(id)), error => error.code === "gas_token_unavailable" && /Could not price gas in USDT/.test(error.message));
   assert.equal(f.submissions.length, 0);
-  const record = (await f.service.review(id)).records[0];
-  assert.equal(record.status, "failed"); assert.equal(record.lastError, "gas_token_unavailable");
+  // Refused before review or signing, the transfer takes no journal capacity.
+  assert.equal((await f.service.review(id)).records.length, 0);
 });
 
 test("in-policy swaps sign automatically and recheck the route before signing and broadcast", async t => {
@@ -112,7 +112,9 @@ test("in-policy swaps sign automatically and recheck the route before signing an
     const record = (await f.service.review(id)).records[0];
     // A route refused at the broadcast boundary sent nothing, so the signed bytes stay signed.
     if (failAt === 4) assert.equal(record.status, "signed");
-    assert.equal(record.approval, undefined, "policy-authorized swaps need no per-operation approval");
+    // A swap refused before signing is not journaled.
+    if (failAt === 2) assert.equal(record, undefined);
+    else assert.equal(record.approval, undefined, "policy-authorized swaps need no per-operation approval");
     if (!failAt) {
       f.setReceipt({ success: true, actualGasCost: 200n, transactionHash: `0x${"55".repeat(32)}` });
       assert.equal((await f.service.operation(id)).status, "confirmed");

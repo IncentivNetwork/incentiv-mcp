@@ -534,8 +534,8 @@ test("an RPC outage elsewhere in preparation keeps a request retryable; other er
   const f = await fixture(t), id = randomUUID(), balances = f.chain.balances;
   f.chain.balances = async () => { throw new HttpRequestError({ url: "https://rpc.example.test", status: 429 }); };
   await assert.rejects(f.service.send("transfer", transfer(id)), { code: "rpc_unavailable" });
-  const interrupted = await f.service.operation(id);
-  assert.equal(interrupted.status, "approval_required"); assert.equal(interrupted.last_error, "rpc_unavailable"); assert.match(interrupted.next_action, /same request ID/);
+  // A new transfer is journaled only once it awaits review or is signed, so the interrupted one left nothing behind.
+  await assert.rejects(f.service.operation(id), { code: "operation_not_found" });
   f.chain.balances = balances;
   const sent = await f.service.send("transfer", transfer(id));
   assert.equal(sent.status, "submitted"); assert.equal(sent.last_error, undefined);
@@ -545,7 +545,7 @@ test("an RPC outage elsewhere in preparation keeps a request retryable; other er
     const h = await fixture(t), lagging = randomUUID(), original = h.chain[stage];
     h.chain[stage] = async () => { throw new RpcDisagreementError(`RPC ${stage} disagree`); };
     await assert.rejects(h.service.send("transfer", transfer(lagging)), { code: "rpc_unavailable" });
-    assert.equal((await h.service.operation(lagging)).status, "approval_required", stage);
+    await assert.rejects(h.service.operation(lagging), { code: "operation_not_found" }, stage);
     h.chain[stage] = original;
     assert.equal((await h.service.send("transfer", transfer(lagging))).status, "submitted", stage);
   }
@@ -553,7 +553,7 @@ test("an RPC outage elsewhere in preparation keeps a request retryable; other er
   const g = await fixture(t), other = randomUUID();
   g.chain.balances = async () => { throw new Error("local bug"); };
   await assert.rejects(g.service.send("transfer", transfer(other)), { code: "validation_failed" });
-  assert.equal((await g.service.operation(other)).status, "failed");
+  await assert.rejects(g.service.operation(other), { code: "operation_not_found" });
 });
 
 test("an agent that is itself a parent is ineligible, judged by its agent count", async () => {
