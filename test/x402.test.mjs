@@ -1060,9 +1060,13 @@ test("an x402 receipt is found from the seller's transaction or the EntryPoint's
   assert.equal(fresh.searchedBlock, "872"); // Never closer to the head than the reorg margin.
   assert.equal(await chain.receipt(fresh), undefined);
   assert.deepEqual(calls.logs.at(-1), [873n, 1000n]);
-  // Other operations keep using only the wallet's bundler.
+  // Other operations ignore a seller-reported transaction, but once their nonce is used the EntryPoint's events find them.
   ({ chain, calls } = make(true));
+  assert.deepEqual(await chain.receipt({ ...record, intent: { kind: "transfer" }, transactionHash: wrong }), { success: true, actualGasCost: 1234n, transactionHash: tx });
+  assert.deepEqual([...new Set(calls.logs.map(String))], ["372,1000"]);
+  ({ chain, calls } = make(false));
   assert.equal(await chain.receipt({ ...record, intent: { kind: "transfer" }, transactionHash: tx }), undefined);
+  assert.equal(calls.logs.length, 0);
 });
 
 test("a payment is signed or resent only when the balance covers it beside every other pending operation", async t => {
@@ -1968,9 +1972,8 @@ test("a transfer waits when a reorg reopens the payment deploying its wallet", a
   assert.equal(f.builds(), builds);
   assert.equal(f.submissions.length, 0);
   assert.equal((await f.service.operation(payment)).status, "submitted");
-  const waiting = await f.service.operation(transfer);
-  assert.equal(waiting.status, "approval_required");
-  assert.match(waiting.next_action, /retry with the same request ID/);
+  // Refused before signing, the transfer was not journaled; the same request ID is evaluated afresh later.
+  await assert.rejects(f.service.operation(transfer), { code: "operation_not_found" });
 
   await f.settle(receipt);
   f.chain.state = async (...args) => ({ ...(await state(...args)), deployed: true });

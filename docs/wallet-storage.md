@@ -243,11 +243,21 @@ exceptions, export an encrypted backup or resolve/rebroadcast a stuck operation.
 
 Exception approval displays and binds the canonical intent, exact unsigned
 operation/hash, gas/payment limits, and swap minimum/deadline for at most five
-minutes. Retrying the same request ID consumes that exact approval. Replacement
+minutes. Retrying the same request ID consumes that exact approval. The journal
+keeps every signed request for the wallet's lifetime, except archived x402 payments
+you clear. Transfers and swaps are recorded only once they await review or are
+signed. New review requests are refused while 32 unsigned ones await review or were
+refused after it. A review nobody approves is removed a day after it was first
+recorded (retries do not extend this), one refused after review ten minutes after it
+ended. A review cancelled by a capability approval, restore or upgrade is kept
+until a day after it was first recorded or ten minutes after it was cancelled,
+whichever is later. A lapsed request is evaluated afresh on retry. Replacement
 review builds a zero-value self-transfer at the original nonce using the original operation’s gas token,
 or native gas with `--native-gas` when the token balance or paymaster cannot cover it;
 either original or replacement may win. Both reservations remain until a verified
-receipt resolves the nonce. Disabling prevents either from being rebroadcast by this wallet; an x402 payment the seller holds can still be submitted by its facilitator until it is cancelled or expires.
+receipt resolves the nonce. When the bundler no longer reports a receipt, the
+wallet searches the EntryPoint's events from the block the operation was signed at
+once its nonce has been used. Disabling prevents either from being rebroadcast by this wallet; an x402 payment the seller holds can still be submitted by its facilitator until it is cancelled or expires.
 A signed token-paid replacement can become unsendable when the paymaster's terms
 move, since the bundler then refuses the same bytes. It can be replaced once more
 with `--native-gas`. The token-paid one is kept and may still win, so its hash is

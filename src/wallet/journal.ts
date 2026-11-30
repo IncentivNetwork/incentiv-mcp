@@ -42,9 +42,9 @@ export const ownsNonce = (status: string) => ["signed", "submitting", "submitted
 /** x402 payments use their own nonce lane, so only other operations hold the account's main nonce. */
 export const holdsMainNonce = (r: { status: string; intent: { kind: string } }) => ownsNonce(r.status) && r.intent.kind !== "x402_payment";
 export const terminal = (status: string) => ["confirmed", "reverted", "failed", "cancelled", "expired", "superseded"].includes(status);
-/** x402 only: EntryPoint logs a receipt search found but could not yet verify or rule out, retried on every pass. */
+/** EntryPoint logs a receipt search found but could not yet verify or rule out, retried on every pass. */
 const retryLogsSchema = z.array(z.strictObject({ transactionHash: hash, blockNumber: uint.optional(), blockHash: hash.optional() })).max(16);
-// fromBlock, searchedBlock, discoveredBlock and retryLogs (x402 only) are the replacement's own receipt search start and progress, as for the original.
+// fromBlock, searchedBlock, discoveredBlock and retryLogs are the replacement's own receipt search start and progress, as for the original.
 const replacementSchema = z.strictObject({ operation: z.record(z.string(), z.string()), userOpHash: hash, maxGasCost: uint, gasToken: tokenId.optional(), gasCharge: uint.optional(), signed: z.boolean(), expiresAt: z.number().int(), fromBlock: uint.optional(), searchedBlock: uint.optional(), discoveredBlock: uint.optional(), retryLogs: retryLogsSchema.optional() }).superRefine((replacement, ctx) => {
   if ((replacement.gasToken === undefined) !== (replacement.gasCharge === undefined)) ctx.addIssue({ code: "custom", message: "Incomplete replacement gas payment" });
 });
@@ -63,9 +63,9 @@ const recordSchema = z.strictObject({
     liveTest: z.strictObject({ requestId: z.string().uuid(), policyDigest: hash }).optional(),
   }).optional(),
   transactionHash: hash.optional(),
-  // x402 only: the block the payment was signed at, which bounds an on-chain search for it, the last block that
-  // search has covered without finding it (discoveredBlock: the last block only some RPCs could search, while
-  // another RPC's log queries failed), the block and hash it settled in, and whether the seller's answer for it was handed back.
+  // The block the operation was signed at, which bounds an on-chain search for it (older main-lane records lack
+  // it), the last block that search has covered without finding it (discoveredBlock: the last block only some
+  // RPCs could search, while another RPC's log queries failed), the block and hash it settled in, and whether the seller's answer for it was handed back.
   fromBlock: uint.optional(), searchedBlock: uint.optional(), discoveredBlock: uint.optional(), retryLogs: retryLogsSchema.optional(), settledBlock: uint.optional(), settledBlockHash: hash.optional(), delivered: z.boolean().optional(),
   // x402 only: the settlement is past the reorg margin, so reconciliation no longer rechecks it.
   settlementFinal: z.literal(true).optional(),
@@ -122,7 +122,29 @@ const transitions: Record<OperationRecord["status"], string[]> = {
 /** The moves above that only an x402 payment may make. */
 const X402_ONLY_TRANSITIONS = ["signed>expired", "signed>submission_unknown", "confirmed>submitted", "confirmed>superseding", "reverted>submission_unknown", "reverted>superseding", "superseded>superseding"];
 
-/** One atomic authenticated snapshot retains every request for the wallet lifetime.
+/** A review nobody approves is dropped a day after it was first recorded. Retries do not extend this. */
+export const UNSIGNED_RETENTION_MS = 86_400_000;
+/** A review that ended unsigned is kept this long after it ended, so its outcome can still be read. */
+export const REFUSED_RETENTION_MS = 600_000;
+const PRUNABLE_KINDS: string[] = ["transfer", "swap"];
+/**
+ * An unsigned transfer or swap that awaits review or ended after one. Nothing was signed, so nothing can spend for
+ * it. A saved one still `preparing` was interrupted by a crash: preparation runs under the wallet lock.
+ */
+const unsignedReview = (r: OperationRecord) => PRUNABLE_KINDS.includes(r.intent.kind) && (r.operation?.signature ?? "0x") === "0x" &&
+  r.consumedAt === undefined && ["approval_required", "preparing", "failed", "cancelled", "expired"].includes(r.status);
+/**
+ * When an unsigned review may be dropped: an unexpired local approval always keeps it. A review cancelled by a
+ * capability approval, restore or upgrade stays readable as long as it would have awaited review.
+ */
+const lapsesAt = (r: OperationRecord) => r.status === "approval_required" || r.status === "preparing"
+  ? Math.max(r.createdAt + UNSIGNED_RETENTION_MS, r.approval?.expiresAt ?? 0)
+  : r.status === "cancelled" ? Math.max(r.createdAt + UNSIGNED_RETENTION_MS, r.updatedAt + REFUSED_RETENTION_MS)
+  : r.updatedAt + REFUSED_RETENTION_MS;
+export const unsignedReviewLapsed = (r: OperationRecord, now: number) => unsignedReview(r) && lapsesAt(r) <= now;
+
+/** One atomic authenticated snapshot retains every signed request for the wallet lifetime, except archived x402
+ * payments the user clears.
  * ponytail: linear journal reads; segment with authenticated tombstones when history exceeds 16 MiB.
  */
 export class Journal {
@@ -181,12 +203,46 @@ export class Journal {
   }
   async transition(record: OperationRecord, status: OperationRecord["status"]): Promise<void> {
     if (!transitions[record.status].includes(status) || (record.intent.kind !== "x402_payment" && X402_ONLY_TRANSITIONS.includes(`${record.status}>${status}`))) throw new WalletError("wallet_recovery_required", "Invalid operation transition");
+    // A draft joins the journal with its first transition, so only a request that reached review or a signature is kept.
+    if (!this.data.records.includes(record)) {
+      if (record.status !== "preparing" || this.data.records.some(r => r.requestId === record.requestId)) throw new WalletError("wallet_recovery_required", "Invalid operation transition");
+      this.data.records.push(record);
+    }
     record.status = status; record.updatedAt = Date.now(); record.sequence = ++this.data.sequence;
     await this.save();
   }
   async create(requestId: string, intent: Intent): Promise<OperationRecord> {
-    const record: OperationRecord = { requestId, intent, intentHash: digest(intent), manifestId: this.session.envelope.approvedCapabilityManifestId, status: "preparing", createdAt: Date.now(), updatedAt: Date.now(), sequence: ++this.data.sequence, attempts: 0, reservation: {} };
-    recordSchema.parse(record); this.data.records.push(record); await this.save(); return record;
+    const record = this.draft(requestId, intent);
+    record.sequence = ++this.data.sequence;
+    this.data.records.push(record); await this.save(); return record;
+  }
+  /**
+   * A new request's record, held in memory until its first transition. A refusal before review or signing then
+   * leaves the journal unchanged, so repeated refused requests cannot fill it.
+   */
+  draft(requestId: string, intent: Intent): OperationRecord {
+    const record: OperationRecord = { requestId, intent, intentHash: digest(intent), manifestId: this.session.envelope.approvedCapabilityManifestId, status: "preparing", createdAt: Date.now(), updatedAt: Date.now(), sequence: 0, attempts: 0, reservation: {} };
+    recordSchema.parse(record); return record;
+  }
+  /** Whether a record is part of the journal, rather than a draft that has not yet reached review or a signature. */
+  saved(record: OperationRecord): boolean { return this.data.records.includes(record); }
+  /**
+   * Removes transfers and swaps that awaited review without a signature for UNSIGNED_RETENTION_MS since first
+   * recorded, or ended unsigned over REFUSED_RETENTION_MS ago. Nothing was signed for them, so nothing can spend or settle for them, and a retry
+   * of one of their request IDs is evaluated afresh, as retrying a request awaiting review already is.
+   * Unsaved until the next save.
+   */
+  pruneUnsigned(now: number): void {
+    this.data.records = this.data.records.filter(r => !unsignedReviewLapsed(r, now));
+  }
+  /**
+   * Unsigned transfers and swaps still kept: those awaiting local review, and reviews that ended unsigned less
+   * than REFUSED_RETENTION_MS ago. Both hold journal space, so both count against the cap on new reviews.
+   * `nextLapse` is when the first of them may be dropped.
+   */
+  openReviews(now = Date.now()): { count: number; nextLapse?: number } {
+    const kept = this.data.records.filter(r => unsignedReview(r) && lapsesAt(r) > now);
+    return { count: kept.length, ...(kept.length ? { nextLapse: Math.min(...kept.map(lapsesAt)) } : {}) };
   }
   used(now = Date.now()): Spend {
     const used: Spend = {};

@@ -123,7 +123,7 @@ async function testTransfer(service: WalletService, path: string) {
     administration ??= await secretPrompt("Administration passphrase: ");
     await service.approve(record.requestId, administration, digest(record), true);
     console.error(JSON.stringify(await service.send("transfer", { ...input, wait_for_confirmation: true }), null, 2));
-    console.error("Retain this request file and UUID. For pending/unknown results, reconcile with get_agent_operation; rerunning this command can only retry this same intent.");
+    console.error("Retain this request file and UUID. For pending/unknown results, reconcile with get_agent_operation; once recorded, rerunning this command can only retry this same intent.");
   } finally { administration?.fill(0); }
 }
 

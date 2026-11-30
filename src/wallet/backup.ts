@@ -88,7 +88,7 @@ export async function restoreWallet(config: Config, store: WalletStore, input: s
     }
     return await store.restore({ ...snapshot, initialize: async (directory, wrappingKey, envelope) => {
       const data: JournalData = structuredClone(snapshot.journal);
-      // Unsigned approvals are not portable authorizations. Retain their request IDs as cancelled history.
+      // Unsigned approvals are not portable authorizations. Keep them as cancelled history until they lapse like an unapproved review.
       for (const r of data.records) if (r.status === "preparing" || r.status === "approval_required") {
         r.status = "cancelled"; delete r.approval; r.sequence = ++data.sequence; r.updatedAt = Date.now();
       }

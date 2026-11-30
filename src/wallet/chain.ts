@@ -306,8 +306,16 @@ export class WalletChain {
     if (!record.userOpHash || !record.operation) return;
     // Bundler is a discovery hint. Only matching EntryPoint events in RPC receipts settle reservations.
     if (record.intent.kind !== "x402_payment") {
-      const hint = await this.bundlerHint(record.userOpHash);
-      return hint ? this.verifiedReceipt(record, hint) : undefined;
+      // A bundler can stop reporting an operation it, or another bundler, included: its receipt window passed, or
+      // the bundler was restarted or replaced. Once the nonce has moved, the EntryPoint's own events find it.
+      let failure: { error: unknown } | undefined;
+      const hint = await this.bundlerHint(record.userOpHash).catch((error: unknown) => { failure = { error }; return undefined; });
+      const hinted = hint ? await this.verifiedReceipt(record, hint).catch((error: unknown) => { failure ??= { error }; return undefined; }) : undefined;
+      if (hinted) return hinted;
+      // A failed or unverifiable hint is reported only when the events do not settle it either.
+      const found = await this.searchOperation(record).catch((error: unknown) => { throw failure ? failure.error : error; });
+      if (found || !failure) return found;
+      throw failure.error;
     }
     // The seller's facilitator submits an x402 payment, possibly through another bundler, so its reported
     // transaction and, once the payment's nonce lane has moved, the EntryPoint's own events are hints too.
@@ -323,8 +331,9 @@ export class WalletChain {
       ?? this.searchOperation(record);
   }
   /**
-   * Finds an operation's bundle in the EntryPoint's events, searching forward from the block it was signed at.
-   * Only runs once the operation's nonce is used, so an unspent payment costs one read. Each call covers at most
+   * Finds an operation's bundle in the EntryPoint's events, searching forward from the block it was signed at
+   * (a recent window for a record signed before that block was kept). Only runs once the operation's nonce is
+   * used, so a pending operation costs one read. Each call covers at most
    * SEARCH_PER_PASS blocks and records how far it got in `searchedBlock`, so an old payment is still reached.
    */
   async searchOperation(record: OperationRecord): Promise<ChainReceipt | undefined> {

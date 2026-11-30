@@ -9,7 +9,8 @@ import { fixture, args } from "../scripts/wallet-pipeline-fixture.mjs";
 import { canonicalJson } from "../src/config.ts";
 
 test("process death at journal commits or after relay acceptance never produces a second operation", async t => {
-  const states = ["preparing", "approval_required", "failed", "signed", "submitting", "submission_unknown", "submitted", "confirmed", "reverted"];
+  // A new transfer is journaled first as approval_required or signed; it never commits preparing or failed.
+  const states = ["approval_required", "signed", "submitting", "submission_unknown", "submitted", "confirmed", "reverted"];
   const boundaries = [...states, "relay_accepted", ...states.flatMap(status => ["temporary_flushed", "renamed", "directory_flushed"].map(point => `journal_${status}:${point}`))];
   for (const boundary of boundaries) await t.test(boundary, async t => {
     const f = await fixture(t), id = randomUUID();
@@ -30,7 +31,7 @@ test("process death at journal commits or after relay acceptance never produces 
     if (before.length && f.submissions.length) assert.deepEqual(f.submissions[0], before[0]);
     const all = [...before, ...f.submissions];
     assert.ok(new Set(all.map(canonicalJson)).size <= 1);
-    if (!boundary.includes("approval_required") && !boundary.includes("failed")) assert.ok(all.length > 0);
+    if (!boundary.includes("approval_required")) assert.ok(all.length > 0);
     await f.store.session(async s => {
       const { Journal } = await import("../src/wallet/journal.ts");
       const journal = await Journal.open(s); assert.equal(journal.data.records.length, 1); assert.equal(journal.data.records[0].requestId, id);

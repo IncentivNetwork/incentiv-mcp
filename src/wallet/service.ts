@@ -13,7 +13,7 @@ import { publicWallet, unlockWallet, WalletError } from "./keystore.js";
 import { RpcDisagreementError } from "./errors.js";
 import { rpcOutage } from "./outage.js";
 import { localWalletStore, type WalletSession, type WalletStore } from "./store.js";
-import { archivedSchema, Journal, digest, holdsMainNonce, intentSchema, ownsNonce, signedReplacements, terminal, type Intent, type OperationRecord } from "./journal.js";
+import { archivedSchema, Journal, digest, holdsMainNonce, intentSchema, ownsNonce, signedReplacements, terminal, unsignedReviewLapsed, type Intent, type OperationRecord } from "./journal.js";
 import { addSpend, authorize, limitsSchema, newAdministration, policyViolations, registryParentAllowed, x402QuoteViolations, x402Violations, type Limits, type Spend } from "./policy.js";
 import { MIN_SWAP_REMAINING_SECONDS, REORG_MARGIN_BLOCKS, SWAP_DEADLINE_SECONDS, WalletChain, isTransportFailure, type ChainState } from "./chain.js";
 import { validateOperation } from "./validate.js";
@@ -308,8 +308,11 @@ export class WalletService {
       const limits = await this.enabled(s);
       const journal = await Journal.open(s);
       const intent = intentSchema.parse(await this.chain.normalize(kind, args).catch((error: unknown) => { throw rpcOutage(error); }));
+      const now = Date.now();
       let r = journal.data.records.find(r => r.requestId === requestId);
-      if ((r && r.intentHash !== digest(intent)) || (!r && (journal.data.probes?.some(p => p.requestId === requestId) || journal.data.archived?.some(a => a.requestId === requestId)))) throw new WalletError("idempotency_conflict", "This request ID is permanently bound to a different intent");
+      const transferOrSwap = kind === "transfer" || kind === "swap";
+      if (transferOrSwap && r && unsignedReviewLapsed(r, now)) r = undefined;
+      if ((r && r.intentHash !== digest(intent)) || (!r && (journal.data.probes?.some(p => p.requestId === requestId) || journal.data.archived?.some(a => a.requestId === requestId)))) throw new WalletError("idempotency_conflict", "This request ID is bound to a different intent");
       // A finished request is returned as it is; only work that can still spend needs the strict settlement recheck.
       if (r && terminal(r.status)) return result(r);
       await this.reconcile(journal, true);
@@ -343,7 +346,20 @@ export class WalletService {
         if (r.approval && r.approval.expiresAt <= Date.now()) { await journal.transition(r, "expired"); return result(r); }
         await journal.transition(r, "preparing");
       }
-      r ??= await journal.create(requestId, intent);
+      // Transfers and swaps are journaled only once they await review or are signed: refusals take no capacity.
+      const draft = !r && transferOrSwap;
+      if (draft) journal.pruneUnsigned(now);
+      r ??= draft ? journal.draft(requestId, intent) : await journal.create(requestId, intent);
+      // A new review request is refused, unjournaled, once too many already await review.
+      const review = async (record: OperationRecord) => {
+        // Preparation can outlast a saved review, which then returns as a new one: capped, with a fresh day.
+        const at = Date.now(), renewed = journal.saved(record) && unsignedReviewLapsed(record, at);
+        // The user's own local test transfer is not capped.
+        const open = !prepareOnly && (!journal.saved(record) || renewed) ? journal.openReviews(at) : undefined;
+        if (open && open.count >= MAX_OPEN_REVIEWS) throw new WalletError("policy_denied", `${MAX_OPEN_REVIEWS} transfers or swaps already await local review or were just refused after it, so this one was not recorded. Retry after ${new Date(open.nextLapse!).toISOString()}, when the first of them lapses, or have the user approve one with incentiv-mcp wallet approve REQUEST_ID and retry that request within five minutes`);
+        if (renewed) record.createdAt = at;
+        await journal.transition(record, "approval_required"); return result(record);
+      };
       try {
         if (existing && isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent);
         const state = await this.chain.state(s.envelope);
@@ -370,7 +386,7 @@ export class WalletService {
         if (violations.includes("exposure_limit")) delete r.approval;
         if (violations.length && (!r.approval || r.approval.liveTest)) {
           delete r.approval;
-          r.reasons = violations; await journal.transition(r, "approval_required"); return result(r);
+          r.reasons = violations; return await review(r);
         }
         if (r.approval && (r.approval.intentHash !== r.intentHash || r.approval.userOpHash !== validated.hash || r.approval.operationDigest !== digest(r.operation) || r.approval.expiresAt <= Date.now())) throw new WalletError("approval_required", "Approval no longer matches the exact operation");
         // Cross-check nonce again immediately before the signature, after asynchronous simulation.
@@ -383,23 +399,27 @@ export class WalletService {
         assertDeploysOnce(fresh.deployed, journal);
         const finalViolations = policyViolations(limits, { ...this.registryPolicy(intent), token: intent.token, tokenOut: intent.tokenOut, amount: intent.amount, to: intent.to, swap: kind === "swap", slippage: intent.slippageBps, spend: validated.spend, used: journal.used(), balances: freshBalances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
         if (finalViolations.includes("exposure_limit") || (finalViolations.length && (!r.approval || r.approval.liveTest))) {
-          r.reasons = finalViolations; delete r.approval; await journal.transition(r, "approval_required"); return result(r);
+          r.reasons = finalViolations; delete r.approval; return await review(r);
         }
         if (!covers(freshBalances, journal, validated.spend, r)) throw new WalletError("policy_denied", "Balance changed before signing");
         if (prepareOnly || (!this.signingEnabled && !this.liveTestApproved(s, r))) {
-          r.reasons = ["release_test_approval_required"]; await journal.transition(r, "approval_required"); return result(r);
+          r.reasons = ["release_test_approval_required"]; return await review(r);
         }
         await this.canSubmit(s, r);
         if (r.approval && r.approval.expiresAt <= Date.now()) throw new WalletError("approval_required", "Exact-operation approval expired before signing");
         if (r.deadline && r.deadline <= Math.floor(Date.now() / 1000) + MIN_SWAP_REMAINING_SECONDS) throw new WalletError("validation_failed", "Operation deadline is too close");
         r.operation!.signature = await this.signRaw(s, validated.hash);
         await this.canSubmit(s, r);
+        // The receipt search starts here if the bundler cannot report this operation.
+        r.fromBlock = fresh.block.toString();
         await journal.transition(r, "signed"); // fsync completes before any submission.
       } catch (error) {
         // An RPC outage says nothing about the request, so its ID and any local approval stay usable.
         const mapped = rpcOutage(error), failure = mapped instanceof WalletError ? mapped : undefined;
         // Without an approval the operation may have been rebuilt, so earlier reasons may not describe it; a retry evaluates it again.
-        if (r.status === "preparing" && TEMPORARY_ERRORS.includes(failure?.code ?? "")) { r.lastError = failure!.code; if (!r.approval) delete r.reasons; await journal.transition(r, "approval_required"); }
+        // A draft is dropped: a retry of its request ID is evaluated afresh.
+        if (!journal.saved(r)) { /* nothing journaled */ }
+        else if (r.status === "preparing" && TEMPORARY_ERRORS.includes(failure?.code ?? "")) { r.lastError = failure!.code; if (!r.approval) delete r.reasons; await journal.transition(r, "approval_required"); }
         else if (r.status === "preparing") { r.lastError = failure?.code ?? "validation_failed"; await journal.transition(r, "failed"); }
         if (failure) throw failure;
         throw new WalletError("validation_failed", "Local operation preparation failed");
@@ -1011,7 +1031,9 @@ export class WalletService {
         if (state.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", "Reviewed gas fee no longer covers the current base fee");
       }
       await this.chain.simulate(validated);
-      r.approval = { intentHash: r.intentHash, userOpHash: r.userOpHash, operationDigest: digest(unsigned), policyDigest: digest(s.envelope.policy), expiresAt: Math.min(Date.now() + 300_000, r.deadline ? (r.deadline - MIN_SWAP_REMAINING_SECONDS) * 1000 : Infinity), ...(liveTest ? { liveTest: { requestId: r.requestId, policyDigest: digest(s.envelope.policy) } } : {}) };
+      const approvedAt = Date.now();
+      assertReviewCurrent(r, approvedAt);
+      r.approval = { intentHash: r.intentHash, userOpHash: r.userOpHash, operationDigest: digest(unsigned), policyDigest: digest(s.envelope.policy), expiresAt: Math.min(approvedAt + 300_000, r.deadline ? (r.deadline - MIN_SWAP_REMAINING_SECONDS) * 1000 : Infinity), ...(liveTest ? { liveTest: { requestId: r.requestId, policyDigest: digest(s.envelope.policy) } } : {}) };
       r.sequence = ++journal.data.sequence; await journal.save();
     });
   }
@@ -1238,6 +1260,8 @@ async function confirmationRead<T>(read: () => Promise<T>): Promise<T | undefine
 }
 
 const MAX_LINK_ATTEMPTS = 8;
+/** Transfers and swaps that may await local review at once; new review requests beyond it are refused unjournaled. */
+const MAX_OPEN_REVIEWS = 32;
 /** A failed read in the checks before a signed payment is sent or resent: this call sends nothing, and the record keeps its request ID. */
 function rethrowSendCheckError(error: unknown): never {
   if (!rpcFault(error)) throw error;
@@ -1282,8 +1306,15 @@ function registryNextAction(kind: Intent["kind"], code: string) {
 const GAS_FIXABLE_ERRORS = ["policy_denied", "simulation_failed", "validation_failed"];
 const nativeGasHint = (cfg: Config, gasToken: string) => gasToken === "native" ? "" : ` To pay gas in ${cfg.identity.nativeSymbol} instead, review again with --native-gas.`;
 
+const LAPSED_REVIEW_ACTION = "This review lapsed. Retry with the same request ID and review the new operation if approval is required.";
+
+function assertReviewCurrent(r: OperationRecord, now: number) {
+  if (unsignedReviewLapsed(r, now)) throw new WalletError("approval_required", LAPSED_REVIEW_ACTION);
+}
+
 /** Every policy exception records its reasons. Without any, a retry re-evaluates the request, so there is nothing to approve. */
 export function assertNeedsApproval(r: OperationRecord) {
+  assertReviewCurrent(r, Date.now());
   if (r.status === "approval_required" && !r.reasons?.length) throw new WalletError("validation_failed", "This request does not need terminal approval; retry it with the same request ID");
 }
 
@@ -1451,7 +1482,8 @@ function result(r: OperationRecord) {
   const eventMissing = r.status === "confirmed" && r.lastError === "registry_event_missing";
   const registryError = eventMissing || (r.status === "reverted" && isRegistryIntent(r.intent) && r.lastError?.startsWith("registry_")) ? r.lastError : undefined;
   const interrupted = r.status === "approval_required" && TEMPORARY_ERRORS.includes(r.lastError ?? "");
-  return { request_id: r.requestId, intent, registry_error: registryError, ...(eventMissing ? { next_action: "The operation succeeded on-chain but its registry event was not found. Check get_agent_registry_status before relying on this change." } : registryError ? { next_action: registryNextAction(r.intent.kind, registryError) } : interrupted ? { next_action: `${r.lastError === "registry_factory_not_allowed" ? "The Agent Registry does not currently allow this account's factory. Retry with the same request ID once it does, while the Portal approval is still valid" : r.lastError === "registry_parent_not_eligible" ? "The Agent Registry does not currently accept this Portal account as a parent. Retry with the same request ID once it does, while the Portal approval is still valid"
+  const lapsed = unsignedReviewLapsed(r, Date.now());
+  return { request_id: r.requestId, intent, registry_error: registryError, ...(lapsed ? { next_action: LAPSED_REVIEW_ACTION } : eventMissing ? { next_action: "The operation succeeded on-chain but its registry event was not found. Check get_agent_registry_status before relying on this change." } : registryError ? { next_action: registryNextAction(r.intent.kind, registryError) } : interrupted ? { next_action: `${r.lastError === "registry_factory_not_allowed" ? "The Agent Registry does not currently allow this account's factory. Retry with the same request ID once it does, while the Portal approval is still valid" : r.lastError === "registry_parent_not_eligible" ? "The Agent Registry does not currently accept this Portal account as a parent. Retry with the same request ID once it does, while the Portal approval is still valid"
       : r.lastError === "registry_limit_reached" ? "This Portal account has reached its agent limit. Retry with the same request ID if the limit changes, while the Portal approval is still valid"
       : r.lastError === "operation_pending" ? "Check the pending operation with get_agent_operation and retry with the same request ID once it settles"
       : r.lastError === "registry_approval_outlasts_policy" ? "The Portal approval lasts past the local wallet policy's expiry. Once the user renews the policy with incentiv-mcp setup, retry with the same request ID while the Portal approval is still valid" : "A temporary RPC failure interrupted this request. Retry with the same request ID"}${r.reasons?.length ? "." : "; terminal approval is not needed."}` } : {}), status: r.status, user_op_hash: r.userOpHash, replacement_user_op_hash: r.replacement?.userOpHash, prior_replacement_user_op_hash: r.priorReplacement?.userOpHash, transaction_hash: r.transactionHash, actual_native_gas_cost_wei: nativeGas, reasons: r.status === "approval_required" ? r.reasons : undefined, attempts: r.attempts, last_error: ["confirmed", "reverted", "superseded"].includes(r.status) ? undefined : r.lastError };
