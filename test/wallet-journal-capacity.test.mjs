@@ -3,6 +3,7 @@ import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { fixture, args, password } from "../scripts/wallet-pipeline-fixture.mjs";
 import { Journal, REFUSED_RETENTION_MS, UNSIGNED_RETENTION_MS, digest } from "../src/wallet/journal.ts";
+import { assertNeedsApproval } from "../src/wallet/service.ts";
 
 // Above the fixture policy's per-transaction limit, so each request needs local review.
 const overLimit = id => ({ ...args(id), amount: "0.00000000000002" });
@@ -68,12 +69,33 @@ test("a lapsed review is evaluated afresh and an active approval survives the la
   assert.equal((await f.service.send("transfer", overLimit(expired))).status, "approval_required");
   await f.service.approve(approved, password, digest((await f.service.review(approved)).records[0]));
   await age(f, UNSIGNED_RETENTION_MS + 1000);
-  await assert.rejects(f.service.approve(expired, password, digest((await f.service.review(expired)).records[0])),
+  const [lapsed] = (await f.service.review(expired)).records;
+  assert.throws(() => assertNeedsApproval(lapsed), /review lapsed/);
+  assert.match((await f.service.operation(expired)).next_action, /Retry with the same request ID/);
+  assert.equal((await f.service.operation(approved)).next_action, undefined);
+  await assert.rejects(f.service.approve(expired, password, digest(lapsed)),
     e => e.code === "approval_required" && /review lapsed/.test(e.message));
   assert.equal((await f.service.send("transfer", overLimit(retried))).status, "approval_required");
   const { records } = await journalOf(f);
   assert.deepEqual(records.map(r => r.requestId).sort(), [retried, approved].sort());
   assert.ok(records.find(r => r.requestId === retried).createdAt > records.find(r => r.requestId === approved).createdAt);
+});
+
+test("a review that lapses during simulation cannot receive a new approval", async t => {
+  const f = await fixture(t), id = randomUUID();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  await f.service.send("transfer", overLimit(id));
+  await age(f, UNSIGNED_RETENTION_MS - 1000);
+  const [record] = (await f.service.review(id)).records;
+  const simulation = f.chain.simulate;
+  f.chain.simulate = async operation => {
+    await simulation(operation);
+    now += 1001;
+  };
+  await assert.rejects(f.service.approve(id, password, digest(record)),
+    e => e.code === "approval_required" && /review lapsed/.test(e.message));
+  assert.equal((await journalOf(f)).records[0].approval, undefined);
 });
 
 test("reviews refused on retry count against the cap for ten minutes", async t => {
