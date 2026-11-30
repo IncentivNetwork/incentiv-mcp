@@ -9,6 +9,7 @@ import { Ctx } from "../src/context.ts";
 import { verifyNetwork } from "../src/network.ts";
 import { bundlerRpc } from "../src/userop.ts";
 import { WalletChain } from "../src/wallet/chain.ts";
+import { remoteClient } from "../src/bridge.ts";
 
 test("deleting the emergency-disable marker does not resume signing", async t => {
   const f = await fixture(t);
@@ -107,4 +108,5 @@ test("verification, chain reads, bundler and explorer requests reject redirects"
   await rejectsRedirect(() => new WalletChain(ctx).clients[0].getChainId());
   await rejectsRedirect(() => bundlerRpc(ctx, "eth_supportedEntryPoints", []));
   await rejectsRedirect(() => ctx.indexer.listBlocks({ max: 1 }));
+  await rejectsRedirect(() => remoteClient(MAINNET, "base").getChainId());
 });

@@ -2958,6 +2958,22 @@ test("unpaid transport errors show diagnostics only for listed sites and preserv
   }
 });
 
+test("an unlisted site's connection failure gets a fixed description, never the error text", async t => {
+  const f = await x402Fixture(t, { policy: { ...x402Policy, origins: { mode: "any" } } });
+  f.service.http = async () => { throw Object.assign(new Error("getaddrinfo ENOTFOUND seller-chosen-text"), { code: "ENOTFOUND" }); };
+  await assert.rejects(f.service.x402Requirements({ url: URL_ }), e => /the host name did not resolve/.test(e.message) && !e.message.includes("seller-chosen-text"));
+  f.service.http = async () => { throw new Error("The resource did not answer in time"); };
+  await assert.rejects(f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() }), e => /the resource did not answer in time/.test(e.message));
+});
+
+test("a quote reports damaged wallet storage rather than a busy wallet", async t => {
+  const f = await x402Fixture(t);
+  const session = f.store.session.bind(f.store);
+  let calls = 0;
+  f.store.session = fn => ++calls === 2 ? Promise.reject(new WalletError("wrapping_key_missing", "missing")) : session(fn);
+  await assert.rejects(f.service.x402Requirements({ url: URL_ }), { code: "wrapping_key_missing" });
+});
+
 test("an x402 check that sees the disable marker records the disable", async t => {
   const f = await x402Fixture(t);
   await f.store.disable();

@@ -564,7 +564,7 @@ export class WalletService {
     const result = await pending;
     if ("error" in result) {
       if (listed || result.error instanceof WalletError) throw result.error;
-      throw new WalletError("x402_request_failed", "Could not complete the request to the resource");
+      throw new WalletError("x402_request_failed", `The resource could not be reached, so nothing was paid${transportDiagnostic(result.error, false)}.`);
     }
     const { response } = result;
     if (httpSucceeded(response.status) && !response.incomplete) return { url: req.url, payment_required: false, content: unpaidContent(response, listed), next_action: listed ? "This request needs no payment; its answer is in content." : "This request needs no payment. Its answer is withheld because the site is not on the local x402 site list." };
@@ -584,7 +584,7 @@ export class WalletService {
       const reasons = violations(accepted);
       return disabled ? ["wallet_disabled", ...reasons] : reasons;
     }).catch((error: unknown) => {
-      if (error instanceof WalletError && error.code === "wallet_recovery_required") throw error;
+      if (error instanceof WalletError && WALLET_DAMAGE_CODES.includes(error.code)) throw error;
       return ["wallet_unavailable"];
     }) : undefined;
     return {
@@ -694,8 +694,7 @@ export class WalletService {
       if (neverSent(error)) await restoreProbe();
       if (error instanceof WalletError) throw error;
       const uncertain = !neverSent(error) && !replayable(req) ? " The resource may have received this POST, so this wallet does not send it again under this request ID." : "";
-      const diagnostic = siteListed(limits) && error instanceof Error ? `: ${error.message.slice(0, 200)}` : "";
-      throw new WalletError("x402_request_failed", `The resource could not be reached, so nothing was paid${diagnostic}.${uncertain}`);
+      throw new WalletError("x402_request_failed", `The resource could not be reached, so nothing was paid${transportDiagnostic(error, siteListed(limits))}.${uncertain}`);
     });
     if (httpSucceeded(unpaid.status) && !unpaid.incomplete) {
       await bind("not_required");
@@ -1463,6 +1462,23 @@ function sellerSettlement(settled: SettleResponse | undefined, account: string) 
  * with them after the request went out, so only the transport's own connection state (sentNothing) counts them.
  */
 const NEVER_SENT_CODES = ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ERR_TLS_CERT_ALTNAME_INVALID", "CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY"];
+/** Wallet errors that mean its storage needs attention; a quote reports them rather than a busy wallet. */
+const WALLET_DAMAGE_CODES: string[] = ["wallet_recovery_required", "keystore_authentication_failed", "wrapping_key_invalid", "wrapping_key_missing", "keystore_missing", "unsupported_wallet_version"];
+/** Fixed descriptions of common connection failures, which carry no text from the site. */
+const TRANSPORT_FAILURES: Record<string, string> = {
+  ENOTFOUND: "the host name did not resolve", EAI_AGAIN: "the host name did not resolve", ECONNREFUSED: "the connection was refused",
+  ECONNRESET: "the connection was reset", ETIMEDOUT: "the connection timed out",
+};
+/**
+ * Why a request to an x402 site failed. A listed site's error text is shown; for any other site only a fixed
+ * description is, since connection errors such as certificate name mismatches can carry text the site chose.
+ */
+function transportDiagnostic(error: unknown, siteListed: boolean): string {
+  if (!(error instanceof Error)) return "";
+  if (siteListed) return `: ${error.message.slice(0, 200)}`;
+  const known = error.message === "The resource did not answer in time" ? "the resource did not answer in time" : TRANSPORT_FAILURES[(error as { code?: string }).code ?? ""];
+  return known ? `: ${known}` : "";
+}
 function neverSent(error: unknown) {
   return error instanceof WalletError || sentNothing(error) || NEVER_SENT_CODES.includes((error as { code?: string } | undefined)?.code ?? "");
 }
