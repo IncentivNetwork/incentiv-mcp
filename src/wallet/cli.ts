@@ -4,7 +4,7 @@ import { createInterface } from "node:readline/promises";
 import { timingSafeEqual } from "node:crypto";
 import { formatUnits } from "viem";
 import { z } from "zod";
-import { loadConfig, parseConfig, withoutAgentRegistry, type Config } from "../config.js";
+import { loadConfig, MAINNET, parseConfig, withoutAgentRegistry, type Config } from "../config.js";
 import { Ctx } from "../context.js";
 import { publicWallet, WalletError } from "./keystore.js";
 import { assertNeedsApproval, WALLET_CANDIDATE_SIGNING_ENABLED, WalletService } from "./service.js";
@@ -159,7 +159,29 @@ async function clearX402Archive(service: WalletService, days = "90") {
   finally { administration.fill(0); }
 }
 
+/**
+ * Emergency disable. The marker needs only the wallet directory, so a network configuration that no longer loads
+ * never blocks it. Recording it in the authenticated policy, which can need the lock and a network check, keeps a
+ * deleted marker from re-enabling the wallet.
+ */
+async function disableWallet(profile: string): Promise<void> {
+  let config: Config | undefined;
+  try { config = loadConfig(); } catch { /* reported below, without echoing configuration contents */ }
+  const store = localWalletStore(config ?? MAINNET, profile);
+  await store.disable();
+  console.error("Wallet disabled. Already-submitted signatures cannot be revoked.");
+  if (!config) { console.error("The network configuration did not load, so the disable is not yet recorded in the wallet policy. Keep the disabled marker; fix the configuration and run this command again."); return; }
+  let latched: boolean | undefined, code: string | undefined;
+  try { latched = await new WalletService(new Ctx(config), store).latchDisable(); }
+  catch (error) { code = error instanceof WalletError || error instanceof NetworkError ? error.code : undefined; }
+  console.error(latched ? "Recorded in the wallet policy: re-enabling requires the administration passphrase."
+    : latched === false ? "No wallet policy is configured, so nothing can be signed until setup."
+    : code === "wallet_recovery_required" ? "The wallet needs recovery, so the disable could not be recorded in its policy. Keep the disabled marker; nothing is signed until the wallet is recovered."
+    : `Could not record it in the wallet policy now (${code ?? "unexpected error"}). Keep the disabled marker: the next wallet check that sees it records the disable, or run this command again.`);
+}
+
 export async function runWalletCli(args: string[], profile = "default"): Promise<void> {
+  if (args.length === 1 && args[0] === "disable") { await disableWallet(profile); return; }
   const config = loadConfig(), service = new WalletService(new Ctx(config), localWalletStore(config, profile));
   if (args.length === 1 && args[0] === "doctor") {
     const bundler = async () => { const entryPoints = await bundlerRpc(new Ctx(config), "eth_supportedEntryPoints", []) as string[]; if (!entryPoints.some(a => a.toLowerCase() === config.identity.entryPoint.address.toLowerCase())) throw new NetworkError("wallet_network_mismatch", "Bundler does not support the pinned EntryPoint"); };
@@ -167,17 +189,6 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
     const result = (check: PromiseSettledResult<void>) => check.status === "fulfilled" ? { ok: true } : { ok: false, code: check.reason?.code ?? "verification_failed", message: check.reason instanceof NetworkError ? check.reason.message : "Verification failed" };
     console.error(JSON.stringify({ network: result(checks[0]), bundler: result(checks[1]), rpc_scope: "local", remote_bridge_checks: "on_bridge_use", candidate_signing_enabled: WALLET_CANDIDATE_SIGNING_ENABLED, signing_release_approved: WALLET_CANDIDATE_SIGNING_ENABLED, wallet_storage_accessed: false }, null, 2));
     if (checks.some(check => check.status === "rejected")) process.exitCode = 1;
-    return;
-  }
-  if (args.length === 1 && args[0] === "disable") {
-    await service.store.disable();
-    console.error("Wallet disabled. Already-submitted signatures cannot be revoked.");
-    // The marker alone stops signing at once. Recording it in the authenticated policy, which can need the lock
-    // and a network check, keeps a deleted marker from re-enabling the wallet.
-    const latched = await service.latchDisable().catch(() => undefined);
-    console.error(latched ? "Recorded in the wallet policy: re-enabling requires the administration passphrase."
-      : latched === false ? "No wallet policy is configured, so nothing can be signed until setup."
-      : "Could not record it in the wallet policy now. Keep the disabled marker: the next wallet check that sees it records the disable, or run this command again.");
     return;
   }
   if (args.length === 3 && args[0] === "test-transfer" && args[1] === "--request") { requireTerminal(); await testTransfer(service, args[2]); return; }

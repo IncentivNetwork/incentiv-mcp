@@ -2912,6 +2912,22 @@ test("an error answer from an unlisted site is withheld too, and its media type 
   assert.equal((await listed.service.x402Requirements({ url: URL_ })).content.text, "leaked page");
 });
 
+test("a payment offer carries the seller's description only from a listed site", async t => {
+  const listed = await x402Fixture(t);
+  assert.equal((await listed.service.x402Requirements({ url: URL_ })).description, "Weather");
+  const open = await x402Fixture(t, { policy: { ...x402Policy, origins: { mode: "any" } } });
+  const offer = await open.service.x402Requirements({ url: URL_ });
+  assert.equal(offer.payment_required, true); assert.equal(offer.description, undefined);
+});
+
+test("an x402 check that sees the disable marker records the disable", async t => {
+  const f = await x402Fixture(t);
+  await f.store.disable();
+  await assert.rejects(f.service.x402Requirements({ url: URL_ }), { code: "wallet_locked" });
+  assert.equal(f.seen.unpaid, 0);
+  assert.equal(await f.store.session(async s => s.envelope.policy.enabled), false);
+});
+
 test("a withheld answer keeps only a well-formed media type", async () => {
   const { unpaidContent } = await import("../src/x402/request.ts");
   const withType = type => unpaidContent({ status: 200, headers: type === undefined ? {} : { "content-type": type }, body: Buffer.from("x"), truncated: false }, false).content_type;

@@ -51,6 +51,14 @@ test("a wallet status check that sees the marker records the disable", async t =
   assert.equal(await f.store.session(async s => s.envelope.policy.enabled), false);
 });
 
+test("a status check records the disable even when the network is down", async t => {
+  const f = await fixture(t);
+  await f.store.disable();
+  f.chain.state = async () => { throw new Error("rpc down"); };
+  await assert.rejects(f.service.get());
+  assert.equal(await f.store.session(async s => s.envelope.policy.enabled), false);
+});
+
 test("remote endpoints require HTTPS; plain HTTP is accepted only for loopback", () => {
   const withEndpoints = endpoints => ({ ...MAINNET, endpoints: { ...MAINNET.endpoints, ...endpoints } });
   for (const url of ["http://rpc.example.com", "http://10.0.0.5:8545", "http://192.168.1.2", "http://node.localhost:3000"]) {

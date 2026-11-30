@@ -952,6 +952,8 @@ export class WalletService {
   }
   async get() {
     return this.store.session(async s => {
+      // Recorded before any network read, so an RPC outage does not skip it.
+      const latched = await latchDisabled(s);
       const journal = await Journal.open(s, !s.envelope.policy.configured);
       await this.reconcile(journal);
       const state = await this.chain.state(s.envelope).catch((error: unknown) => { throw rpcOutage(error); }), policy = s.envelope.policy;
@@ -959,7 +961,7 @@ export class WalletService {
       const reserved: Spend = {};
       for (const r of journal.data.records.filter(r => ownsNonce(r.status))) for (const [token, amount] of Object.entries(r.reservation)) addSpend(reserved, token, BigInt(amount));
       const spendable = Object.fromEntries(Object.entries(balances).map(([token, amount]) => [token, (BigInt(amount) > BigInt(reserved[token] ?? "0") ? BigInt(amount) - BigInt(reserved[token] ?? "0") : 0n).toString()]));
-      const disabled = await latchDisabled(s) || !policy.enabled;
+      const disabled = latched || !policy.enabled;
       const gasDeposit = await this.chain.gasDeposit(s.envelope);
       // release_approved is retained as a legacy alias for the local signing gate.
       // It never attests to public release review or npm publication.
