@@ -38,7 +38,7 @@ export class Ctx {
   private tokenListInflight?: Promise<void>;
 
   constructor(readonly config: Config) {
-    this.client = createPublicClient({ transport: http(config.endpoints.rpcUrls[0], { timeout: 20_000 }) });
+    this.client = createPublicClient({ transport: http(config.endpoints.rpcUrls[0], { fetchOptions: { redirect: "error" }, timeout: 20_000 }) });
     this.indexer = makeIndexer(config);
   }
 

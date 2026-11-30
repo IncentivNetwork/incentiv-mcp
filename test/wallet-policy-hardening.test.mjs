@@ -5,6 +5,10 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { fixture, args } from "../scripts/wallet-pipeline-fixture.mjs";
 import { loadConfig, MAINNET, parseConfig } from "../src/config.ts";
+import { Ctx } from "../src/context.ts";
+import { verifyNetwork } from "../src/network.ts";
+import { bundlerRpc } from "../src/userop.ts";
+import { WalletChain } from "../src/wallet/chain.ts";
 
 test("deleting the emergency-disable marker does not resume signing", async t => {
   const f = await fixture(t);
@@ -71,4 +75,24 @@ test("remote endpoints require HTTPS; plain HTTP is accepted only for loopback",
   for (const url of ["http://localhost:8545", "http://127.0.0.1:8545", "http://[::1]:8545", "https://rpc.example.com"]) {
     assert.equal(loadConfig({ INCENTIV_RPC_URL: url }).endpoints.rpcUrls[0], new URL(url).href, url);
   }
+});
+
+test("verification, chain reads, bundler and explorer requests reject redirects", async t => {
+  const requestModes = [];
+  t.mock.method(globalThis, "fetch", async (_url, options) => {
+    requestModes.push(options.redirect);
+    throw new TypeError("redirect rejected");
+  });
+  const ctx = new Ctx(MAINNET);
+  const rejectsRedirect = async request => {
+    requestModes.length = 0;
+    await assert.rejects(request);
+    assert.ok(requestModes.length > 0);
+    assert.ok(requestModes.every(mode => mode === "error"), JSON.stringify(requestModes));
+  };
+  await rejectsRedirect(() => verifyNetwork(MAINNET, undefined, "local"));
+  await rejectsRedirect(() => ctx.client.getChainId());
+  await rejectsRedirect(() => new WalletChain(ctx).clients[0].getChainId());
+  await rejectsRedirect(() => bundlerRpc(ctx, "eth_supportedEntryPoints", []));
+  await rejectsRedirect(() => ctx.indexer.listBlocks({ max: 1 }));
 });

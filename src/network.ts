@@ -60,7 +60,7 @@ const rpcRequest: RpcRequest = async (url, method, params) => {
     let reason = "invalid RPC response", retry = false;
     try {
       const response = await fetch(url, {
-        method: "POST", headers: { "content-type": "application/json" },
+        redirect: "error", method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: AbortSignal.timeout(20_000),
       });
       if (!response.ok) {

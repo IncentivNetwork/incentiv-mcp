@@ -7,6 +7,8 @@ The built-in network configuration in `src/mainnet.json` has four parts:
 - `accountCreationCode`: the unparameterized BeaconProxy creation bytecode, authenticated by the identity's `accountInitCodeHash`.
 - `endpoints`: RPC arrays, bundler and explorer URLs, and the Portal URL that agent links open (`portalUrl`, required when the manifest enables the Agent Registry; it must be an `https://` URL on `incentiv.io` or one of its subdomains). Endpoint changes do not change either ID. RPC, bundler and explorer URLs must use `https://`; plain `http://` is accepted only for loopback hosts (`localhost`, `127.0.0.0/8`, `[::1]`) for local development. This applies to configuration files and to the `INCENTIV_*_URL` environment overrides. A configuration that names a plain-HTTP remote endpoint now fails to load with a validation error; switch it to HTTPS. A saved policy that trusts such an origin still opens, and that origin simply never matches a configured RPC.
 
+RPC, bundler and explorer API requests reject redirects. Configure the final endpoint URL, including its path.
+
 All objects are validated strictly. Unknown fields, missing pins, inconsistent bridge routes/endpoints, conflicting hashes for the same contract, unsupported algorithms, and stale IDs are rejected. All core capabilities are required in schema v1; bridge support can be disabled. Disabled bridge configuration is never used for remote reads or broadcasts.
 
 ## Custom configuration

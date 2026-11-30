@@ -43,7 +43,7 @@ export class IndexerClient {
       if (v === undefined) continue;
       url.searchParams.set(k, v === null ? "" : String(v));
     }
-    const res = await fetch(url, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(30_000) });
+    const res = await fetch(url, { redirect: "error", headers: { accept: "application/json" }, signal: AbortSignal.timeout(30_000) });
     if (!res.ok) {
       throw new Error(`Explorer API ${path} returned HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
     }

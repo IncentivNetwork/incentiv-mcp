@@ -568,7 +568,7 @@ export class WalletService {
     if (response.status !== 402) return { url: req.url, ...unpaidHttpFailure(response, listed) };
     const required = parsePaymentRequired(response);
     let accepted: PaymentRequirements | undefined, unsupported: string | undefined;
-    try { accepted = selectRequirements(required, this.ctx.config); }
+    try { accepted = selectRequirements(required, this.ctx.config, undefined, listed); }
     catch (error) { if (!(error instanceof WalletError)) throw error; unsupported = error.detail; }
     // Select and assess the offer under the same policy, which may have changed while the seller was answering.
     const reasons = accepted ? await this.store.session(async s => {
@@ -711,7 +711,7 @@ export class WalletService {
     }
     await bind("payment_required");
     // The cheapest option within max_amount that local policy allows; failing that, the cheapest, whose refusal says why.
-    const accepted = selectRequirements(required, cfg, o => BigInt(o.amount) <= maxAmount && !x402QuoteViolations(limits, xcfg.usdc, req.origin, o.payTo, o.amount).length);
+    const accepted = selectRequirements(required, cfg, o => BigInt(o.amount) <= maxAmount && !x402QuoteViolations(limits, xcfg.usdc, req.origin, o.payTo, o.amount).length, siteListed(limits));
     const amount = BigInt(accepted.amount);
     if (amount > maxAmount) throw new WalletError("x402_price_above_max", `The resource asks ${formatUnits(amount, USDC_DECIMALS)} USDC, above max_amount ${formatUnits(maxAmount, USDC_DECIMALS)}; nothing was paid`);
     const payTo = getAddress(accepted.payTo).toLowerCase();

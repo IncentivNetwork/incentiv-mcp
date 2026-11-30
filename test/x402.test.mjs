@@ -2920,6 +2920,30 @@ test("a payment offer carries the seller's description only from a listed site",
   assert.equal(offer.payment_required, true); assert.equal(offer.description, undefined);
 });
 
+test("unsupported x402 offers show seller labels only for listed sites", async t => {
+  const sellerLabels = { scheme: "seller scheme", network: "seller:network" };
+  const response = async () => ({
+    status: 402, headers: {}, truncated: false,
+    body: Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: URL_ }, accepts: [{ ...requirements, ...sellerLabels }] })),
+  });
+  for (const origins of [x402Policy.origins, { mode: "any" }]) {
+    const f = await x402Fixture(t, { policy: { ...x402Policy, origins } });
+    f.service.http = response;
+    const checkMessage = message => {
+      assert.match(message, /accepts no payment this wallet can make/);
+      for (const label of Object.values(sellerLabels)) assert.equal(message.includes(label), origins.mode === "allowlist");
+    };
+    const quote = await f.service.x402Requirements({ url: URL_ });
+    assert.equal(quote.payable, false);
+    checkMessage(quote.unsupported);
+    await assert.rejects(f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() }), error => {
+      assert.equal(error.code, "x402_unsupported");
+      checkMessage(error.message);
+      return true;
+    });
+  }
+});
+
 test("an x402 check that sees the disable marker records the disable", async t => {
   const f = await x402Fixture(t);
   await f.store.disable();

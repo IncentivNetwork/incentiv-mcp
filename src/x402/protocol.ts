@@ -78,14 +78,16 @@ export function usableRequirements(accepts: unknown[], { usdc, entryPoint }: Pic
  * A payable live option, or a reason why the requested payment is unsupported: the cheapest one `allowed` accepts,
  * such as one local policy lets this wallet pay, or else the cheapest, so a refusal can name its reasons.
  */
-export function selectRequirements(required: PaymentRequired, cfg: Config, allowed: (option: PaymentRequirements) => boolean = () => true): PaymentRequirements {
+export function selectRequirements(required: PaymentRequired, cfg: Config, allowed: (option: PaymentRequirements) => boolean = () => true, showOfferedLabels = false): PaymentRequirements {
   const options = usableRequirements(required.accepts, x402Config(cfg));
   const usable = options.find(allowed) ?? options[0];
   if (!usable) {
     const short = required.accepts.find(r => r && r.scheme === X402_SCHEME && r.network === X402_NETWORK && Number.isInteger(r.maxTimeoutSeconds) && r.maxTimeoutSeconds < X402_MIN_TIMEOUT_SECONDS);
     if (short) throw new WalletError("x402_unsupported", `The resource allows only ${short.maxTimeoutSeconds} seconds to pay, too short to prepare and send a payment (this wallet needs at least ${X402_MIN_TIMEOUT_SECONDS}); nothing was paid`);
+    const supported = `The resource accepts no payment this wallet can make (it needs ${X402_SCHEME} in USDC on ${X402_NETWORK})`;
+    if (!showOfferedLabels) throw new WalletError("x402_unsupported", supported);
     const offered = [...new Set(required.accepts.map(r => `${String(r?.scheme).slice(0, 40)} on ${String(r?.network).slice(0, 40)}`))].slice(0, 8).join(", ");
-    throw new WalletError("x402_unsupported", `The resource accepts no payment this wallet can make (it needs ${X402_SCHEME} in USDC on ${X402_NETWORK}; offered: ${offered})`);
+    throw new WalletError("x402_unsupported", `${supported}. Offered: ${offered}`);
   }
   return usable;
 }
