@@ -75,10 +75,11 @@ test("a lapsed review is evaluated afresh and an active approval survives the la
   assert.equal((await f.service.operation(approved)).next_action, undefined);
   await assert.rejects(f.service.approve(expired, password, digest(lapsed)),
     e => e.code === "approval_required" && /review lapsed/.test(e.message));
+  const before = Date.now();
   assert.equal((await f.service.send("transfer", overLimit(retried))).status, "approval_required");
   const { records } = await journalOf(f);
   assert.deepEqual(records.map(r => r.requestId).sort(), [retried, approved].sort());
-  assert.ok(records.find(r => r.requestId === retried).createdAt > records.find(r => r.requestId === approved).createdAt);
+  assert.ok(records.find(r => r.requestId === retried).createdAt >= before);
 });
 
 test("a review that lapses during simulation cannot receive a new approval", async t => {
@@ -96,6 +97,20 @@ test("a review that lapses during simulation cannot receive a new approval", asy
   await assert.rejects(f.service.approve(id, password, digest(record)),
     e => e.code === "approval_required" && /review lapsed/.test(e.message));
   assert.equal((await journalOf(f)).records[0].approval, undefined);
+});
+
+test("a review that lapses while its retry is prepared returns as a new review", async t => {
+  const f = await fixture(t), id = randomUUID();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  assert.equal((await f.service.send("transfer", overLimit(id))).status, "approval_required");
+  const simulation = f.chain.simulate;
+  f.chain.simulate = async operation => { await simulation(operation); now += UNSIGNED_RETENTION_MS + 1000; };
+  const result = await f.service.send("transfer", overLimit(id));
+  assert.equal(result.status, "approval_required");
+  assert.doesNotMatch(result.next_action ?? "", /review lapsed/);
+  const [record] = (await journalOf(f)).records;
+  assert.equal(record.createdAt, now);
 });
 
 test("reviews refused on retry count against the cap for ten minutes", async t => {
