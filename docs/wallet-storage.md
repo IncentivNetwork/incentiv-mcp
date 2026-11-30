@@ -41,8 +41,8 @@ Like any local hot wallet, neither storage mode separates the wallet from progra
 running as the same OS user. Linux Secret Service and Windows Credential Manager release the wrapping
 secret to any process in the user's session without a prompt, and the macOS
 Keychain item trusts the Node.js binary that created it. An agent that can run
-shell commands as that user can therefore reach the owner key, so the local policy
-applies to MCP tool calls rather than to the computer as a whole. Fund the wallet
+shell commands as that user can unlock the owner key and sign transactions
+outside the MCP spending limits. Fund the wallet
 with amounts you are comfortable keeping on this computer, and run AI apps with
 shell access as another OS user or in a sandbox if you prefer to keep the wallet
 out of their reach. Setup and `wallet policy configure` mention this before signing

@@ -19,7 +19,7 @@ import { localWalletStore, type WalletStore } from "./store.js";
 import { walletProfile } from "../wallet-profile.js";
 
 /** What the wallet policy cannot stop, shown before signing is enabled. Terminal only: never part of MCP output. */
-export const SAME_USER_LIMIT = "Keep in mind: this is a hot wallet on your computer. Policy limits apply to what AI apps ask it to do through MCP. Programs running as your OS user, including an AI app with shell access, can also reach its stored secret, as with any local hot wallet. Fund it with amounts you are comfortable keeping on this computer, and run AI apps with shell access as another OS user or in a sandbox if you prefer to keep the wallet out of their reach.";
+export const SAME_USER_LIMIT = "Keep in mind: this is a hot wallet on your computer. Policy limits apply to what AI apps ask it to do through MCP. Programs running as your OS user, including an AI app with shell access, can access the wallet's stored secret and sign transactions outside the MCP spending limits. Fund it with amounts you are comfortable keeping on this computer, and run AI apps with shell access as another OS user or in a sandbox if you prefer to keep the wallet out of their reach.";
 
 export function requireTerminal() {
   if (!process.stdin.isTTY || !process.stderr.isTTY) throw new WalletError("policy_denied", "Administration requires a local TTY; passphrases are never accepted through arguments, environment or piped stdin");
