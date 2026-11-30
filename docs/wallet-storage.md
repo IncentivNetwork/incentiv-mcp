@@ -41,8 +41,8 @@ Like any local hot wallet, neither storage mode separates the wallet from progra
 running as the same OS user. Linux Secret Service and Windows Credential Manager release the wrapping
 secret to any process in the user's session without a prompt, and the macOS
 Keychain item trusts the Node.js binary that created it. An agent that can run
-shell commands as that user can unlock the owner key and sign transactions
-outside the MCP spending limits, up to the wallet's full balance. Fund the wallet
+shell commands as that user can unlock the owner key and sign anything the
+wallet can sign outside the MCP spending limits, including spending its full balance. Fund the wallet
 with amounts you are comfortable keeping on this computer, and to keep the wallet
 out of reach of AI apps with shell access, run them as another OS user or in a
 sandbox. Setup and `wallet policy configure` mention this before signing
