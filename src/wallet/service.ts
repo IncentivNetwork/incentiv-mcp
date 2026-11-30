@@ -345,12 +345,14 @@ export class WalletService {
       }
       // Transfers and swaps are journaled only once they await review or are signed: refusals take no capacity.
       const draft = !r && (kind === "transfer" || kind === "swap");
-      if (draft) journal.pruneUnsigned(requestId);
+      const now = Date.now();
+      if (draft) journal.pruneUnsigned(requestId, now);
       r ??= draft ? journal.draft(requestId, intent) : await journal.create(requestId, intent);
       // A new review request is refused, unjournaled, once too many already await review.
       const review = async (record: OperationRecord) => {
         // The user's own local test transfer is not capped.
-        if (!prepareOnly && !journal.saved(record) && journal.openReviews() >= MAX_OPEN_REVIEWS) throw new WalletError("policy_denied", `${MAX_OPEN_REVIEWS} transfers or swaps already await local review or were refused after it. Approve one locally with incentiv-mcp wallet approve REQUEST_ID, or wait: unsigned ones are removed a day after they were first recorded`);
+        const open = !prepareOnly && !journal.saved(record) ? journal.openReviews(now) : undefined;
+        if (open && open.count >= MAX_OPEN_REVIEWS) throw new WalletError("policy_denied", `${MAX_OPEN_REVIEWS} transfers or swaps already await local review or were just refused after it, so this one was not recorded. Retry after ${new Date(open.nextLapse!).toISOString()}, when the first of them lapses, or have the user approve one with incentiv-mcp wallet approve REQUEST_ID and retry that request within five minutes`);
         await journal.transition(record, "approval_required"); return result(record);
       };
       try {

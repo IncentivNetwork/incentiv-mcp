@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { fixture, args, password } from "../scripts/wallet-pipeline-fixture.mjs";
-import { Journal, UNSIGNED_RETENTION_MS, digest } from "../src/wallet/journal.ts";
+import { Journal, REFUSED_RETENTION_MS, UNSIGNED_RETENTION_MS, digest } from "../src/wallet/journal.ts";
 
 // Above the fixture policy's per-transaction limit, so each request needs local review.
 const overLimit = id => ({ ...args(id), amount: "0.00000000000002" });
@@ -74,7 +74,7 @@ test("retrying a review does not extend its lapse, and an approved review is kep
   assert.ok(ids.includes(approved));
 });
 
-test("reviews refused on retry still count against the cap until they are removed", async t => {
+test("reviews refused on retry count against the cap for ten minutes", async t => {
   const f = await fixture(t), ids = [];
   for (let i = 0; i < 32; i++) {
     const id = randomUUID(); ids.push(id);
@@ -85,10 +85,13 @@ test("reviews refused on retry still count against the cap until they are remove
   for (const id of ids) await f.service.send("transfer", overLimit(id)).catch(() => undefined);
   f.chain.balances = balances;
   assert.ok((await journalOf(f)).records.every(r => r.status === "failed"));
-  await assert.rejects(f.service.send("transfer", overLimit(randomUUID())), e => e.code === "policy_denied" && /already await local review/.test(e.message));
+  await assert.rejects(f.service.send("transfer", overLimit(randomUUID())), e => e.code === "policy_denied" && /already await local review/.test(e.message) && /Retry after \d{4}-/.test(e.message));
   // The user's own local test transfer is not capped.
-  assert.equal((await f.service.send("transfer", overLimit(randomUUID()), true)).status, "approval_required");
-  await age(f, UNSIGNED_RETENTION_MS + 1000);
-  assert.equal((await f.service.send("transfer", overLimit(randomUUID()))).status, "approval_required");
-  assert.equal((await journalOf(f)).records.length, 1);
+  const local = randomUUID();
+  assert.equal((await f.service.send("transfer", overLimit(local), true)).status, "approval_required");
+  await age(f, REFUSED_RETENTION_MS + 1000);
+  const next = randomUUID();
+  assert.equal((await f.service.send("transfer", overLimit(next))).status, "approval_required");
+  // The refused reviews are gone; the local test review lapses only a day after it was recorded.
+  assert.deepEqual((await journalOf(f)).records.map(r => r.requestId).sort(), [local, next].sort());
 });

@@ -122,13 +122,19 @@ const transitions: Record<OperationRecord["status"], string[]> = {
 /** The moves above that only an x402 payment may make. */
 const X402_ONLY_TRANSITIONS = ["signed>expired", "signed>submission_unknown", "confirmed>submitted", "confirmed>superseding", "reverted>submission_unknown", "reverted>superseding", "superseded>superseding"];
 
-/** Transfers and swaps not signed within a day of first being recorded are dropped from the journal. Retries do not extend this. */
+/** A review nobody approves is dropped a day after it was first recorded. Retries do not extend this. */
 export const UNSIGNED_RETENTION_MS = 86_400_000;
+/** A review that ended unsigned is kept this long after it ended, so its outcome can still be read. */
+export const REFUSED_RETENTION_MS = 600_000;
 const PRUNABLE_KINDS: string[] = ["transfer", "swap"];
-/** A transfer or swap that was never signed and is finished, or still awaits a review nobody gave in time. */
-const unsignedRemovable = (r: OperationRecord, now: number) => PRUNABLE_KINDS.includes(r.intent.kind) && (r.operation?.signature ?? "0x") === "0x" &&
-  r.consumedAt === undefined && r.createdAt <= now - UNSIGNED_RETENTION_MS &&
-  (["failed", "cancelled", "expired"].includes(r.status) || (r.status === "approval_required" && (!r.approval || r.approval.expiresAt <= now)));
+/** An unsigned transfer or swap that awaits review or ended after one. Nothing was signed, so nothing can spend for it. */
+const unsignedReview = (r: OperationRecord) => PRUNABLE_KINDS.includes(r.intent.kind) && (r.operation?.signature ?? "0x") === "0x" &&
+  r.consumedAt === undefined && ["approval_required", "failed", "cancelled", "expired"].includes(r.status);
+/** When an unsigned review may be dropped: an unexpired local approval always keeps it. */
+const lapsesAt = (r: OperationRecord) => r.status === "approval_required"
+  ? Math.max(r.createdAt + UNSIGNED_RETENTION_MS, r.approval?.expiresAt ?? 0)
+  : r.updatedAt + REFUSED_RETENTION_MS;
+const unsignedRemovable = (r: OperationRecord, now: number) => unsignedReview(r) && lapsesAt(r) <= now;
 
 /** One atomic authenticated snapshot retains every signed request for the wallet lifetime.
  * ponytail: linear journal reads; segment with authenticated tombstones when history exceeds 16 MiB.
@@ -213,8 +219,8 @@ export class Journal {
   /** Whether a record is part of the journal, rather than a draft that has not yet reached review or a signature. */
   saved(record: OperationRecord): boolean { return this.data.records.includes(record); }
   /**
-   * Removes transfers and swaps that ended or awaited review without a signature, first recorded over
-   * UNSIGNED_RETENTION_MS ago. Nothing was signed for them, so nothing can spend or settle for them, and a retry
+   * Removes transfers and swaps that awaited review without a signature for UNSIGNED_RETENTION_MS since first
+   * recorded, or ended unsigned over REFUSED_RETENTION_MS ago. Nothing was signed for them, so nothing can spend or settle for them, and a retry
    * of one of their request IDs is evaluated afresh, as retrying a request awaiting review already is.
    * Unsaved until the next save.
    */
@@ -224,12 +230,13 @@ export class Journal {
     return before - this.data.records.length;
   }
   /**
-   * Unsigned transfers and swaps still kept: those awaiting local review, and reviews that ended unsigned within
-   * UNSIGNED_RETENTION_MS. Both hold journal space, so both count against the cap on new reviews.
+   * Unsigned transfers and swaps still kept: those awaiting local review, and reviews that ended unsigned less
+   * than REFUSED_RETENTION_MS ago. Both hold journal space, so both count against the cap on new reviews.
+   * `nextLapse` is when the first of them may be dropped.
    */
-  openReviews(now = Date.now()): number {
-    return this.data.records.filter(r => PRUNABLE_KINDS.includes(r.intent.kind) && ["approval_required", "failed", "cancelled", "expired"].includes(r.status) &&
-      (r.operation?.signature ?? "0x") === "0x" && r.consumedAt === undefined && !unsignedRemovable(r, now)).length;
+  openReviews(now = Date.now()): { count: number; nextLapse?: number } {
+    const kept = this.data.records.filter(r => unsignedReview(r) && !unsignedRemovable(r, now));
+    return { count: kept.length, ...(kept.length ? { nextLapse: Math.min(...kept.map(lapsesAt)) } : {}) };
   }
   used(now = Date.now()): Spend {
     const used: Spend = {};
