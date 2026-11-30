@@ -2944,6 +2944,20 @@ test("unsupported x402 offers show seller labels only for listed sites", async t
   }
 });
 
+test("unpaid transport errors show diagnostics only for listed sites and preserve uncertain POSTs", async t => {
+  const diagnostic = "seller certificate name";
+  for (const origins of [x402Policy.origins, { mode: "any" }]) {
+    const f = await x402Fixture(t, { policy: { ...x402Policy, origins } });
+    f.service.http = async () => { throw new Error(diagnostic); };
+    const diagnosticVisible = error => error.message.includes(diagnostic) === (origins.mode === "allowlist");
+    await assert.rejects(f.service.x402Requirements({ url: URL_ }), diagnosticVisible);
+    const post = { url: URL_, method: "POST", body: "{}", max_amount: "0.05", request_id: randomUUID() };
+    await assert.rejects(f.service.payX402(post),
+      error => error.code === "x402_request_failed" && /nothing was paid.*may have received this POST/.test(error.message) && diagnosticVisible(error));
+    await assert.rejects(f.service.payX402(post), { code: "x402_request_uncertain" });
+  }
+});
+
 test("an x402 check that sees the disable marker records the disable", async t => {
   const f = await x402Fixture(t);
   await f.store.disable();

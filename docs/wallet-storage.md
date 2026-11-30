@@ -165,10 +165,12 @@ automatic deletion. Contention is bounded and can return `wallet_locked`; retryi
 uses the same wallet. The same root lock now serializes wallet sessions, policy
 updates, backup snapshots and transaction/nonce handling. Sends reconcile pending
 records before allocating a nonce. Emergency disable creates its marker without
-waiting for this lock; sign and relay paths recheck it. The `disable` command
-then saves the authenticated policy as disabled when it can take the lock; otherwise
-the next wallet status check, x402 check or signing attempt that sees the marker does, so deleting the marker does
-not resume signing; only re-enabling with the administration passphrase does.
+waiting for this lock. Sign and relay paths recheck it. The `disable` command
+then saves the authenticated policy as disabled when it can open a verified
+wallet session. Keep the marker if the command reports that it could not save
+the policy. A later status check, x402 check or signing attempt that sees the
+marker in a verified session tries again. After the policy is saved as disabled,
+re-enabling requires the administration passphrase.
 
 ## Error codes
 
@@ -251,7 +253,8 @@ Passphrases must be at least 12 bytes and are entered through a no-echo TTY.
 Arguments, environment variables and piped stdin are never accepted for them.
 The administration factor is required to loosen policy, re-enable, approve exact
 exceptions, export an encrypted backup or resolve/rebroadcast a stuck operation.
-`disable` may run without a TTY and does not need the network or a passphrase.
+`disable` can write the emergency marker without a TTY, network access or a
+passphrase. Saving the authenticated policy also requires network verification.
 
 Exception approval displays and binds the canonical intent, exact unsigned
 operation/hash, gas/payment limits, and swap minimum/deadline for at most five

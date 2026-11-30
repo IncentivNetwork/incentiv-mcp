@@ -562,7 +562,10 @@ export class WalletService {
       return { pending, listed: siteListed(policy.limits) };
     });
     const result = await pending;
-    if ("error" in result) throw result.error;
+    if ("error" in result) {
+      if (listed || result.error instanceof WalletError) throw result.error;
+      throw new WalletError("x402_request_failed", "Could not complete the request to the resource");
+    }
     const { response } = result;
     if (httpSucceeded(response.status) && !response.incomplete) return { url: req.url, payment_required: false, content: unpaidContent(response, listed), next_action: listed ? "This request needs no payment; its answer is in content." : "This request needs no payment. Its answer is withheld because the site is not on the local x402 site list." };
     if (response.status !== 402) return { url: req.url, ...unpaidHttpFailure(response, listed) };
@@ -688,7 +691,8 @@ export class WalletService {
       if (neverSent(error)) await restoreProbe();
       if (error instanceof WalletError) throw error;
       const uncertain = !neverSent(error) && !replayable(req) ? " The resource may have received this POST, so this wallet does not send it again under this request ID." : "";
-      throw new WalletError("x402_request_failed", `The resource could not be reached, so nothing was paid: ${error instanceof Error ? error.message.slice(0, 200) : "unknown error"}.${uncertain}`);
+      const diagnostic = siteListed(limits) && error instanceof Error ? `: ${error.message.slice(0, 200)}` : "";
+      throw new WalletError("x402_request_failed", `The resource could not be reached, so nothing was paid${diagnostic}.${uncertain}`);
     });
     if (httpSucceeded(unpaid.status) && !unpaid.incomplete) {
       await bind("not_required");
@@ -952,7 +956,7 @@ export class WalletService {
   }
   async get() {
     return this.store.session(async s => {
-      // Recorded before any network read, so an RPC outage does not skip it.
+      // Latch before reconciliation and status reads, which can fail after the wallet session opens.
       const latched = await latchDisabled(s);
       const journal = await Journal.open(s, !s.envelope.policy.configured);
       await this.reconcile(journal);
@@ -961,8 +965,9 @@ export class WalletService {
       const reserved: Spend = {};
       for (const r of journal.data.records.filter(r => ownsNonce(r.status))) for (const [token, amount] of Object.entries(r.reservation)) addSpend(reserved, token, BigInt(amount));
       const spendable = Object.fromEntries(Object.entries(balances).map(([token, amount]) => [token, (BigInt(amount) > BigInt(reserved[token] ?? "0") ? BigInt(amount) - BigInt(reserved[token] ?? "0") : 0n).toString()]));
-      const disabled = latched || !policy.enabled;
       const gasDeposit = await this.chain.gasDeposit(s.envelope);
+      // The CLI writes the marker without the wallet lock, including while these reads are in flight.
+      const disabled = latched || !policy.enabled || await latchDisabled(s);
       // release_approved is retained as a legacy alias for the local signing gate.
       // It never attests to public release review or npm publication.
       return { ...publicWallet(s.envelope), reason: !policy.configured ? "policy_not_configured" : disabled ? "wallet_disabled" : "operation_required_for_gas_estimate", deployed: state.deployed, balances, entrypoint_gas_deposit_wei: gasDeposit, pending_reservations: reserved, spendable_before_new_gas: spendable, gas_options: policy.configured ? Object.keys(policy.limits.tokens) : [], estimated_max_gas_payment: null, pending_operations: journal.data.records.filter(r => !terminal(r.status)).map(operationResult), candidate_signing_enabled: this.signingEnabled, release_approved: this.signingEnabled, next_action: !policy.configured ? "Run incentiv-mcp setup in your own terminal" : disabled ? "Run incentiv-mcp setup to review permissions, back up and re-enable" : "Provide a transfer or swap intent to check exact transfer-plus-gas readiness" };
