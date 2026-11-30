@@ -25,6 +25,24 @@ test("the disable command records the disable in the policy when it can", async 
   await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
 });
 
+test("the disable command records the disable even when the marker is already gone", async t => {
+  const f = await fixture(t);
+  assert.equal(await f.service.latchDisable(), true);
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
+});
+
+test("a disable that cannot be recorded still refuses with wallet_locked", async t => {
+  const f = await fixture(t);
+  await f.store.disable();
+  const session = f.store.session.bind(f.store);
+  f.store.session = fn => session(s => { s.savePolicy = async () => { throw new Error("disk full"); }; return fn(s); });
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
+  f.store.session = session;
+  assert.equal(await f.store.session(async s => s.envelope.policy.enabled), true);
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
+  assert.equal(await f.store.session(async s => s.envelope.policy.enabled), false);
+});
+
 test("a wallet status check that sees the marker records the disable", async t => {
   const f = await fixture(t);
   await f.store.disable();

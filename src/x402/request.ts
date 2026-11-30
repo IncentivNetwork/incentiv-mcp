@@ -76,8 +76,15 @@ export function responseContent(response: HttpResponse) {
 export function unpaidContent(response: HttpResponse, siteListed: boolean) {
   if (siteListed) return responseContent(response);
   const { text: _text, base64: _base64, content_type, ...summary } = responseContent(response) as ReturnType<typeof responseContent> & { text?: string; base64?: string };
-  // Header parameters are seller text too, so only the media type is kept.
-  return { ...summary, content_type: content_type?.split(";")[0].trim() || undefined, content_withheld: "This site is not on the local x402 site list, so an answer that needed no payment is not returned. The user can list the site with incentiv-mcp setup." };
+  // The header is seller text too, so only a well-formed media type is kept.
+  return { ...summary, content_type: mediaType(content_type), content_withheld: "This site is not on the local x402 site list, so an answer that needed no payment is not returned. The user can list the site with incentiv-mcp setup." };
+}
+
+const MEDIA_TYPE = /^[a-z0-9!#$&^_.+-]{1,64}\/[a-z0-9!#$&^_.+-]{1,64}$/;
+/** The bare media type of a Content-Type value, or application/octet-stream when it is not one. */
+export function mediaType(value: string | undefined): string {
+  const type = value?.split(";")[0].trim().toLowerCase() ?? "";
+  return MEDIA_TYPE.test(type) ? type : "application/octet-stream";
 }
 
 function utf8(body: Buffer, truncated: boolean): string | undefined {

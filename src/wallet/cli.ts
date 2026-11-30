@@ -174,8 +174,10 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
     console.error("Wallet disabled. Already-submitted signatures cannot be revoked.");
     // The marker alone stops signing at once. Recording it in the authenticated policy, which can need the lock
     // and a network check, keeps a deleted marker from re-enabling the wallet.
-    const latched = await service.latchDisable().catch(() => false);
-    console.error(latched ? "Recorded in the wallet policy: re-enabling requires the administration passphrase." : "The wallet policy records the disable on the wallet's next use.");
+    const latched = await service.latchDisable().catch(() => undefined);
+    console.error(latched ? "Recorded in the wallet policy: re-enabling requires the administration passphrase."
+      : latched === false ? "No wallet policy is configured, so nothing can be signed until setup."
+      : "Could not record it in the wallet policy now. Keep the disabled marker: the next wallet check that sees it records the disable, or run this command again.");
     return;
   }
   if (args.length === 3 && args[0] === "test-transfer" && args[1] === "--request") { requireTerminal(); await testTransfer(service, args[2]); return; }

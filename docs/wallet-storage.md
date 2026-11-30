@@ -165,9 +165,9 @@ automatic deletion. Contention is bounded and can return `wallet_locked`; retryi
 uses the same wallet. The same root lock now serializes wallet sessions, policy
 updates, backup snapshots and transaction/nonce handling. Sends reconcile pending
 records before allocating a nonce. Emergency disable creates its marker without
-waiting for this lock; sign and relay paths recheck it. The first wallet session
-that sees the marker, including the `disable` command itself when it can take the
-lock, also saves the authenticated policy as disabled, so deleting the marker does
+waiting for this lock; sign and relay paths recheck it. The `disable` command
+then saves the authenticated policy as disabled when it can take the lock; otherwise
+the next wallet status check, x402 check or signing attempt that sees the marker does, so deleting the marker does
 not resume signing; only re-enabling with the administration passphrase does.
 
 ## Error codes

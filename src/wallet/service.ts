@@ -44,10 +44,16 @@ export class WalletService {
   }
   /**
    * Records an emergency disable in the authenticated policy, so deleting the `disabled` marker cannot undo it.
-   * Needs no passphrase: the session already holds the wrapping key. True if the wallet is now disabled.
+   * Needs no passphrase: the session already holds the wrapping key. It does not rely on the marker, which a
+   * concurrent re-enable may have just cleared. False if no policy is configured, so nothing can sign anyway.
    */
   async latchDisable(): Promise<boolean> {
-    return this.store.session(async s => s.envelope.policy.configured && (!s.envelope.policy.enabled || await latchDisabled(s)));
+    return this.store.session(async s => {
+      const policy = s.envelope.policy;
+      if (!policy.configured) return false;
+      if (policy.enabled) await s.savePolicy({ ...policy, enabled: false });
+      return true;
+    });
   }
   /** The owner's EIP-191 signature over `hash` as raw bytes, which is what the account checks. */
   private async signRaw(s: WalletSession, hash: Hex): Promise<Hex> {
@@ -579,7 +585,8 @@ export class WalletService {
       url: req.url, payment_required: true, payable: !!accepted, ...(unsupported ? { unsupported } : {}),
       ...(accepted ? { price: { amount: formatUnits(BigInt(accepted.amount), USDC_DECIMALS), amount_atomic: accepted.amount, asset: "USDC", pay_to: getAddress(accepted.payTo), scheme: accepted.scheme, network: accepted.network, max_timeout_seconds: accepted.maxTimeoutSeconds, settles_before_handler: accepted.extra?.paymentFlow === "upfront" } } : {}),
       gas: `Paid on top of the price: about 0.03 USDC through the paymaster (minimum ${formatUnits(X402_MIN_USDC_GAS, USDC_DECIMALS)}), or CENT with gas_token native.`,
-      description: typeof required.resource?.description === "string" ? required.resource.description.slice(0, 1024) : undefined,
+      // Seller prose reaches the agent unpaid, so only a listed site's description is returned.
+      description: listed && typeof required.resource?.description === "string" ? required.resource.description.slice(0, 1024) : undefined,
       ...(reasons ? { policy: { allowed: reasons.length === 0, reasons } } : {}),
       next_action: !accepted ? "This wallet cannot pay this resource." : reasons?.length ? "Local wallet policy would refuse this payment; the user can change it with incentiv-mcp setup." : "To pay, call pay_x402_resource with the same request and max_amount set to at most the price you accept.",
     };
@@ -685,7 +692,7 @@ export class WalletService {
     });
     if (httpSucceeded(unpaid.status) && !unpaid.incomplete) {
       await bind("not_required");
-      return { request_id: requestId, status: "not_required", content: unpaidContent(unpaid, siteListed(limits)), next_action: "No payment was needed or made." };
+      return { request_id: requestId, status: "not_required", content: unpaidContent(unpaid, siteListed(limits)), next_action: siteListed(limits) ? "No payment was needed or made." : "No payment was needed or made. The answer is withheld because the site is not on the local x402 site list." };
     }
     if (unpaid.status !== 402) {
       // An HTTP error or redirect can follow a POST side effect. Keep its existing uncertain binding.
@@ -1392,8 +1399,9 @@ const siteListed = (limits: Limits) => limits.x402?.origins.mode === "allowlist"
 async function latchDisabled(s: WalletSession): Promise<boolean> {
   if (!await s.disabled()) return false;
   const policy = s.envelope.policy;
-  // A failed save still refuses this call; the next session that sees the marker tries again.
-  if (policy.configured && policy.enabled) await s.savePolicy({ ...policy, enabled: false }).catch(() => undefined);
+  // A failed write still refuses this call, and the next session that sees the marker tries again.
+  // A wallet that no longer authenticates must still surface as such.
+  if (policy.configured && policy.enabled) await s.savePolicy({ ...policy, enabled: false }).catch((error: unknown) => { if (error instanceof WalletError && error.code === "wallet_recovery_required") throw error; });
   return true;
 }
 
