@@ -2,7 +2,7 @@
 
 A local [Model Context Protocol](https://modelcontextprotocol.io) server for the [Incentiv](https://incentiv.io) blockchain. It runs on your computer over stdio and includes an encrypted, policy-constrained wallet. Keys stay on your computer and never enter MCP inputs or outputs.
 
-Version 0.4.0-rc.2. Authenticated spending policy and all transaction checks stay mandatory.
+Version 0.4.0. Authenticated spending policy and all transaction checks stay mandatory.
 
 ## Install
 
@@ -61,13 +61,13 @@ If the agent account is already deployed, call `sign_agent_link` with `parent` s
 
 Otherwise, call `prepare_agent_link` and open its Portal URL. Check the agent and parent smart-account addresses, approve the connection in Portal, and pass the returned approval JSON to `link_agent` with a fresh `request_id` UUID. Reuse that UUID for identical retries and check `get_agent_operation` for confirmation. The agent pays gas and can deploy in its first linking operation.
 
-Existing wallets must approve the new capability manifest and review their policy before using the registry. Connections are permanent: neither this wallet nor Portal offers a way to disconnect them. See [agent connection and migration](docs/agent-registry.md) for permissions, gas and stale approvals. `get_agent_registry_status` shows the current relationship. A connection does not authorize spending from the parent.
+Existing wallets must approve the new capability manifest and review their policy before using the registry. Connections are permanent: neither this wallet nor Portal offers a way to disconnect them. See [agent connection and migration](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/docs/agent-registry.md) for permissions, gas and stale approvals. `get_agent_registry_status` shows the current relationship. A connection does not authorize spending from the parent.
 
 ## Pay for x402 resources
 
 The wallet can pay websites and APIs that charge per request with [x402](https://x402.org), in USDC from its smart account, using the `incentiv-userop` scheme of [`@incentiv/x402`](https://github.com/IncentivNetwork/incentiv-x402-public). It is off until you allow it in `incentiv-mcp setup`, which asks for a maximum price per payment and which sites and sellers may be paid.
 
-Call `get_x402_payment_requirements` to see a resource's live price without paying, then `pay_x402_resource` with `max_amount` and a fresh `request_id`. The wallet refuses a price above `max_amount` or outside policy before signing. Payments also count against your USDC limits, and gas (about 0.03 USDC) is paid on top. Only the seller submits a payment; one that was sent but never settled stays reserved until it settles or you cancel it with `wallet operation resolve <request_id> --replace`. `discover_x402_resources` searches the facilitator's catalog. See [x402 payments](docs/x402.md).
+Call `get_x402_payment_requirements` to see a resource's live price without paying, then `pay_x402_resource` with `max_amount` and a fresh `request_id`. The wallet refuses a price above `max_amount` or outside policy before signing. Payments also count against your USDC limits, and gas (about 0.03 USDC) is paid on top. Only the seller submits a payment; one that was sent but never settled stays reserved until it settles or you cancel it with `wallet operation resolve <request_id> --replace`. `discover_x402_resources` searches the facilitator's catalog. See [x402 payments](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/docs/x402.md).
 
 ## Optional text screening with Agent Wormhole
 
@@ -135,4 +135,4 @@ Built on `@modelcontextprotocol/sdk` and `viem`. The ERC-4337 v0.7 build path (p
 
 Configure the wallet policy once. Transfers and swaps within that policy then execute automatically through the local MCP, using the configured-RPC trust model.
 
-The policy constrains what an AI app can do through this MCP server. It does not stop a program running as your OS user: an agent with shell access can read the wallet's secret from the OS credential store or key file and sign outside the policy. Grant shell access only to agents you trust with the wallet's funds, or run them as another OS user or in a sandbox. See [wallet storage](docs/wallet-storage.md). To use only the public Incentiv RPC for swaps, include `"trustedRpcOrigins": ["https://rpc.incentiv.io"]` in the policy you authenticate locally. Without it, independent-source verification is required. Private keys stay in local custody.
+Keep in mind that this is a hot wallet on your computer. The policy applies to what AI apps ask it to do through this MCP server. Programs running as your OS user, including an AI app with shell access, can access the wallet's stored secret and sign anything the wallet can sign outside the MCP spending limits, including spending its full balance. Fund it with amounts you are comfortable keeping on this computer, and to keep the wallet out of reach of AI apps with shell access, run them as another OS user or in a sandbox. See [wallet storage](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/docs/wallet-storage.md). To use only the public Incentiv RPC for swaps, include `"trustedRpcOrigins": ["https://rpc.incentiv.io"]` in the policy you authenticate locally. Without it, independent-source verification is required. Private keys stay in local custody.

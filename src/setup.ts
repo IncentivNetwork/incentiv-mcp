@@ -144,7 +144,7 @@ export async function runSetup(args: string[], profile = "default") {
   requireTerminal(); checkRuntime();
   const io: SetupIO = { ask: textPrompt, tell: message => console.error(message), secret: secretPrompt, newSecret: confirmedSecret };
   const { ask, tell } = io;
-  tell("Incentiv setup — connect your AI app and keep wallet keys on this computer.\nType cancel at a choice or press Ctrl+C to stop. Setup never sends funds.\nThis build is a release candidate until its public release is approved.");
+  tell("Incentiv setup — connect your AI app and keep wallet keys on this computer.\nType cancel at a choice or press Ctrl+C to stop. Setup never sends funds.");
   const client = await answer(ask, tell, "Choose app: 1 Codex, 2 Claude Desktop, 3 Cursor, 4 manual [1]: ", value => {
     const clients: Record<string, SetupClient> = { "1": "codex", "2": "claude", "3": "cursor", "4": "manual" };
     if (!clients[value || "1"]) throw new Error();

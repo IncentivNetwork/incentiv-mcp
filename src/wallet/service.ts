@@ -21,9 +21,8 @@ import { httpsTransport, sentNothing, type HttpResponse, type HttpTransport } fr
 import { incentivX402, parsePaymentRequired, paymentHeader, paymentNonceKey, selectRequirements, settlement, x402Config, X402_NETWORK, X402_SCHEME, type PaymentRequirements, type SettleResponse } from "../x402/protocol.js";
 import { MAX_RESPONSE_BYTES, recordedUrl, responseContent, unpaidContent, usdcAmount, USDC_DECIMALS, x402Request, type X402Request } from "../x402/request.js";
 
-// Source-controlled local candidate signing, explicitly authorized for acceptance testing.
+// Source-controlled signing gate. When false, the wallet builds and reviews operations but never signs them.
 // Every request still needs the authenticated wallet policy and all transaction checks.
-// This is NOT publication approval: publication is a separate, manual decision.
 // There is no environment-variable or MCP-argument override.
 export const WALLET_CANDIDATE_SIGNING_ENABLED = true;
 

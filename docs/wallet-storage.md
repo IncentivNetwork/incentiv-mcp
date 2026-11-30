@@ -37,14 +37,17 @@ random 32-byte wrapping key, not the owner key. The public result warns that a
 copy of the wallet directory contains everything needed to unlock it and that
 file-key mode cannot protect against a shell-capable agent using the same OS user.
 
-Neither storage mode protects the wallet from a program running as the same OS
-user. Linux Secret Service and Windows Credential Manager release the wrapping
+Like any local hot wallet, neither storage mode separates the wallet from programs
+running as the same OS user. Linux Secret Service and Windows Credential Manager release the wrapping
 secret to any process in the user's session without a prompt, and the macOS
 Keychain item trusts the Node.js binary that created it. An agent that can run
-shell commands as that user can therefore unlock the owner key and sign outside
-the local policy. The policy constrains MCP tool calls only. Give shell access only
-to agents trusted with the wallet's funds, or run them as another OS user or in a
-sandbox. Setup and `wallet policy configure` show this before signing is enabled.
+shell commands as that user can unlock the owner key and sign anything the
+wallet can sign outside the MCP spending limits, including spending its full
+balance. Fund the wallet with amounts you are comfortable keeping on this
+computer, and to keep the wallet
+out of reach of AI apps with shell access, run them as another OS user or in a
+sandbox. Setup and `wallet policy configure` mention this before signing
+is enabled.
 
 Every load checks the wallet tree's permissions. POSIX paths must belong to the
 current user and have mode `0700` for directories or `0600` for files. Windows

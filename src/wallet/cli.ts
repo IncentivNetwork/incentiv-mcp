@@ -19,7 +19,7 @@ import { localWalletStore, type WalletStore } from "./store.js";
 import { walletProfile } from "../wallet-profile.js";
 
 /** What the wallet policy cannot stop, shown before signing is enabled. Terminal only: never part of MCP output. */
-export const SAME_USER_LIMIT = "Policy limits bind what your AI app asks this wallet to do through MCP. They do not stop a program running as your OS user: an agent that can run shell commands as you can read the wallet's secret from the OS credential store (or the key file) and sign outside the policy. Give shell access only to agents you trust with the wallet's funds, or run them as another OS user or in a sandbox.";
+export const SAME_USER_LIMIT = "Keep in mind: this is a hot wallet on your computer. Policy limits apply to what AI apps ask it to do through MCP. Programs running as your OS user, including an AI app with shell access, can access the wallet's stored secret and sign anything the wallet can sign outside the MCP spending limits, including spending its full balance. Fund it with amounts you are comfortable keeping on this computer, and to keep the wallet out of reach of AI apps with shell access, run them as another OS user or in a sandbox.";
 
 export function requireTerminal() {
   if (!process.stdin.isTTY || !process.stderr.isTTY) throw new WalletError("policy_denied", "Administration requires a local TTY; passphrases are never accepted through arguments, environment or piped stdin");
@@ -97,7 +97,7 @@ async function testTransfer(service: WalletService, path: string) {
   request.request_id = request.request_id.toLowerCase();
   const initial = await service.review();
   if (request.account.toLowerCase() !== initial.wallet.account.toLowerCase() || request.network_id !== initial.wallet.network_id) throw new WalletError("validation_failed", "Test request does not match this wallet and network");
-  console.error("One-transfer prerelease test. General sending remains gated by release review. No swaps or replacements are authorized.");
+  console.error("One funded test transfer with native gas. No swaps or replacements are authorized.");
   console.error(JSON.stringify(initial.wallet, null, 2));
   let administration: Buffer | undefined;
   try {
@@ -187,7 +187,7 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
     const bundler = async () => { const entryPoints = await bundlerRpc(new Ctx(config), "eth_supportedEntryPoints", []) as string[]; if (!entryPoints.some(a => a.toLowerCase() === config.identity.entryPoint.address.toLowerCase())) throw new NetworkError("wallet_network_mismatch", "Bundler does not support the pinned EntryPoint"); };
     const checks = await Promise.allSettled([verifyNetwork(config, undefined, "local"), bundler()]);
     const result = (check: PromiseSettledResult<void>) => check.status === "fulfilled" ? { ok: true } : { ok: false, code: check.reason?.code ?? "verification_failed", message: check.reason instanceof NetworkError ? check.reason.message : "Verification failed" };
-    console.error(JSON.stringify({ network: result(checks[0]), bundler: result(checks[1]), rpc_scope: "local", remote_bridge_checks: "on_bridge_use", candidate_signing_enabled: WALLET_CANDIDATE_SIGNING_ENABLED, signing_release_approved: WALLET_CANDIDATE_SIGNING_ENABLED, wallet_storage_accessed: false }, null, 2));
+    console.error(JSON.stringify({ network: result(checks[0]), bundler: result(checks[1]), rpc_scope: "local", remote_bridge_checks: "on_bridge_use", candidate_signing_enabled: WALLET_CANDIDATE_SIGNING_ENABLED, wallet_storage_accessed: false }, null, 2));
     if (checks.some(check => check.status === "rejected")) process.exitCode = 1;
     return;
   }
@@ -296,7 +296,7 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
     if (configure) {
       const acknowledged = await textPrompt("Type SINGLE ACTIVE INSTANCE to confirm every source/restored copy is disabled or destroyed: ") === "SINGLE ACTIVE INSTANCE";
       await service.configure(limits!, administration, acknowledged, digest(review.records));
-      console.error(WALLET_CANDIDATE_SIGNING_ENABLED ? "Policy saved. Permitted MCP transfers and swaps execute automatically within these limits. Public release approval is separate." : "Policy saved. Candidate signing is disabled in this build.");
+      console.error(WALLET_CANDIDATE_SIGNING_ENABLED ? "Policy saved. Permitted MCP transfers and swaps execute automatically within these limits." : "Policy saved. Candidate signing is disabled in this build.");
     } else if (approve) { if (review.records.length !== 1) throw new WalletError("operation_not_found", "Unknown request ID"); await service.approve(id!, administration, digest(review.records[0])); console.error("Exact operation approved for at most five minutes. Retry the same request ID."); }
     else if (resolveOperation) console.error(JSON.stringify(replacing ? await service.replace(id!, administration, digest(review.records[0])) : await service.resolve(id!, administration), null, 2));
     else if (backup) {
