@@ -4,7 +4,7 @@ import { createInterface } from "node:readline/promises";
 import { timingSafeEqual } from "node:crypto";
 import { formatUnits } from "viem";
 import { z } from "zod";
-import { loadConfig, parseConfig, withoutAgentRegistry, type Config } from "../config.js";
+import { loadConfig, MAINNET, parseConfig, withoutAgentRegistry, type Config } from "../config.js";
 import { Ctx } from "../context.js";
 import { publicWallet, WalletError } from "./keystore.js";
 import { assertNeedsApproval, WALLET_CANDIDATE_SIGNING_ENABLED, WalletService } from "./service.js";
@@ -17,6 +17,9 @@ import { approveCapabilities, reviewCapabilities } from "./capabilities.js";
 import { approveImplementation, reviewImplementation, type implementationReview } from "./implementation.js";
 import { localWalletStore, type WalletStore } from "./store.js";
 import { walletProfile } from "../wallet-profile.js";
+
+/** What the wallet policy cannot stop, shown before signing is enabled. Terminal only: never part of MCP output. */
+export const SAME_USER_LIMIT = "Policy limits bind what your AI app asks this wallet to do through MCP. They do not stop a program running as your OS user: an agent that can run shell commands as you can read the wallet's secret from the OS credential store (or the key file) and sign outside the policy. Give shell access only to agents you trust with the wallet's funds, or run them as another OS user or in a sandbox.";
 
 export function requireTerminal() {
   if (!process.stdin.isTTY || !process.stderr.isTTY) throw new WalletError("policy_denied", "Administration requires a local TTY; passphrases are never accepted through arguments, environment or piped stdin");
@@ -156,7 +159,29 @@ async function clearX402Archive(service: WalletService, days = "90") {
   finally { administration.fill(0); }
 }
 
+/**
+ * Emergency disable. The marker needs only the wallet directory, so a network configuration that no longer loads
+ * never blocks it. Recording it in the authenticated policy, which can need the lock and a network check, keeps a
+ * deleted marker from re-enabling the wallet.
+ */
+async function disableWallet(profile: string): Promise<void> {
+  let config: Config | undefined;
+  try { config = loadConfig(); } catch { /* reported below, without echoing configuration contents */ }
+  const store = localWalletStore(config ?? MAINNET, profile);
+  await store.disable();
+  console.error("Wallet disabled. Already-submitted signatures cannot be revoked.");
+  if (!config) { console.error("The network configuration did not load, so the disable is not yet recorded in the wallet policy. Keep the disabled marker; fix the configuration and run this command again."); return; }
+  let latched: boolean | undefined, code: string | undefined;
+  try { latched = await new WalletService(new Ctx(config), store).latchDisable(); }
+  catch (error) { code = error instanceof WalletError || error instanceof NetworkError ? error.code : undefined; }
+  console.error(latched ? "Recorded in the wallet policy: re-enabling requires the administration passphrase."
+    : latched === false ? "No wallet policy is configured, so nothing can be signed until setup."
+    : code === "wallet_recovery_required" ? "The wallet needs recovery, so the disable could not be recorded in its policy. Keep the disabled marker; nothing is signed until the wallet is recovered."
+    : `Could not record it in the wallet policy now (${code ?? "unexpected error"}). Keep the disabled marker: the next wallet check that sees it records the disable, or run this command again.`);
+}
+
 export async function runWalletCli(args: string[], profile = "default"): Promise<void> {
+  if (args.length === 1 && args[0] === "disable") { await disableWallet(profile); return; }
   const config = loadConfig(), service = new WalletService(new Ctx(config), localWalletStore(config, profile));
   if (args.length === 1 && args[0] === "doctor") {
     const bundler = async () => { const entryPoints = await bundlerRpc(new Ctx(config), "eth_supportedEntryPoints", []) as string[]; if (!entryPoints.some(a => a.toLowerCase() === config.identity.entryPoint.address.toLowerCase())) throw new NetworkError("wallet_network_mismatch", "Bundler does not support the pinned EntryPoint"); };
@@ -166,7 +191,6 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
     if (checks.some(check => check.status === "rejected")) process.exitCode = 1;
     return;
   }
-  if (args.length === 1 && args[0] === "disable") { await service.store.disable(); console.error("Wallet disabled. Already-submitted signatures cannot be revoked."); return; }
   if (args.length === 3 && args[0] === "test-transfer" && args[1] === "--request") { requireTerminal(); await testTransfer(service, args[2]); return; }
   if (args[0] === "x402" && (args[1] === "clear-bindings" || args[1] === "clear-archive") && (args.length === 2 || (args.length === 4 && args[2] === "--older-than-days"))) {
     requireTerminal();
@@ -260,7 +284,7 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
   if (replacing) console.error("The displayed replacement sends zero value to this account at the SAME nonce and uses the displayed gas token and payment (native gas up to maxGasCost, or gasToken/gasCharge for token gas). Either the original or replacement can win, as can an earlier signed token-paid replacement this one follows; no reservation is released until a receipt is verified.");
   console.error(JSON.stringify(review, null, 2));
   if (approve && review.records[0]) assertNeedsApproval(review.records[0]);
-  if (review.wallet.storage === "file") console.error("File-key mode does not protect against a shell-capable agent running as this OS user.");
+  if (configure) console.error(SAME_USER_LIMIT);
   let limits;
   if (configure) {
     limits = await policyPrompt();

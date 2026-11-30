@@ -54,7 +54,7 @@ export function replacementFees<T extends { maxFeePerGas: bigint; maxPriorityFee
 export class WalletChain {
   readonly clients: PublicClient[];
   constructor(readonly ctx: Ctx) {
-    this.clients = ctx.config.endpoints.rpcUrls.map(url => createPublicClient({ transport: http(url, { timeout: 20_000, retryCount: 0 }) }));
+    this.clients = ctx.config.endpoints.rpcUrls.map(url => createPublicClient({ transport: http(url, { fetchOptions: { redirect: "error" }, timeout: 20_000, retryCount: 0 }) }));
   }
   async state(wallet: WalletEnvelope): Promise<ChainState> {
     const heads = await Promise.all(this.clients.map(c => c.getBlockNumber({ cacheTime: 0 })));

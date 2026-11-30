@@ -66,7 +66,7 @@ export function remoteClient(cfg: Config, chain: string): PublicClient {
   if (!remote) throw new Error(`Unknown bridge chain "${chain}". Supported: ${Object.keys(remoteChains).join(", ")}.`);
   let c = clients.get(remote.rpcUrl);
   if (!c) {
-    c = createPublicClient({ transport: http(remote.rpcUrl, { timeout: 20_000 }) });
+    c = createPublicClient({ transport: http(remote.rpcUrl, { fetchOptions: { redirect: "error" }, timeout: 20_000 }) });
     clients.set(remote.rpcUrl, c);
   }
   return c;

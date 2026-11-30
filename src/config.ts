@@ -10,11 +10,17 @@ const pin = z.strictObject({ address, codeHash: hash });
 const text = z.string().min(1).max(200);
 const symbol = z.string().regex(/^[A-Z0-9]+$/);
 const chainId = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+/** A host on this computer, which plain HTTP may reach for local development. */
+export function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === "localhost" || host === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(host);
+}
+// Endpoint answers feed signing checks, so a remote one must use HTTPS; plain HTTP is accepted only for loopback.
 const url = z.string().url().refine((value) => {
   if (!URL.canParse(value)) return false;
   const parsed = new URL(value);
-  return ["https:", "http:"].includes(parsed.protocol) && !parsed.username && !parsed.password && !parsed.hash;
-}, "Expected an HTTP(S) URL without credentials or a fragment").transform(value => new URL(value).href);
+  return (parsed.protocol === "https:" || (parsed.protocol === "http:" && isLoopbackHost(parsed.hostname))) && !parsed.username && !parsed.password && !parsed.hash;
+}, "Expected an HTTPS URL (plain HTTP only for localhost) without credentials or a fragment").transform(value => new URL(value).href);
 /** Agent links carry the agent's signed consent, so only an Incentiv HTTPS host may receive them. */
 const portalUrl = url.refine((value) => {
   if (!URL.canParse(value)) return false;

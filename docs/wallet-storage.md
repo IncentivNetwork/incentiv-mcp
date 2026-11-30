@@ -37,6 +37,15 @@ random 32-byte wrapping key, not the owner key. The public result warns that a
 copy of the wallet directory contains everything needed to unlock it and that
 file-key mode cannot protect against a shell-capable agent using the same OS user.
 
+Neither storage mode protects the wallet from a program running as the same OS
+user. Linux Secret Service and Windows Credential Manager release the wrapping
+secret to any process in the user's session without a prompt, and the macOS
+Keychain item trusts the Node.js binary that created it. An agent that can run
+shell commands as that user can therefore unlock the owner key and sign outside
+the local policy. The policy constrains MCP tool calls only. Give shell access only
+to agents trusted with the wallet's funds, or run them as another OS user or in a
+sandbox. Setup and `wallet policy configure` show this before signing is enabled.
+
 Every load checks the wallet tree's permissions. POSIX paths must belong to the
 current user and have mode `0700` for directories or `0600` for files. Windows
 requires protected owner-only DACLs. Symlinks, junctions/reparse points, hard-linked
@@ -156,7 +165,12 @@ automatic deletion. Contention is bounded and can return `wallet_locked`; retryi
 uses the same wallet. The same root lock now serializes wallet sessions, policy
 updates, backup snapshots and transaction/nonce handling. Sends reconcile pending
 records before allocating a nonce. Emergency disable creates its marker without
-waiting for this lock; sign and relay paths recheck it.
+waiting for this lock. Sign and relay paths recheck it. The `disable` command
+then saves the authenticated policy as disabled when it can open a verified
+wallet session. Keep the marker if the command reports that it could not save
+the policy. A later status check, x402 check or signing attempt that sees the
+marker in a verified session tries again. After the policy is saved as disabled,
+re-enabling requires the administration passphrase.
 
 ## Error codes
 
@@ -239,7 +253,8 @@ Passphrases must be at least 12 bytes and are entered through a no-echo TTY.
 Arguments, environment variables and piped stdin are never accepted for them.
 The administration factor is required to loosen policy, re-enable, approve exact
 exceptions, export an encrypted backup or resolve/rebroadcast a stuck operation.
-`disable` may run without a TTY and does not need the network or a passphrase.
+`disable` can write the emergency marker without a TTY, network access or a
+passphrase. Saving the authenticated policy also requires network verification.
 
 Exception approval displays and binds the canonical intent, exact unsigned
 operation/hash, gas/payment limits, and swap minimum/deadline for at most five

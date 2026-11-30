@@ -174,6 +174,7 @@ export async function bundlerRpc(ctx: Ctx, method: string, params: unknown[]): P
   try {
     res = await fetch(ctx.config.endpoints.bundlerUrl, {
       method: "POST",
+      redirect: "error",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
       signal: AbortSignal.timeout(30_000),

@@ -13,7 +13,7 @@ import { WalletError } from "./wallet/errors.js";
 import { authorize, limitsSchema } from "./wallet/policy.js";
 import { digest } from "./wallet/journal.js";
 import { backupWallet } from "./wallet/backup.js";
-import { confirmedSecret, requireTerminal, secretPrompt, textPrompt } from "./wallet/cli.js";
+import { confirmedSecret, requireTerminal, SAME_USER_LIMIT, secretPrompt, textPrompt } from "./wallet/cli.js";
 import { answer, hasLinkPermission, linkGasWarning, policySummary, promptAgentRegistry, promptPolicy, promptX402, REGISTRY_APPROVAL_HINT, withLinkPermission, withoutUnlink, yesNo, type Ask, type Tell } from "./setup-policy.js";
 import { connectClient, connectionFor, type SetupClient } from "./setup-client.js";
 
@@ -93,6 +93,7 @@ export async function setupWallet(service: WalletService, root: string, io: Setu
     ({ limits, tokens } = await promptPolicy(config, ref => service.chain.token(ref), ask, tell, !review || review.wallet.manifest_id === config.manifest.manifestId, review?.wallet.account));
   }
   tell(policySummary(limits, tokens, config.identity.nativeSymbol));
+  tell(SAME_USER_LIMIT);
   if (!await yesNo(ask, tell, review ? "Continue with these permissions and create an encrypted backup?" : "Create this wallet DISABLED and make an encrypted backup?")) {
     throw new WalletError("policy_denied", "Setup cancelled; no permissions changed.");
   }

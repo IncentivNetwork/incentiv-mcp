@@ -655,6 +655,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       try {
         const r = await fetch(cfg.endpoints.bundlerUrl, {
           method: "POST",
+          redirect: "error",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_supportedEntryPoints", params: [] }),
           signal: AbortSignal.timeout(8000),

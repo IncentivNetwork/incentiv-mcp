@@ -69,6 +69,24 @@ export function responseContent(response: HttpResponse) {
   return response.body.length <= 64 * 1024 ? { ...base, base64: response.body.toString("base64") } : base;
 }
 
+/**
+ * An answer from a resource that asked for no payment. Its body reaches the caller only for a site the policy
+ * names: with any site allowed, the x402 tools would otherwise fetch any HTTPS page for the agent.
+ */
+export function unpaidContent(response: HttpResponse, siteListed: boolean) {
+  if (siteListed) return responseContent(response);
+  const { text: _text, base64: _base64, content_type, ...summary } = responseContent(response) as ReturnType<typeof responseContent> & { text?: string; base64?: string };
+  // The header is seller text too, so only a well-formed media type is kept.
+  return { ...summary, content_type: mediaType(content_type), content_withheld: "This site is not on the local x402 site list, so an answer that needed no payment is not returned. The user can list the site with incentiv-mcp setup." };
+}
+
+const MEDIA_TYPE = /^[a-z0-9!#$&^_.+-]{1,64}\/[a-z0-9!#$&^_.+-]{1,64}$/;
+/** The bare media type of a Content-Type value, or application/octet-stream when it is not one. */
+export function mediaType(value: string | undefined): string {
+  const type = value?.split(";")[0].trim().toLowerCase() ?? "";
+  return MEDIA_TYPE.test(type) ? type : "application/octet-stream";
+}
+
 function utf8(body: Buffer, truncated: boolean): string | undefined {
   for (let cut = 0; cut <= (truncated ? 3 : 0) && cut <= body.length; cut++) {
     try { return new TextDecoder("utf-8", { fatal: true }).decode(body.subarray(0, body.length - cut)); } catch { /* not UTF-8 at this length */ }

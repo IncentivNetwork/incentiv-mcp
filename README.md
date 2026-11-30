@@ -133,4 +133,6 @@ Built on `@modelcontextprotocol/sdk` and `viem`. The ERC-4337 v0.7 build path (p
 
 ## Automated local wallet
 
-Configure the wallet policy once. Transfers and swaps within that policy then execute automatically through the local MCP, using the configured-RPC trust model. To use only the public Incentiv RPC for swaps, include `"trustedRpcOrigins": ["https://rpc.incentiv.io"]` in the policy you authenticate locally. Without it, independent-source verification is required. Private keys stay in local custody.
+Configure the wallet policy once. Transfers and swaps within that policy then execute automatically through the local MCP, using the configured-RPC trust model.
+
+The policy constrains what an AI app can do through this MCP server. It does not stop a program running as your OS user: an agent with shell access can read the wallet's secret from the OS credential store or key file and sign outside the policy. Grant shell access only to agents you trust with the wallet's funds, or run them as another OS user or in a sandbox. See [wallet storage](docs/wallet-storage.md). To use only the public Incentiv RPC for swaps, include `"trustedRpcOrigins": ["https://rpc.incentiv.io"]` in the policy you authenticate locally. Without it, independent-source verification is required. Private keys stay in local custody.

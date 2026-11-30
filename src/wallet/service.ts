@@ -19,7 +19,7 @@ import { MIN_SWAP_REMAINING_SECONDS, REORG_MARGIN_BLOCKS, SWAP_DEADLINE_SECONDS,
 import { validateOperation } from "./validate.js";
 import { httpsTransport, sentNothing, type HttpResponse, type HttpTransport } from "../x402/http.js";
 import { incentivX402, parsePaymentRequired, paymentHeader, paymentNonceKey, selectRequirements, settlement, x402Config, X402_NETWORK, X402_SCHEME, type PaymentRequirements, type SettleResponse } from "../x402/protocol.js";
-import { MAX_RESPONSE_BYTES, recordedUrl, responseContent, usdcAmount, USDC_DECIMALS, x402Request, type X402Request } from "../x402/request.js";
+import { MAX_RESPONSE_BYTES, recordedUrl, responseContent, unpaidContent, usdcAmount, USDC_DECIMALS, x402Request, type X402Request } from "../x402/request.js";
 
 // Source-controlled local candidate signing, explicitly authorized for acceptance testing.
 // Every request still needs the authenticated wallet policy and all transaction checks.
@@ -39,8 +39,21 @@ export class WalletService {
   create() { return this.store.createOrLoad(); }
   private async enabled(s: WalletSession): Promise<Limits> {
     if (!s.envelope.policy.configured) throw new WalletError("policy_not_configured", "Run incentiv-mcp setup in your local terminal");
-    if (!s.envelope.policy.enabled || await s.disabled()) throw new WalletError("wallet_locked", "Wallet is disabled; local administration authorization is required");
+    if (!s.envelope.policy.enabled || await latchDisabled(s)) throw new WalletError("wallet_locked", "Wallet is disabled; local administration authorization is required");
     return s.envelope.policy.limits;
+  }
+  /**
+   * Records an emergency disable in the authenticated policy, so deleting the `disabled` marker cannot undo it.
+   * Needs no passphrase: the session already holds the wrapping key. It does not rely on the marker, which a
+   * concurrent re-enable may have just cleared. False if no policy is configured, so nothing can sign anyway.
+   */
+  async latchDisable(): Promise<boolean> {
+    return this.store.session(async s => {
+      const policy = s.envelope.policy;
+      if (!policy.configured) return false;
+      if (policy.enabled) await s.savePolicy({ ...policy, enabled: false });
+      return true;
+    });
   }
   /** The owner's EIP-191 signature over `hash` as raw bytes, which is what the account checks. */
   private async signRaw(s: WalletSession, hash: Hex): Promise<Hex> {
@@ -555,44 +568,51 @@ export class WalletService {
   async x402Requirements(args: Record<string, unknown>) {
     const req = x402Request(args);
     // The request goes out from this computer and the endpoint may act on it, so x402 must be on and the site allowed.
-    const { pending } = await this.store.session(async s => {
+    const { pending, listed } = await this.store.session(async s => {
       await s.assertOwned();
       const policy = s.envelope.policy;
       if (!policy.configured) throw new WalletError("policy_not_configured", "Run incentiv-mcp setup in your local terminal; nothing was sent");
-      if (!policy.enabled || await s.disabled()) throw new WalletError("wallet_locked", "Wallet is disabled, so it sends no x402 requests; local administration authorization is required. Nothing was sent");
+      if (!policy.enabled || await latchDisabled(s)) throw new WalletError("wallet_locked", "Wallet is disabled, so it sends no x402 requests; local administration authorization is required. Nothing was sent");
       assertPolicyLive(policy.limits, "nothing was sent");
       if (!policy.limits.x402) throw new WalletError("policy_denied", "x402 payments are off in local wallet policy, so this wallet sends no x402 requests; the user can enable them with incentiv-mcp setup");
       if (x402Violations(policy.limits, req.origin, ZERO_ADDRESS, "0").includes("x402_origin_not_allowed")) throw new WalletError("policy_denied", "Local wallet policy does not allow this site for x402, so nothing was sent");
       // Start the request while the policy is still locked. Release the wallet before waiting on the seller.
       const pending = this.http({ ...req, maxBytes: MAX_RESPONSE_BYTES, timeoutMs: UNPAID_REQUEST_TIMEOUT_MS })
         .then(response => ({ response }), (error: unknown) => ({ error }));
-      return { pending };
+      return { pending, listed: siteListed(policy.limits) };
     });
     const result = await pending;
-    if ("error" in result) throw result.error;
+    if ("error" in result) {
+      if (listed || result.error instanceof WalletError) throw result.error;
+      throw new WalletError("x402_request_failed", `The resource could not be reached, so nothing was paid${transportDiagnostic(result.error, false)}.`);
+    }
     const { response } = result;
-    if (httpSucceeded(response.status) && !response.incomplete) return { url: req.url, payment_required: false, content: responseContent(response), next_action: "This request needs no payment; its answer is in content." };
-    if (response.status !== 402) return { url: req.url, ...unpaidHttpFailure(response) };
+    if (httpSucceeded(response.status) && !response.incomplete) return { url: req.url, payment_required: false, content: unpaidContent(response, listed), next_action: listed ? "This request needs no payment; its answer is in content." : "This request needs no payment. Its answer is withheld because the site is not on the local x402 site list." };
+    if (response.status !== 402) return { url: req.url, ...unpaidHttpFailure(response, listed) };
     const required = parsePaymentRequired(response);
     let accepted: PaymentRequirements | undefined, unsupported: string | undefined;
-    try { accepted = selectRequirements(required, this.ctx.config); }
+    try { accepted = selectRequirements(required, this.ctx.config, undefined, listed); }
     catch (error) { if (!(error instanceof WalletError)) throw error; unsupported = error.detail; }
     // Select and assess the offer under the same policy, which may have changed while the seller was answering.
     const reasons = accepted ? await this.store.session(async s => {
       const policy = s.envelope.policy;
       if (!policy.configured) return ["policy_not_configured"];
-      const disabled = !policy.enabled || await s.disabled();
+      const disabled = !policy.enabled || await latchDisabled(s);
       const usdc = x402Config(this.ctx.config).usdc;
       const violations = (o: PaymentRequirements) => x402QuoteViolations(policy.limits, usdc, req.origin, o.payTo, o.amount);
       accepted = selectRequirements(required, this.ctx.config, o => !violations(o).length);
       const reasons = violations(accepted);
       return disabled ? ["wallet_disabled", ...reasons] : reasons;
-    }).catch(() => ["wallet_unavailable"]) : undefined;
+    }).catch((error: unknown) => {
+      if (error instanceof WalletError && WALLET_DAMAGE_CODES.includes(error.code)) throw error;
+      return ["wallet_unavailable"];
+    }) : undefined;
     return {
       url: req.url, payment_required: true, payable: !!accepted, ...(unsupported ? { unsupported } : {}),
       ...(accepted ? { price: { amount: formatUnits(BigInt(accepted.amount), USDC_DECIMALS), amount_atomic: accepted.amount, asset: "USDC", pay_to: getAddress(accepted.payTo), scheme: accepted.scheme, network: accepted.network, max_timeout_seconds: accepted.maxTimeoutSeconds, settles_before_handler: accepted.extra?.paymentFlow === "upfront" } } : {}),
       gas: `Paid on top of the price: about 0.03 USDC through the paymaster (minimum ${formatUnits(X402_MIN_USDC_GAS, USDC_DECIMALS)}), or CENT with gas_token native.`,
-      description: typeof required.resource?.description === "string" ? required.resource.description.slice(0, 1024) : undefined,
+      // Seller prose reaches the agent unpaid, so only a listed site's description is returned.
+      description: listed && typeof required.resource?.description === "string" ? required.resource.description.slice(0, 1024) : undefined,
       ...(reasons ? { policy: { allowed: reasons.length === 0, reasons } } : {}),
       next_action: !accepted ? "This wallet cannot pay this resource." : reasons?.length ? "Local wallet policy would refuse this payment; the user can change it with incentiv-mcp setup." : "To pay, call pay_x402_resource with the same request and max_amount set to at most the price you accept.",
     };
@@ -694,15 +714,15 @@ export class WalletService {
       if (neverSent(error)) await restoreProbe();
       if (error instanceof WalletError) throw error;
       const uncertain = !neverSent(error) && !replayable(req) ? " The resource may have received this POST, so this wallet does not send it again under this request ID." : "";
-      throw new WalletError("x402_request_failed", `The resource could not be reached, so nothing was paid: ${error instanceof Error ? error.message.slice(0, 200) : "unknown error"}.${uncertain}`);
+      throw new WalletError("x402_request_failed", `The resource could not be reached, so nothing was paid${transportDiagnostic(error, siteListed(limits))}.${uncertain}`);
     });
     if (httpSucceeded(unpaid.status) && !unpaid.incomplete) {
       await bind("not_required");
-      return { request_id: requestId, status: "not_required", content: responseContent(unpaid), next_action: "No payment was needed or made." };
+      return { request_id: requestId, status: "not_required", content: unpaidContent(unpaid, siteListed(limits)), next_action: siteListed(limits) ? "No payment was needed or made." : "No payment was needed or made. The answer is withheld because the site is not on the local x402 site list." };
     }
     if (unpaid.status !== 402) {
       // An HTTP error or redirect can follow a POST side effect. Keep its existing uncertain binding.
-      const failure = unpaidHttpFailure(unpaid);
+      const failure = unpaidHttpFailure(unpaid, siteListed(limits));
       const nextAction = replayable(req) ? failure.next_action : `${failure.next_action} The resource may already have acted on this POST, so the wallet keeps its request ID bound.`;
       return { request_id: requestId, ...failure, next_action: nextAction };
     }
@@ -717,7 +737,7 @@ export class WalletService {
     }
     await bind("payment_required");
     // The cheapest option within max_amount that local policy allows; failing that, the cheapest, whose refusal says why.
-    const accepted = selectRequirements(required, cfg, o => BigInt(o.amount) <= maxAmount && !x402QuoteViolations(limits, xcfg.usdc, req.origin, o.payTo, o.amount).length);
+    const accepted = selectRequirements(required, cfg, o => BigInt(o.amount) <= maxAmount && !x402QuoteViolations(limits, xcfg.usdc, req.origin, o.payTo, o.amount).length, siteListed(limits));
     const amount = BigInt(accepted.amount);
     if (amount > maxAmount) throw new WalletError("x402_price_above_max", `The resource asks ${formatUnits(amount, USDC_DECIMALS)} USDC, above max_amount ${formatUnits(maxAmount, USDC_DECIMALS)}; nothing was paid`);
     const payTo = getAddress(accepted.payTo).toLowerCase();
@@ -958,6 +978,8 @@ export class WalletService {
   }
   async get() {
     return this.store.session(async s => {
+      // Latch before reconciliation and status reads, which can fail after the wallet session opens.
+      const latched = await latchDisabled(s);
       const journal = await Journal.open(s, !s.envelope.policy.configured);
       await this.reconcile(journal);
       const state = await this.chain.state(s.envelope).catch((error: unknown) => { throw rpcOutage(error); }), policy = s.envelope.policy;
@@ -965,8 +987,9 @@ export class WalletService {
       const reserved: Spend = {};
       for (const r of journal.data.records.filter(r => ownsNonce(r.status))) for (const [token, amount] of Object.entries(r.reservation)) addSpend(reserved, token, BigInt(amount));
       const spendable = Object.fromEntries(Object.entries(balances).map(([token, amount]) => [token, (BigInt(amount) > BigInt(reserved[token] ?? "0") ? BigInt(amount) - BigInt(reserved[token] ?? "0") : 0n).toString()]));
-      const disabled = await s.disabled() || !policy.enabled;
       const gasDeposit = await this.chain.gasDeposit(s.envelope);
+      // The CLI writes the marker without the wallet lock, including while these reads are in flight.
+      const disabled = latched || !policy.enabled || await latchDisabled(s);
       // release_approved is retained as a legacy alias for the local signing gate.
       // It never attests to public release review or npm publication.
       return { ...publicWallet(s.envelope), reason: !policy.configured ? "policy_not_configured" : disabled ? "wallet_disabled" : "operation_required_for_gas_estimate", deployed: state.deployed, balances, entrypoint_gas_deposit_wei: gasDeposit, pending_reservations: reserved, spendable_before_new_gas: spendable, gas_options: policy.configured ? Object.keys(policy.limits.tokens) : [], estimated_max_gas_payment: null, pending_operations: journal.data.records.filter(r => !terminal(r.status)).map(operationResult), candidate_signing_enabled: this.signingEnabled, release_approved: this.signingEnabled, next_action: !policy.configured ? "Run incentiv-mcp setup in your own terminal" : disabled ? "Run incentiv-mcp setup to review permissions, back up and re-enable" : "Provide a transfer or swap intent to check exact transfer-plus-gas readiness" };
@@ -1213,15 +1236,17 @@ export class WalletService {
 const httpSucceeded = (status: number) => status >= 200 && status < 300;
 
 /** An unpaid error body is seller-written text the tool screens. A non-text body can't be screened, so it is only described. */
-function errorContent(response: HttpResponse) {
+function errorContent(response: HttpResponse, siteListed: boolean) {
+  if (!siteListed) return unpaidContent(response, false);
   const { base64: _binary, ...content } = responseContent(response) as ReturnType<typeof responseContent> & { base64?: string };
   return content;
 }
-function unpaidHttpFailure(response: HttpResponse) {
+/** An unpaid error answer is still the site's content, so it is withheld like a free answer unless the site is listed. */
+function unpaidHttpFailure(response: HttpResponse, siteListed: boolean) {
   return {
     status: "request_failed",
     http_status: response.status,
-    content: errorContent(response),
+    content: errorContent(response, siteListed),
     next_action: response.incomplete
       ? "The resource response was interrupted before a payment was sent. Check the resource before retrying."
       : `The resource returned HTTP ${response.status} before a payment was sent. Check the resource response before retrying.`,
@@ -1404,6 +1429,22 @@ function covers(balances: Spend, journal: Journal, spend: Spend, except?: Operat
   return Object.entries(spend).every(([token, amount]) => BigInt(balances[token] ?? "0") - BigInt(reserved[token] ?? "0") >= BigInt(amount));
 }
 
+/** Whether x402 names the sites it may reach; only then does an answer that needed no payment reach the caller. */
+const siteListed = (limits: Limits) => limits.x402?.origins.mode === "allowlist";
+
+/**
+ * Whether the emergency-disable marker is present. An enabled policy that sees it is saved disabled, so only
+ * re-enabling with the administration passphrase, not deleting the marker, can resume signing.
+ */
+async function latchDisabled(s: WalletSession): Promise<boolean> {
+  if (!await s.disabled()) return false;
+  const policy = s.envelope.policy;
+  // A failed write still refuses this call, and the next session that sees the marker tries again.
+  // A wallet that no longer authenticates must still surface as such.
+  if (policy.configured && policy.enabled) await s.savePolicy({ ...policy, enabled: false }).catch((error: unknown) => { if (error instanceof WalletError && error.code === "wallet_recovery_required") throw error; });
+  return true;
+}
+
 /** An undeployed account is created by the first operation that lands; another signed to create it too would then fail. */
 function assertDeploysOnce(deployed: boolean, journal: Journal, current?: OperationRecord) {
   const pending = deployed ? undefined : journal.data.records.find(o => o !== current && ownsNonce(o.status));
@@ -1452,6 +1493,23 @@ function sellerSettlement(settled: SettleResponse | undefined, account: string) 
  * with them after the request went out, so only the transport's own connection state (sentNothing) counts them.
  */
 const NEVER_SENT_CODES = ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ERR_TLS_CERT_ALTNAME_INVALID", "CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY"];
+/** Wallet errors that mean its storage needs attention; a quote reports them rather than a busy wallet. */
+const WALLET_DAMAGE_CODES: string[] = ["wallet_recovery_required", "keystore_authentication_failed", "wrapping_key_invalid", "wrapping_key_missing", "keystore_missing", "unsupported_wallet_version"];
+/** Fixed descriptions of common connection failures, which carry no text from the site. */
+const TRANSPORT_FAILURES: Record<string, string> = {
+  ENOTFOUND: "the host name did not resolve", EAI_AGAIN: "the host name did not resolve", ECONNREFUSED: "the connection was refused",
+  ECONNRESET: "the connection was reset", ETIMEDOUT: "the connection timed out",
+};
+/**
+ * Why a request to an x402 site failed. A listed site's error text is shown; for any other site only a fixed
+ * description is, since connection errors such as certificate name mismatches can carry text the site chose.
+ */
+function transportDiagnostic(error: unknown, siteListed: boolean): string {
+  if (!(error instanceof Error)) return "";
+  if (siteListed) return `: ${error.message.slice(0, 200)}`;
+  const known = error.message === "The resource did not answer in time" ? "the resource did not answer in time" : TRANSPORT_FAILURES[(error as { code?: string }).code ?? ""];
+  return known ? `: ${known}` : "";
+}
 function neverSent(error: unknown) {
   return error instanceof WalletError || sentNothing(error) || NEVER_SENT_CODES.includes((error as { code?: string } | undefined)?.code ?? "");
 }

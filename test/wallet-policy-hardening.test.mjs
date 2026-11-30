@@ -1,0 +1,112 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { randomUUID } from "node:crypto";
+import { rm } from "node:fs/promises";
+import { join } from "node:path";
+import { fixture, args } from "../scripts/wallet-pipeline-fixture.mjs";
+import { loadConfig, MAINNET, parseConfig } from "../src/config.ts";
+import { Ctx } from "../src/context.ts";
+import { verifyNetwork } from "../src/network.ts";
+import { bundlerRpc } from "../src/userop.ts";
+import { WalletChain } from "../src/wallet/chain.ts";
+import { remoteClient } from "../src/bridge.ts";
+
+test("deleting the emergency-disable marker does not resume signing", async t => {
+  const f = await fixture(t);
+  assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
+  await f.store.disable();
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
+  assert.equal(await f.store.session(async s => s.envelope.policy.enabled), false);
+  await rm(join(f.root, "wallet", "disabled"));
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
+  assert.equal(f.submissions.length, 1);
+});
+
+test("the disable command records the disable in the policy when it can", async t => {
+  const f = await fixture(t);
+  await f.store.disable();
+  assert.equal(await f.service.latchDisable(), true);
+  await rm(join(f.root, "wallet", "disabled"));
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
+});
+
+test("the disable command records the disable even when the marker is already gone", async t => {
+  const f = await fixture(t);
+  assert.equal(await f.service.latchDisable(), true);
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
+});
+
+test("a disable that cannot be recorded still refuses with wallet_locked", async t => {
+  const f = await fixture(t);
+  await f.store.disable();
+  const session = f.store.session.bind(f.store);
+  f.store.session = fn => session(s => { s.savePolicy = async () => { throw new Error("disk full"); }; return fn(s); });
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
+  f.store.session = session;
+  assert.equal(await f.store.session(async s => s.envelope.policy.enabled), true);
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
+  assert.equal(await f.store.session(async s => s.envelope.policy.enabled), false);
+});
+
+test("a wallet status check that sees the marker records the disable", async t => {
+  const f = await fixture(t);
+  await f.store.disable();
+  assert.equal((await f.service.get()).reason, "wallet_disabled");
+  await rm(join(f.root, "wallet", "disabled"));
+  assert.equal(await f.store.session(async s => s.envelope.policy.enabled), false);
+});
+
+test("a status check records the disable even when the network is down", async t => {
+  const f = await fixture(t);
+  await f.store.disable();
+  f.chain.state = async () => { throw new Error("rpc down"); };
+  await assert.rejects(f.service.get());
+  assert.equal(await f.store.session(async s => s.envelope.policy.enabled), false);
+});
+
+test("a status check records a disable started during its RPC reads", async t => {
+  const f = await fixture(t);
+  const gasDeposit = f.chain.gasDeposit.bind(f.chain);
+  f.chain.gasDeposit = async (...args) => {
+    await f.store.disable();
+    return gasDeposit(...args);
+  };
+  assert.equal((await f.service.get()).reason, "wallet_disabled");
+  await rm(join(f.root, "wallet", "disabled"));
+  assert.equal(await f.store.session(async s => s.envelope.policy.enabled), false);
+});
+
+test("remote endpoints require HTTPS; plain HTTP is accepted only for loopback", () => {
+  const withEndpoints = endpoints => ({ ...MAINNET, endpoints: { ...MAINNET.endpoints, ...endpoints } });
+  for (const url of ["http://rpc.example.com", "http://10.0.0.5:8545", "http://192.168.1.2", "http://node.localhost:3000"]) {
+    assert.throws(() => parseConfig(withEndpoints({ rpcUrls: [url] })), /Invalid network configuration: endpoints/, url);
+    assert.throws(() => parseConfig(withEndpoints({ bundlerUrl: url })), /Invalid network configuration: endpoints/, url);
+    assert.throws(() => loadConfig({ INCENTIV_RPC_URL: url }), /Invalid network configuration: endpoints/, url);
+    assert.throws(() => loadConfig({ INCENTIV_BUNDLER_URL: url }), /Invalid network configuration: endpoints/, url);
+    assert.throws(() => loadConfig({ INCENTIV_EXPLORER_API_URL: url }), /Invalid network configuration: endpoints/, url);
+  }
+  for (const url of ["http://localhost:8545", "http://127.0.0.1:8545", "http://[::1]:8545", "https://rpc.example.com"]) {
+    assert.equal(loadConfig({ INCENTIV_RPC_URL: url }).endpoints.rpcUrls[0], new URL(url).href, url);
+  }
+});
+
+test("verification, chain reads, bundler and explorer requests reject redirects", async t => {
+  const requestModes = [];
+  t.mock.method(globalThis, "fetch", async (_url, options) => {
+    requestModes.push(options.redirect);
+    throw new TypeError("redirect rejected");
+  });
+  const ctx = new Ctx(MAINNET);
+  const rejectsRedirect = async request => {
+    requestModes.length = 0;
+    await assert.rejects(request);
+    assert.ok(requestModes.length > 0);
+    assert.ok(requestModes.every(mode => mode === "error"), JSON.stringify(requestModes));
+  };
+  await rejectsRedirect(() => verifyNetwork(MAINNET, undefined, "local"));
+  await rejectsRedirect(() => ctx.client.getChainId());
+  await rejectsRedirect(() => new WalletChain(ctx).clients[0].getChainId());
+  await rejectsRedirect(() => bundlerRpc(ctx, "eth_supportedEntryPoints", []));
+  await rejectsRedirect(() => ctx.indexer.listBlocks({ max: 1 }));
+  await rejectsRedirect(() => remoteClient(MAINNET, "base").getChainId());
+});
