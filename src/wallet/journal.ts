@@ -127,16 +127,24 @@ export const UNSIGNED_RETENTION_MS = 86_400_000;
 /** A review that ended unsigned is kept this long after it ended, so its outcome can still be read. */
 export const REFUSED_RETENTION_MS = 600_000;
 const PRUNABLE_KINDS: string[] = ["transfer", "swap"];
-/** An unsigned transfer or swap that awaits review or ended after one. Nothing was signed, so nothing can spend for it. */
+/**
+ * An unsigned transfer or swap that awaits review or ended after one. Nothing was signed, so nothing can spend for
+ * it. A saved one still `preparing` was interrupted by a crash: preparation runs under the wallet lock.
+ */
 const unsignedReview = (r: OperationRecord) => PRUNABLE_KINDS.includes(r.intent.kind) && (r.operation?.signature ?? "0x") === "0x" &&
-  r.consumedAt === undefined && ["approval_required", "failed", "cancelled", "expired"].includes(r.status);
-/** When an unsigned review may be dropped: an unexpired local approval always keeps it. */
-const lapsesAt = (r: OperationRecord) => r.status === "approval_required"
+  r.consumedAt === undefined && ["approval_required", "preparing", "failed", "cancelled", "expired"].includes(r.status);
+/**
+ * When an unsigned review may be dropped: an unexpired local approval always keeps it. A review cancelled by a
+ * capability approval, restore or upgrade stays readable as long as it would have awaited review.
+ */
+const lapsesAt = (r: OperationRecord) => r.status === "approval_required" || r.status === "preparing"
   ? Math.max(r.createdAt + UNSIGNED_RETENTION_MS, r.approval?.expiresAt ?? 0)
+  : r.status === "cancelled" ? Math.max(r.createdAt + UNSIGNED_RETENTION_MS, r.updatedAt + REFUSED_RETENTION_MS)
   : r.updatedAt + REFUSED_RETENTION_MS;
 const unsignedRemovable = (r: OperationRecord, now: number) => unsignedReview(r) && lapsesAt(r) <= now;
 
-/** One atomic authenticated snapshot retains every signed request for the wallet lifetime.
+/** One atomic authenticated snapshot retains every signed request for the wallet lifetime, except archived x402
+ * payments the user clears.
  * ponytail: linear journal reads; segment with authenticated tombstones when history exceeds 16 MiB.
  */
 export class Journal {

@@ -95,3 +95,20 @@ test("reviews refused on retry count against the cap for ten minutes", async t =
   // The refused reviews are gone; the local test review lapses only a day after it was recorded.
   assert.deepEqual((await journalOf(f)).records.map(r => r.requestId).sort(), [local, next].sort());
 });
+
+test("an interrupted retry and a cancelled review lapse a day after they were first recorded", async t => {
+  const f = await fixture(t), interrupted = randomUUID(), cancelled = randomUUID();
+  for (const id of [interrupted, cancelled]) assert.equal((await f.service.send("transfer", overLimit(id))).status, "approval_required");
+  await f.store.session(async s => {
+    const j = await Journal.open(s);
+    for (const r of j.data.records) { r.status = r.requestId === interrupted ? "preparing" : "cancelled"; r.updatedAt = Date.now(); }
+    j.data.sequence++; await j.save();
+  });
+  // Ten minutes is not enough for either, and both still count against the cap.
+  const status = f.store.session(async s => (await Journal.open(s)).openReviews(Date.now() + REFUSED_RETENTION_MS + 1000).count);
+  assert.equal(await status, 2);
+  await age(f, UNSIGNED_RETENTION_MS + 1000);
+  assert.equal((await f.service.send("transfer", overLimit(randomUUID()))).status, "approval_required");
+  const ids = (await journalOf(f)).records.map(r => r.requestId);
+  assert.ok(!ids.includes(interrupted) && !ids.includes(cancelled));
+});

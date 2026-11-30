@@ -244,10 +244,13 @@ exceptions, export an encrypted backup or resolve/rebroadcast a stuck operation.
 Exception approval displays and binds the canonical intent, exact unsigned
 operation/hash, gas/payment limits, and swap minimum/deadline for at most five
 minutes. Retrying the same request ID consumes that exact approval. The journal
-keeps every signed request for the wallet's lifetime. Transfers and swaps are
-recorded only once they await review or are signed, new review requests are
-refused while 32 unsigned ones await review or were refused after it. A review nobody approves is removed a
-day after it was first recorded (retries do not extend this), and one refused after review ten minutes later. Replacement
+keeps every signed request for the wallet's lifetime, except archived x402 payments
+you clear. Transfers and swaps are recorded only once they await review or are
+signed. New review requests are refused while 32 unsigned ones await review or were
+refused after it. A review nobody approves is removed a day after it was first
+recorded (retries do not extend this), one refused after review ten minutes after it
+ended, and one cancelled by a capability approval, restore or upgrade a day after it
+was first recorded. Replacement
 review builds a zero-value self-transfer at the original nonce using the original operation’s gas token,
 or native gas with `--native-gas` when the token balance or paymaster cannot cover it;
 either original or replacement may win. Both reservations remain until a verified
