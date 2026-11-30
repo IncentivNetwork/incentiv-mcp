@@ -2966,6 +2966,30 @@ test("an x402 check that sees the disable marker records the disable", async t =
   assert.equal(await f.store.session(async s => s.envelope.policy.enabled), false);
 });
 
+test("x402 quote assessment preserves recovery errors and treats transient failures as unavailable", async t => {
+  const f = await x402Fixture(t);
+  const session = f.store.session.bind(f.store);
+  const http = f.service.http;
+  const recovery = new WalletError("wallet_recovery_required", "Wallet storage could not be authenticated");
+  let assessmentFailure = recovery;
+  let quoteReceived = false;
+  f.service.http = async req => {
+    const response = await http(req);
+    quoteReceived = true;
+    return response;
+  };
+  t.mock.method(f.store, "session", async work => {
+    if (!quoteReceived) return session(work);
+    quoteReceived = false;
+    throw assessmentFailure;
+  });
+
+  await assert.rejects(f.service.x402Requirements({ url: URL_ }), error => error === recovery);
+  assessmentFailure = new WalletError("wallet_locked", "Wallet lock is busy");
+  const quote = await f.service.x402Requirements({ url: URL_ });
+  assert.deepEqual(quote.policy, { allowed: false, reasons: ["wallet_unavailable"] });
+});
+
 test("a withheld answer keeps only a well-formed media type", async () => {
   const { unpaidContent } = await import("../src/x402/request.ts");
   const withType = type => unpaidContent({ status: 200, headers: type === undefined ? {} : { "content-type": type }, body: Buffer.from("x"), truncated: false }, false).content_type;

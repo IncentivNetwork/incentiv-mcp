@@ -583,7 +583,10 @@ export class WalletService {
       accepted = selectRequirements(required, this.ctx.config, o => !violations(o).length);
       const reasons = violations(accepted);
       return disabled ? ["wallet_disabled", ...reasons] : reasons;
-    }).catch(() => ["wallet_unavailable"]) : undefined;
+    }).catch((error: unknown) => {
+      if (error instanceof WalletError && error.code === "wallet_recovery_required") throw error;
+      return ["wallet_unavailable"];
+    }) : undefined;
     return {
       url: req.url, payment_required: true, payable: !!accepted, ...(unsupported ? { unsupported } : {}),
       ...(accepted ? { price: { amount: formatUnits(BigInt(accepted.amount), USDC_DECIMALS), amount_atomic: accepted.amount, asset: "USDC", pay_to: getAddress(accepted.payTo), scheme: accepted.scheme, network: accepted.network, max_timeout_seconds: accepted.maxTimeoutSeconds, settles_before_handler: accepted.extra?.paymentFlow === "upfront" } } : {}),
