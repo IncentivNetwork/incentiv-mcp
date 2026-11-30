@@ -42,10 +42,10 @@ running as the same OS user. Linux Secret Service and Windows Credential Manager
 secret to any process in the user's session without a prompt, and the macOS
 Keychain item trusts the Node.js binary that created it. An agent that can run
 shell commands as that user can unlock the owner key and sign transactions
-outside the MCP spending limits. Fund the wallet
-with amounts you are comfortable keeping on this computer, and run AI apps with
-shell access as another OS user or in a sandbox if you prefer to keep the wallet
-out of their reach. Setup and `wallet policy configure` mention this before signing
+outside the MCP spending limits, up to the wallet's full balance. Fund the wallet
+with amounts you are comfortable keeping on this computer, and to keep the wallet
+out of reach of AI apps with shell access, run them as another OS user or in a
+sandbox. Setup and `wallet policy configure` mention this before signing
 is enabled.
 
 Every load checks the wallet tree's permissions. POSIX paths must belong to the
