@@ -141,7 +141,7 @@ const lapsesAt = (r: OperationRecord) => r.status === "approval_required" || r.s
   ? Math.max(r.createdAt + UNSIGNED_RETENTION_MS, r.approval?.expiresAt ?? 0)
   : r.status === "cancelled" ? Math.max(r.createdAt + UNSIGNED_RETENTION_MS, r.updatedAt + REFUSED_RETENTION_MS)
   : r.updatedAt + REFUSED_RETENTION_MS;
-const unsignedRemovable = (r: OperationRecord, now: number) => unsignedReview(r) && lapsesAt(r) <= now;
+export const unsignedReviewLapsed = (r: OperationRecord, now: number) => unsignedReview(r) && lapsesAt(r) <= now;
 
 /** One atomic authenticated snapshot retains every signed request for the wallet lifetime, except archived x402
  * payments the user clears.
@@ -232,10 +232,8 @@ export class Journal {
    * of one of their request IDs is evaluated afresh, as retrying a request awaiting review already is.
    * Unsaved until the next save.
    */
-  pruneUnsigned(keep: string, now = Date.now()): number {
-    const before = this.data.records.length;
-    this.data.records = this.data.records.filter(r => !(r.requestId !== keep && unsignedRemovable(r, now)));
-    return before - this.data.records.length;
+  pruneUnsigned(now: number): void {
+    this.data.records = this.data.records.filter(r => !unsignedReviewLapsed(r, now));
   }
   /**
    * Unsigned transfers and swaps still kept: those awaiting local review, and reviews that ended unsigned less
@@ -243,7 +241,7 @@ export class Journal {
    * `nextLapse` is when the first of them may be dropped.
    */
   openReviews(now = Date.now()): { count: number; nextLapse?: number } {
-    const kept = this.data.records.filter(r => unsignedReview(r) && !unsignedRemovable(r, now));
+    const kept = this.data.records.filter(r => unsignedReview(r) && lapsesAt(r) > now);
     return { count: kept.length, ...(kept.length ? { nextLapse: Math.min(...kept.map(lapsesAt)) } : {}) };
   }
   used(now = Date.now()): Spend {

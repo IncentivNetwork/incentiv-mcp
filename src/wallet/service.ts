@@ -13,7 +13,7 @@ import { publicWallet, unlockWallet, WalletError } from "./keystore.js";
 import { RpcDisagreementError } from "./errors.js";
 import { rpcOutage } from "./outage.js";
 import { localWalletStore, type WalletSession, type WalletStore } from "./store.js";
-import { archivedSchema, Journal, digest, holdsMainNonce, intentSchema, ownsNonce, signedReplacements, terminal, type Intent, type OperationRecord } from "./journal.js";
+import { archivedSchema, Journal, digest, holdsMainNonce, intentSchema, ownsNonce, signedReplacements, terminal, unsignedReviewLapsed, type Intent, type OperationRecord } from "./journal.js";
 import { addSpend, authorize, limitsSchema, newAdministration, policyViolations, registryParentAllowed, x402QuoteViolations, x402Violations, type Limits, type Spend } from "./policy.js";
 import { MIN_SWAP_REMAINING_SECONDS, REORG_MARGIN_BLOCKS, SWAP_DEADLINE_SECONDS, WalletChain, isTransportFailure, type ChainState } from "./chain.js";
 import { validateOperation } from "./validate.js";
@@ -308,7 +308,10 @@ export class WalletService {
       const limits = await this.enabled(s);
       const journal = await Journal.open(s);
       const intent = intentSchema.parse(await this.chain.normalize(kind, args).catch((error: unknown) => { throw rpcOutage(error); }));
+      const now = Date.now();
       let r = journal.data.records.find(r => r.requestId === requestId);
+      const transferOrSwap = kind === "transfer" || kind === "swap";
+      if (transferOrSwap && r && unsignedReviewLapsed(r, now)) r = undefined;
       if ((r && r.intentHash !== digest(intent)) || (!r && (journal.data.probes?.some(p => p.requestId === requestId) || journal.data.archived?.some(a => a.requestId === requestId)))) throw new WalletError("idempotency_conflict", "This request ID is bound to a different intent");
       // A finished request is returned as it is; only work that can still spend needs the strict settlement recheck.
       if (r && terminal(r.status)) return result(r);
@@ -344,9 +347,8 @@ export class WalletService {
         await journal.transition(r, "preparing");
       }
       // Transfers and swaps are journaled only once they await review or are signed: refusals take no capacity.
-      const draft = !r && (kind === "transfer" || kind === "swap");
-      const now = Date.now();
-      if (draft) journal.pruneUnsigned(requestId, now);
+      const draft = !r && transferOrSwap;
+      if (draft) journal.pruneUnsigned(now);
       r ??= draft ? journal.draft(requestId, intent) : await journal.create(requestId, intent);
       // A new review request is refused, unjournaled, once too many already await review.
       const review = async (record: OperationRecord) => {
@@ -1009,6 +1011,7 @@ export class WalletService {
       const r = journal.data.records.find(r => r.requestId === id);
       const retry = liveTest && !!r?.approval?.liveTest && (r.status === "signed" || r.status === "submission_unknown");
       if (!r || (r.status !== "approval_required" && !retry) || !r.operation || !r.userOpHash || digest(r) !== reviewedDigest) throw new WalletError("approval_required", "Review the current locally validated operation first");
+      if (unsignedReviewLapsed(r, Date.now())) throw new WalletError("approval_required", "This review lapsed; retry the request and review the new operation");
       assertNeedsApproval(r);
       if (r.reasons?.includes("exposure_limit")) throw new WalletError("policy_denied", "Change exposure limits interactively or reduce wallet funding first");
       if (liveTest && (r.intent.kind !== "transfer" || r.intent.gasToken !== "native" || r.replacement)) throw new WalletError("policy_denied", "Funded test approval only permits a transfer with native gas and no replacement");

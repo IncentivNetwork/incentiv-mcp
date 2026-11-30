@@ -61,17 +61,19 @@ test("a signed main-lane operation records the block its receipt search starts f
   assert.equal(record.fromBlock, "1");
 });
 
-test("retrying a review does not extend its lapse, and an approved review is kept", async t => {
-  const f = await fixture(t), retried = randomUUID(), approved = randomUUID();
+test("a lapsed review is evaluated afresh and an active approval survives the lapse", async t => {
+  const f = await fixture(t), retried = randomUUID(), approved = randomUUID(), expired = randomUUID();
   assert.equal((await f.service.send("transfer", overLimit(retried))).status, "approval_required");
   assert.equal((await f.service.send("transfer", overLimit(approved))).status, "approval_required");
-  await age(f, UNSIGNED_RETENTION_MS + 1000);
-  assert.equal((await f.service.send("transfer", overLimit(retried))).status, "approval_required");
+  assert.equal((await f.service.send("transfer", overLimit(expired))).status, "approval_required");
   await f.service.approve(approved, password, digest((await f.service.review(approved)).records[0]));
-  assert.equal((await f.service.send("transfer", overLimit(randomUUID()))).status, "approval_required");
-  const ids = (await journalOf(f)).records.map(r => r.requestId);
-  assert.ok(!ids.includes(retried));
-  assert.ok(ids.includes(approved));
+  await age(f, UNSIGNED_RETENTION_MS + 1000);
+  await assert.rejects(f.service.approve(expired, password, digest((await f.service.review(expired)).records[0])),
+    e => e.code === "approval_required" && /review lapsed/.test(e.message));
+  assert.equal((await f.service.send("transfer", overLimit(retried))).status, "approval_required");
+  const { records } = await journalOf(f);
+  assert.deepEqual(records.map(r => r.requestId).sort(), [retried, approved].sort());
+  assert.ok(records.find(r => r.requestId === retried).createdAt > records.find(r => r.requestId === approved).createdAt);
 });
 
 test("reviews refused on retry count against the cap for ten minutes", async t => {
@@ -89,11 +91,18 @@ test("reviews refused on retry count against the cap for ten minutes", async t =
   // The user's own local test transfer is not capped.
   const local = randomUUID();
   assert.equal((await f.service.send("transfer", overLimit(local), true)).status, "approval_required");
+  await f.store.session(async s => {
+    const j = await Journal.open(s);
+    j.data.records.find(r => r.requestId === local).createdAt -= UNSIGNED_RETENTION_MS + 1000;
+    j.data.sequence++; await j.save();
+  });
+  // Retrying an unsigned request after it lapses is subject to the normal cap.
+  await assert.rejects(f.service.send("transfer", overLimit(local)),
+    e => e.code === "policy_denied" && /already await local review/.test(e.message));
+  // Once the refused reviews lapse, the same ID can be evaluated afresh.
   await age(f, REFUSED_RETENTION_MS + 1000);
-  const next = randomUUID();
-  assert.equal((await f.service.send("transfer", overLimit(next))).status, "approval_required");
-  // The refused reviews are gone; the local test review lapses only a day after it was recorded.
-  assert.deepEqual((await journalOf(f)).records.map(r => r.requestId).sort(), [local, next].sort());
+  assert.equal((await f.service.send("transfer", overLimit(local))).status, "approval_required");
+  assert.deepEqual((await journalOf(f)).records.map(r => r.requestId), [local]);
 });
 
 test("an interrupted retry and a cancelled review lapse a day after they were first recorded", async t => {

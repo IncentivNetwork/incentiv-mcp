@@ -249,8 +249,9 @@ you clear. Transfers and swaps are recorded only once they await review or are
 signed. New review requests are refused while 32 unsigned ones await review or were
 refused after it. A review nobody approves is removed a day after it was first
 recorded (retries do not extend this), one refused after review ten minutes after it
-ended, and one cancelled by a capability approval, restore or upgrade a day after it
-was first recorded. Replacement
+ended. A review cancelled by a capability approval, restore or upgrade is kept
+until a day after it was first recorded or ten minutes after it was cancelled,
+whichever is later. A lapsed request is evaluated afresh on retry. Replacement
 review builds a zero-value self-transfer at the original nonce using the original operation’s gas token,
 or native gas with `--native-gas` when the token balance or paymaster cannot cover it;
 either original or replacement may win. Both reservations remain until a verified
