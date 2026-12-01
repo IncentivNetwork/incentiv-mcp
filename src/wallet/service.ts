@@ -606,7 +606,9 @@ export class WalletService {
       const disabled = !policy.enabled || await latchDisabled(s);
       return { limits: policy.limits, reasons: disabled ? ["wallet_disabled"] : [] };
     }).catch((error: unknown) => {
-      if (error instanceof WalletError && WALLET_DAMAGE_CODES.includes(error.code)) throw error;
+      // Keep a known non-payment HTTP outcome even if the wallet cannot reopen after transmission.
+      if ("response" in result && result.response.status === 402 &&
+        error instanceof WalletError && WALLET_DAMAGE_CODES.includes(error.code)) throw error;
       return { limits: undefined, reasons: ["wallet_unavailable"] };
     });
     const origins = current.limits?.x402?.origins;

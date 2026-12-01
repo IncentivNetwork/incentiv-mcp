@@ -3141,6 +3141,20 @@ test("a quote reports damaged wallet storage rather than a busy wallet", async t
   await assert.rejects(f.service.x402Requirements({ url: URL_ }), { code: "wrapping_key_missing" });
 });
 
+test("a quote preserves a known unpaid POST outcome if wallet storage becomes unavailable", async t => {
+  const f = await x402Fixture(t);
+  const session = f.store.session.bind(f.store);
+  let calls = 0;
+  f.store.session = work => ++calls === 3 ? Promise.reject(new WalletError("wrapping_key_missing", "missing")) : session(work);
+  f.service.http = async req => {
+    await req.authorizeWrite(() => {});
+    return { status: 200, headers: { "content-type": "text/plain" }, body: Buffer.from("unpaid result"), truncated: false };
+  };
+  const quote = await f.service.x402Requirements({ url: URL_, method: "POST", body: "{}" });
+  assert.equal(quote.payment_required, false);
+  assert.equal(quote.content.text, undefined);
+});
+
 test("an x402 check that sees the disable marker records the disable", async t => {
   const f = await x402Fixture(t);
   await f.store.disable();
