@@ -214,7 +214,10 @@ export class WalletService {
       if (!ownsNonce(r.status)) continue;
       if (r.status === "signed") {
         if (r.intent.kind === "x402_payment") continue;
-        const current = await state().catch(() => undefined);
+        const current = await state().catch((error: unknown) => {
+          if (forSpending) rethrowSnapshotError(error);
+          return undefined;
+        });
         if (!current || current.nonce <= BigInt(r.nonce!)) continue;
         await journal.transition(r, "submission_unknown");
       }

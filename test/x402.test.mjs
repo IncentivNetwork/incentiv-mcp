@@ -1062,7 +1062,7 @@ test("an x402 receipt is found from the seller's transaction or the EntryPoint's
   assert.deepEqual(calls.logs.at(-1), [873n, 1000n]);
   // Other operations ignore a seller-reported transaction, but once their nonce is used the EntryPoint's events find them.
   ({ chain, calls } = make(true));
-  assert.deepEqual(await chain.receipt({ ...record, intent: { kind: "transfer" }, transactionHash: wrong }), { success: true, actualGasCost: 1234n, transactionHash: tx });
+  assert.deepEqual(await chain.receipt({ ...record, intent: { kind: "transfer" }, transactionHash: wrong }), expected);
   assert.deepEqual([...new Set(calls.logs.map(String))], ["372,1000"]);
   ({ chain, calls } = make(false));
   assert.equal(await chain.receipt({ ...record, intent: { kind: "transfer" }, transactionHash: tx }), undefined);
