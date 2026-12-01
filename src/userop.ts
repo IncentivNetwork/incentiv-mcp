@@ -604,29 +604,35 @@ async function pollUserOp(ctx: Ctx, op: UserOp, userOpHash: Hex, signal: AbortSi
     createPublicClient({ transport: http(url, { fetchOptions: { redirect: "error" }, timeout: 20_000, retryCount: 0 }) }),
   )];
   const entryPoint = ctx.config.identity.entryPoint.address;
-  while (!signal.aborted) {
-    const checked = new Map<string, ReturnType<typeof verifiedUserOperationReceipt>>();
-    const verify = async (hint: unknown) => {
-      signal.throwIfAborted();
-      if (typeof hint !== "string" || !/^0x[0-9a-f]{64}$/i.test(hint)) throw new Error("No bundle hint");
-      const hash = hint.toLowerCase() as Hex;
-      let pending = checked.get(hash);
-      if (!pending) {
-        pending = verifiedUserOperationReceipt(clients, entryPoint, hash, { ...op, userOpHash }, signal);
-        checked.set(hash, pending);
-      }
-      const receipt = await pending;
-      if (!receipt) throw new Error("Bundle confirmation pending");
-      return receipt;
-    };
-    const bundled = bundlerRpc(ctx, "eth_getUserOperationReceipt", [userOpHash], signal).then(result => {
+  const checked = new Map<Hex, ReturnType<typeof verifiedUserOperationReceipt>>();
+  const verify = async (hint: unknown) => {
+    signal.throwIfAborted();
+    if (typeof hint !== "string" || !/^0x[0-9a-f]{64}$/i.test(hint)) return;
+    const hash = hint.toLowerCase() as Hex;
+    const existing = checked.get(hash);
+    if (existing) return existing;
+    const pending = verifiedUserOperationReceipt(clients, entryPoint, hash, { ...op, userOpHash }, signal);
+    checked.set(hash, pending);
+    try { return await pending; }
+    finally { checked.delete(hash); }
+  };
+  const locate = async (read: () => Promise<unknown>) => {
+    while (!signal.aborted) {
+      try {
+        const receipt = await verify(await read());
+        if (receipt) return receipt;
+      } catch { /* Try again while this locator is active. */ }
+      await delay(3_000, undefined, { signal }).catch(() => undefined);
+    }
+    throw signal.reason;
+  };
+  // Each locator retries on its own schedule. A slow provider cannot delay polling another provider.
+  return Promise.any([
+    locate(async () => {
+      const result = await bundlerRpc(ctx, "eth_getUserOperationReceipt", [userOpHash], signal);
       const hint = result as { receipt?: { transactionHash?: unknown }; transactionHash?: unknown } | null | undefined;
-      return verify(hint?.receipt?.transactionHash ?? hint?.transactionHash);
-    });
-    const indexed = ctx.indexer.getUserOperation(userOpHash, signal).then(result => verify(result?.transactionHash));
-    // Either locator can produce a verified receipt while the other is slow or unavailable.
-    const receipt = await Promise.any([bundled, indexed]).catch(() => undefined);
-    if (receipt) return receipt;
-    await delay(3_000, undefined, { signal }).catch(() => undefined);
-  }
+      return hint?.receipt?.transactionHash ?? hint?.transactionHash;
+    }),
+    locate(async () => (await ctx.indexer.getUserOperation(userOpHash, signal))?.transactionHash),
+  ]).catch(() => undefined);
 }
