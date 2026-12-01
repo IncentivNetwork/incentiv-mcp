@@ -378,7 +378,7 @@ export class WalletService {
         if (args.wait_for_confirmation === true) await confirmationRead(() => this.reconcile(journal));
         return result(r);
       }
-      const holder = journal.data.records.find(holdsMainNonce);
+      const holder = earliestMainNonce(journal);
       if (holder) throw mainNoncePending(holder, "retry this request");
       // Only x402 payments, on their own lanes, can be pending here. Read the chain only when one is.
       if (journal.data.records.some(o => ownsNonce(o.status))) assertDeploysOnce((await this.chain.state(s.envelope).catch((error: unknown) => { throw rpcOutage(error); })).deployed, journal);
@@ -417,7 +417,7 @@ export class WalletService {
         if (existing && isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent);
         const state = await this.chain.state(s.envelope);
         const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state);
-        const previous = journal.data.records.find(holdsMainNonce);
+        const previous = earliestMainNonce(journal);
         if (previous) throw mainNoncePending(previous, "retry this request");
         assertDeploysOnce(state.deployed, journal);
         const used = journal.used();
@@ -451,7 +451,7 @@ export class WalletService {
         if (isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent, fresh);
         if (kind === "swap") await this.chain.verifySwap(s.envelope, intent, limits, fresh);
         const freshBalances = await this.spendingBalances(journal, this.balanceTokens(limits), fresh);
-        const reopened = journal.data.records.find(holdsMainNonce);
+        const reopened = earliestMainNonce(journal);
         if (reopened) throw mainNoncePending(reopened, "retry this request");
         assertDeploysOnce(fresh.deployed, journal);
         const finalViolations = policyViolations(limits, { ...this.registryPolicy(intent), token: intent.token, tokenOut: intent.tokenOut, amount: intent.amount, to: intent.to, swap: kind === "swap", slippage: intent.slippageBps, spend: validated.spend, used: journal.used(), balances: freshBalances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
@@ -524,7 +524,7 @@ export class WalletService {
         if (!limits.agentRegistry?.parents.length) throw new WalletError("registry_parent_not_allowed", "Local wallet policy allows no Portal account to connect this agent. Add one with incentiv-mcp setup in your local terminal, then call prepare_agent_link again");
         // link_agent refuses a new request while another operation holds the nonce, and a Portal approval lasts minutes.
         const journal = await Journal.open(s); await this.reconcile(journal);
-        const holder = journal.data.records.find(holdsMainNonce);
+        const holder = earliestMainNonce(journal);
         if (holder) throw mainNoncePending(holder, "call prepare_agent_link again");
         const status = await this.chain.registryStatus(s.envelope);
         const blocked = linkBlocker(status, status.deployed);
@@ -1187,6 +1187,7 @@ export class WalletService {
       if (r.priorReplacement && !nativeGas) throw new WalletError("operation_pending", `Request ${id} already has a signed token-paid replacement, so only a native one can follow it: run wallet operation resolve ${id} --replace --native-gas`);
       // For an x402 payment this cancels it: any operation on its nonce lane makes the payment unusable (SPEC 6).
       const state = await this.chain.stateFor(s.envelope, r).catch((error: unknown) => { throw rpcOutage(error); });
+      assertReplacementNonce(journal, r, state);
       // Native gas clears the nonce when the token balance or paymaster cannot.
       const gasToken = nativeGas ? "native" : r.intent.gasToken;
       const built = await this.replacementStep(r.requestId, gasToken, () => this.chain.buildReplacement(s.envelope, r, state, gasToken));
@@ -1222,7 +1223,7 @@ export class WalletService {
       const r = journal.data.records.find(r => r.requestId === id);
       if (!r || !ownsNonce(r.status) || !r.replacement || r.replacement.signed || r.replacement.expiresAt <= Date.now() || digest(r) !== reviewedDigest) throw new WalletError("approval_required", "Replacement changed or expired; review it again");
       const state = await this.chain.stateFor(s.envelope, r).catch((error: unknown) => { throw rpcOutage(error); });
-      if (state.nonce !== BigInt(r.nonce!)) throw new WalletError("operation_pending", "Original nonce has already moved; reconcile before replacing");
+      assertReplacementNonce(journal, r, state);
       const replacement = r.replacement;
       const validated = validateOperation(this.ctx.config, s.envelope, this.replacementIntent(s, replacement.gasToken ?? "native"), replacement.operation, { nonce: state.nonce, deployed: state.deployed, hash: replacement.userOpHash });
       if (validated.gasCost.toString() !== replacement.maxGasCost) throw new WalletError("validation_failed", "Replacement gas ceiling changed");
@@ -1261,6 +1262,7 @@ export class WalletService {
           // A used nonce means the original or a replacement already landed and paid its gas, so the balance
           // no longer shows it. Relaying again does nothing; reconciliation finds which one won.
           if (state.nonce > BigInt(r.nonce!)) { landed = true; throw new Error("Nonce already used"); }
+          assertReplacementNonce(journal, r, state);
           await this.checkReplacementBalance(journal, r, signed.gasToken ?? "native", signed.gasCharge ?? signed.maxGasCost, state);
           await this.canSubmit(s);
         } catch (error) {
@@ -1503,6 +1505,24 @@ function assertDeploysOnce(deployed: boolean, journal: Journal, current?: Operat
 const PORTAL_APPROVAL_WINDOW_SECONDS = 2 * AGENT_LINK_MIN_SECONDS;
 function assertOutlastsApproval(limits: Limits) {
   if (limits.expiresAt && limits.expiresAt < Date.now() + PORTAL_APPROVAL_WINDOW_SECONDS * 1000) throw new WalletError("policy_expired", `Local wallet policy expires within ${PORTAL_APPROVAL_WINDOW_SECONDS / 60} minutes. A Portal approval lasts ${AGENT_LINK_MIN_SECONDS / 60} minutes from when it is signed, and link_agent refuses one that outlasts the policy. Renew it with incentiv-mcp setup in your local terminal`);
+}
+
+/** A reorg can reopen several records at once. Resolve them in account nonce order. */
+function earliestMainNonce(journal: Journal): OperationRecord | undefined {
+  let earliest: OperationRecord | undefined;
+  for (const record of journal.data.records) {
+    if (holdsMainNonce(record) && (!earliest || BigInt(record.nonce!) < BigInt(earliest.nonce!))) earliest = record;
+  }
+  return earliest;
+}
+
+function assertReplacementNonce(journal: Journal, record: OperationRecord, state: ChainState): void {
+  const nonce = BigInt(record.nonce!);
+  if (state.nonce === nonce) return;
+  if (state.nonce > nonce) throw new WalletError("operation_pending", "Original nonce has already moved; reconcile before replacing");
+  const earlier = record.intent.kind === "x402_payment" ? undefined : earliestMainNonce(journal);
+  if (earlier && BigInt(earlier.nonce!) < nonce) throw mainNoncePending(earlier, "retry this replacement");
+  throw new WalletError("operation_pending", "An earlier nonce is still unused; wait for it to settle before retrying this replacement");
 }
 
 /** Why a new request cannot start while `holder` owns the account nonce, with the step that frees it. */
