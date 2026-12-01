@@ -25,7 +25,7 @@ For an agent that is not deployed yet, `sign_agent_link` signs nothing and retur
 
 1. Run setup and fund your agent account for gas (native CENT, or an approved token through the paymaster).
 2. Call `prepare_agent_link`. It refuses with `policy_expired` when local policy expires within 30 minutes, leaving too little time to sign an approval and use it. Open the returned first-party Portal `/agents` URL. Never send a parent signature through a URL.
-3. Check both full smart-account addresses. Portal reads the digest itself and signs its bytes using the EOA or passkey wrapper. Approvals last 15 minutes. This wallet refuses an approval that lasts more than 24 hours or past the local policy's expiry, since a signed link can land until the approval's deadline.
+3. Check both full smart-account addresses. Portal reads the digest itself and signs its bytes using the EOA or passkey wrapper. Approvals last 15 minutes. This wallet refuses an approval that lasts more than 24 hours or past the local policy's expiry, since a signed link can land until the approval's deadline. If a pending unsigned request reports `registry_approval_outlasts_policy`, renew the wallet policy and retry the same request ID while the Portal approval is still valid.
 4. Copy the approval JSON into `link_agent` with a new `request_id` UUID, optional `gas_token` and `wait_for_confirmation`. This still requires authenticated local policy.
 5. Reuse the same UUID only for identical retries. `get_agent_operation` reconciles the request; `get_agent_registry_status` reads the current relationship. Historical completion and the current relationship can differ if the link was removed outside MCP and Portal.
 
@@ -47,6 +47,7 @@ Setup can authorize selected Portal parent smart-account addresses. The same par
 ## Existing wallets
 
 Encrypted backups preserve the metadata of issued consents, including the parent, nonce and deadline, without the signature.
+When a policy change removes a parent with outstanding tracked consent, setup and `wallet policy configure` warn that the consent can still be used. See [expiry and cancellation](#expiry-and-cancellation) to revoke it.
 
 After updating, run:
 
@@ -69,16 +70,16 @@ Registry consent nonces are separate from EntryPoint nonces. Every link incremen
 
 To withdraw all agent-signed consents at the current registry nonce, run
 `incentiv-mcp wallet agent-consent revoke` in your local terminal. Review the
-tracked parents, registry nonce, and native gas cost, then authorize with your
-administration passphrase. The wallet may still revoke after policy expiry while
-it remains enabled. Older consents can be revoked even if they were issued
-before the wallet started tracking them. Check `get_agent_operation` for
-confirmation. A parent can still submit its consent first while revocation is
-pending, and completed connections remain permanent.
+tracked parents, registry nonce, and native gas cost, then type `REVOKE` and enter
+your administration passphrase. An enabled wallet can revoke consent after policy
+expiry, including older consent issued before the wallet tracked it. Use the
+returned request ID with `get_agent_operation` to check confirmation. A parent can
+still submit its consent first while revocation is pending. Completed connections
+remain permanent.
 
 If an operation succeeds on-chain but its registry event can't be found, it settles as `confirmed` with `registry_error: registry_event_missing`; check `get_agent_registry_status` before relying on it. A failed on-chain execution consumes the user-operation nonce and gas but does not consume registry consent. If abandoning the approval, use Portal's **Cancel outstanding approvals**, which sends `invalidateNonce()` from the parent and invalidates all its pending approvals. Clearing JSON or cancelling a local request does not revoke on-chain consent.
 
-An uncertain submission retains signed bytes, nonce ownership and gas reservations. Do not change its approval under the same UUID. Resolve/reconcile the original signed request before submitting a fresh one. An expired signed link can still be mined as a reverting operation, so its reservations cannot simply be discarded. Use the existing same-nonce resolution/replacement workflow when needed. A replacement uses the original gas token, so a token-funded wallet does not need CENT to cancel a stale link. If the bundler keeps refusing a replacement, the terminal can review a native-gas replacement or fee bump at the same nonce. Every signed candidate can still win, so its reservation remains until settlement. See [same-nonce recovery](wallet-storage.md#policy-and-recovery-commands).
+An uncertain submission retains signed bytes, nonce ownership and gas reservations. Resolve the original request before submitting a fresh one. An expired signed link can still be mined as a reverting operation, so the wallet keeps its reservations. A replacement normally uses the original gas token. If the bundler keeps refusing a replacement, the terminal can review a native-gas replacement or fee bump at the same nonce. The wallet keeps checking every signed candidate for settlement. See [same-nonce recovery](wallet-storage.md#policy-and-recovery-commands).
 
 There is no way to disconnect from MCP or Portal. An unlink request recorded by an earlier build still reconciles if it was already sent, but is never prepared, approved or sent again: a signed one that was never sent must be cleared with `wallet operation resolve <request_id> --replace`.
 

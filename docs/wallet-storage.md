@@ -284,8 +284,9 @@ operation/hash, gas/payment limits, and swap minimum/deadline for at most five
 minutes. Wallet policy expiry ends any remaining approval window. After expiry,
 the wallet refuses new approvals, signatures, and relay of original operations.
 Previously transmitted signatures can still settle. Status checks and locally
-reviewed same-nonce cancellation remain available. Retrying the same request ID
-consumes that exact approval. The journal
+reviewed same-nonce cancellation remain available. Retry with the same request ID
+while the approval is valid. After renewing the policy, retry a pending unsigned
+request with the same ID to evaluate it under the renewed policy. The journal
 keeps every signed request for the wallet's lifetime, except archived x402 payments
 you clear. Transfers and swaps are recorded only once they await review or are
 signed. New review requests are refused while 32 unsigned ones await review or were
@@ -293,29 +294,34 @@ refused after it. A review nobody approves is removed a day after it was first
 recorded (retries do not extend this), one refused after review ten minutes after it
 ended. A review cancelled by a capability approval, restore or upgrade is kept
 until a day after it was first recorded or ten minutes after it was cancelled,
-whichever is later. A lapsed request is evaluated afresh on retry. Replacement
-review builds a zero-value self-transfer at the original nonce using the original operation’s gas token,
-or native gas with `--native-gas` when the token balance or paymaster cannot cover it;
-either original or replacement may win. Both reservations remain until a verified
-receipt resolves the nonce. When the bundler no longer reports a receipt, the
-wallet searches the EntryPoint's events from the block the operation was signed at
-once its nonce has been used. Disabling prevents the wallet from rebroadcasting
-its signed operations. A seller that already holds a signed x402 payment can
+whichever is later. A lapsed request is evaluated afresh on retry.
+
+Replacement review builds a zero-value self-transfer at the original nonce using
+the original operation's gas token. Use `--native-gas` when the token balance or
+paymaster cannot cover it. Until a verified receipt resolves the nonce, the wallet
+reserves the largest amount any candidate can spend in each asset. When the
+bundler has no receipt and the nonce has been used, the wallet searches
+EntryPoint events starting up to 128 blocks before the signing block. Disabling
+stops the wallet from rebroadcasting its signed operations. A seller that already holds a signed x402 payment can
 still submit it until the nonce is consumed, even after the payment's HTTP
 deadline.
 
 For new settlements the wallet rechecks the receipt block and nonce until the
 settlement is 128 blocks deep. A reorg can reopen the request and restore its
-reservations. If a different canonical EntryPoint operation consumed the
-account's exact main nonce, the request becomes superseded and reports that
-operation's hash. Its original reservation counts against the daily budget for
-24 hours because the wallet cannot account for what an outside signer authorized.
+reservations. If it reopens more than one request, resolve the earliest nonce
+first. If a different canonical EntryPoint operation consumed the account's exact
+main nonce, status shows `superseded` and its `external_user_op_hash`. The original
+reservation counts against the daily budget for 24 hours because the wallet
+cannot account for what an outside signer authorized.
 
 A signed token-paid replacement can become unsendable when the paymaster's terms
 move, since the bundler then refuses the same bytes. Use `--native-gas` to review
 a replacement. If a signed native replacement also becomes unrelayable, review
 another native fee bump at the same nonce. Every signed candidate may still win,
-so the wallet checks each hash and keeps the reservations until a verified receipt.
+so the wallet checks each hash until a verified receipt. `replacement_user_op_hash`
+shows the latest signed replacement. `settled_replacement_user_op_hash` identifies
+the replacement that actually settled. Use a build that supports native fee-bump
+history to open a journal or backup after it records that history.
 
 Backup refuses while any operation owns a nonce. The portable bundle encrypts
 the envelope, wrapping key and complete authenticated journal using scrypt

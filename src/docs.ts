@@ -105,7 +105,7 @@ export function renderMarkdown(cfg: Config, tools: ToolDoc[]): string {
     `Configure policy once in your own terminal. Permitted transfers and swaps then execute automatically within those limits. New and restored wallets start disabled. \`wallet disable\` stops new signing and rebroadcast.`,
     `Wallet sends require a stable request UUID. They enforce policy, validate locally, journal before submission, and retry identical signed bytes. Never ask the user for passwords in chat; the administration passphrase never enters MCP.`,
     ``,
-    `For a smart-account UserOperation from \`build_transfer\` or \`build_swap\`, sign the 32 bytes of \`sign_hash\` as an EIP-191 personal message with the account owner key. Submit the operation and signature with \`broadcast_user_operation\`. If the bundler returns an unexpected hash, check the expected operation hash from the error before retrying. A confirmed result is verified against the canonical EntryPoint event.`,
+    `For a smart-account UserOperation from \`build_transfer\` or \`build_swap\`, sign the 32 bytes of \`sign_hash\` as an EIP-191 personal message with the account owner key. Submit the operation and signature with \`broadcast_user_operation\`. If the bundler returns an unexpected hash or leaves submission uncertain, check the expected operation hash from the error before retrying. By default the tool waits up to 90 seconds for confirmation against the canonical EntryPoint event across the configured RPCs. Use \`wait: false\` to return after submission.`,
     ``,
     `For \`build_transaction\`, sign the returned EIP-1559 transaction with the source EOA key and send its raw bytes with \`broadcast_transaction\`.`,
     ``,
@@ -113,13 +113,13 @@ export function renderMarkdown(cfg: Config, tools: ToolDoc[]): string {
     ``,
     `## x402 payments`,
     ``,
-    `Enable x402 in setup through **review permissions**. Inspect a resource with \`get_x402_payment_requirements\` before calling \`pay_x402_resource\`. An unpaid POST can still have side effects. Use \`get_agent_operation\` to check settlement before paying again. A seller can still settle a signed payment it already received after you disable the wallet. See the [x402 guide](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/docs/x402.md) for retry and cancellation.`,
+    `Enable x402 in setup through **review permissions**. Inspect a resource with \`get_x402_payment_requirements\` before calling \`pay_x402_resource\`. An unpaid POST can still have side effects. Use \`get_agent_operation\` to check settlement before paying again. Cancelling before the request is written stops that attempt. A seller that already received a signed payment can still settle it after cancellation or wallet disable. See the [x402 guide](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/docs/x402.md) for retry and cancellation.`,
     ``,
     ...(cfg.manifest.bridge.enabled ? [
       `## Bridge`,
       ``,
       `Tokens: ${bridgeTokens.join(", ")}. Chains: ${Object.values(REMOTE_CHAINS).map((c) => c.name).join(", ")}.`,
-      `Use \`get_bridge_routes\` for configured routes or set \`include_gas: true\` for live interchain fees. Remote bridge checks run when a tool needs that chain. For inbound bridging, sign and broadcast each EIP-1559 transaction in order on the source chain. An insufficient positive Ethereum USDT allowance can add a reset before approval. Inbound bridging also requires source-chain gas. Bridging out attaches the interchain fee as value in ${cfg.identity.nativeSymbol}, which a paymaster cannot sponsor — the account must hold it.`,
+      `Use \`get_bridge_routes\` for configured routes or set \`include_gas: true\` for live interchain fees. Remote bridge checks run when a tool needs that chain. For inbound bridging, sign and broadcast each EIP-1559 transaction in order on the source chain, waiting for each confirmation before sending the next. An insufficient positive Ethereum USDT allowance can add a reset before approval. Inbound bridging also requires source-chain gas. Bridging out attaches the interchain fee as value in ${cfg.identity.nativeSymbol}, which a paymaster cannot sponsor — the account must hold it.`,
     ] : [`Bridge capability is disabled in this network configuration.`]),
     ``,
     `## Tools (${tools.length})`,
@@ -229,7 +229,7 @@ ${cfg.manifest.bridge.enabled ? `<section>
     </div></div>
     <div class="si you"><div class="n">3</div><div>
       <h3>Sign and send on the source chain <span class="tag">you</span></h3>
-      <p>The agent signs with its own key and submits each transaction through <span class="tool">broadcast_transaction</span> with that chain named. Delivery is visible through <span class="tool">get_bridge_status</span>.</p>
+      <p>The agent signs with its own key and submits each transaction through <span class="tool">broadcast_transaction</span> with that chain named. Wait for each confirmation before submitting the next transaction. Delivery is visible through <span class="tool">get_bridge_status</span>.</p>
     </div></div>
     <div class="si"><div class="n">4</div><div>
       <h3>Act, deploying the account in the same breath <span class="tag">server</span></h3>

@@ -65,7 +65,7 @@ An identity mismatch still blocks wallet access; do not bypass that check.
 
 Your daily budget must cover both the transfer/swap input and gas in that asset. The underlying gas ceiling still applies when another token pays gas. Maximum holdings are checked separately: funding above that cap can block spending until you authenticate a policy change.
 
-If setup cannot update an app automatically, copy the configuration it prints. Fill in any endpoint URL placeholders directly in the app configuration. Provider URLs can contain credentials, so keep their values out of chat and shared logs. Claude Desktop local wallet setup supports Windows and macOS. Codex and Cursor can use the local server on Windows, macOS and Linux. Cloud sessions cannot access this computer's local wallet.
+If setup cannot update an app automatically, copy the configuration it prints. Fill in any endpoint URL placeholders directly in the app configuration. Provider URLs can contain credentials, so keep their values out of chat and shared logs. For automatic Codex setup, endpoint values are written to the protected app configuration after the Codex CLI stages the server entry. Claude Desktop local wallet setup supports Windows and macOS. Codex and Cursor can use the local server on Windows, macOS and Linux. Cloud sessions cannot access this computer's local wallet.
 
 ### 3. Confirm the connection
 
