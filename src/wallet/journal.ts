@@ -97,6 +97,7 @@ export const journalSchema = z.strictObject({
   sequence: z.number().int().nonnegative(), records: z.array(recordSchema),
   probes: z.array(probeSchema).optional(),
   archived: z.array(archivedSchema).optional(),
+  x402Flights: z.array(z.strictObject({ requestId: z.string().uuid(), token: z.string().uuid(), owner: z.string().uuid().optional(), pid: z.number().int().positive(), host: z.string().min(1) })).max(64).optional(),
 });
 export type JournalData = z.infer<typeof journalSchema>;
 export const journalApprovesManifest = (data: JournalData, id: string) => data.manifestId === id || !!data.approvedManifestIds?.includes(id);
@@ -183,6 +184,10 @@ export class Journal {
     }
     for (const a of data.archived ?? []) { if (ids.has(a.requestId)) throw new WalletError("wallet_recovery_required", "Invalid journal record"); ids.add(a.requestId); }
     if (new Set(data.probes?.map(p => p.requestId)).size !== (data.probes?.length ?? 0)) throw new WalletError("wallet_recovery_required", "Invalid journal record");
+    const flights = data.x402Flights ?? [];
+    if (new Set(flights.map(flight => flight.requestId)).size !== flights.length || new Set(flights.map(flight => flight.token)).size !== flights.length) {
+      throw new WalletError("wallet_recovery_required", "Invalid x402 request ownership");
+    }
     const journal = new Journal(session, data);
     journal.bytes = size;
     return journal;
