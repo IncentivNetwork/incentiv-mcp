@@ -70,7 +70,9 @@ export class WalletService {
       && a.operationDigest === digest({ ...r.operation, signature: "0x" }) && a.expiresAt > Date.now();
   }
   private async canSubmit(s: WalletSession, r?: OperationRecord): Promise<void> {
-    await s.assertOwned(); await this.enabled(s);
+    await s.assertOwned();
+    const limits = await this.enabled(s);
+    if (r && r.intent.kind !== "x402_payment") assertSpendPolicyLive(limits, r);
     if (!this.signingEnabled && !this.liveTestApproved(s, r)) throw new WalletError("wallet_release_unreviewed", "Candidate signing is disabled; a funded transfer needs local approval of this exact operation");
   }
   private approved(s: WalletSession, r: OperationRecord): boolean {
@@ -337,6 +339,7 @@ export class WalletService {
         if (args.wait_for_confirmation === true) await confirmationRead(() => this.reconcile(journal));
         return result(r);
       }
+      assertSpendPolicyLive(limits, r);
       const holder = journal.data.records.find(holdsMainNonce);
       if (holder) throw mainNoncePending(holder, "retry this request");
       // Only x402 payments, on their own lanes, can be pending here. Read the chain only when one is.
@@ -394,6 +397,7 @@ export class WalletService {
         if (!covers(balances, journal, validated.spend, r)) throw new WalletError("policy_denied", "Insufficient input balance plus maximum gas payment beside other pending operations");
         r.reservation = validated.spend;
         await this.chain.simulate(validated);
+        assertSpendPolicyLive(limits, r);
         // Exposure must be addressed by configuring limits or reducing wallet funding.
         if (violations.includes("exposure_limit")) delete r.approval;
         if (violations.length && (!r.approval || r.approval.liveTest)) {
@@ -409,6 +413,7 @@ export class WalletService {
         if (kind === "swap") await this.chain.verifySwap(s.envelope, intent, limits, fresh);
         const freshBalances = await this.spendingBalances(journal, this.balanceTokens(limits), fresh);
         assertDeploysOnce(fresh.deployed, journal);
+        assertSpendPolicyLive(limits, r);
         const finalViolations = policyViolations(limits, { ...this.registryPolicy(intent), token: intent.token, tokenOut: intent.tokenOut, amount: intent.amount, to: intent.to, swap: kind === "swap", slippage: intent.slippageBps, spend: validated.spend, used: journal.used(), balances: freshBalances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
         if (finalViolations.includes("exposure_limit") || (finalViolations.length && (!r.approval || r.approval.liveTest))) {
           r.reasons = finalViolations; delete r.approval; return await review(r);
@@ -497,7 +502,7 @@ export class WalletService {
   }
   private async linkPolicy(s: WalletSession): Promise<Limits> {
     const limits = await this.enabled(s);
-    if (limits.expiresAt && limits.expiresAt <= Date.now()) throw new WalletError("policy_expired", "Local wallet policy has expired. Renew it with incentiv-mcp setup in your local terminal");
+    assertSpendPolicyLive(limits);
     return limits;
   }
   /**
@@ -1031,6 +1036,7 @@ export class WalletService {
   async approve(id: string, passphrase: Buffer, reviewedDigest: Hex, liveTest = false) {
     await this.store.session(async s => {
       await authorize(s.envelope.policy, passphrase); const limits = await this.enabled(s);
+      assertSpendPolicyLive(limits);
       if (!liveTest && !this.signingEnabled) throw new WalletError("wallet_release_unreviewed", "Use wallet test-transfer for an explicitly reviewed funded test");
       const journal = await Journal.open(s); await this.reconcile(journal);
       const r = journal.data.records.find(r => r.requestId === id);
@@ -1054,8 +1060,9 @@ export class WalletService {
       }
       await this.chain.simulate(validated);
       const approvedAt = Date.now();
+      assertSpendPolicyLive(limits, r, approvedAt);
       assertReviewCurrent(r, approvedAt);
-      r.approval = { intentHash: r.intentHash, userOpHash: r.userOpHash, operationDigest: digest(unsigned), policyDigest: digest(s.envelope.policy), expiresAt: Math.min(approvedAt + 300_000, r.deadline ? (r.deadline - MIN_SWAP_REMAINING_SECONDS) * 1000 : Infinity), ...(liveTest ? { liveTest: { requestId: r.requestId, policyDigest: digest(s.envelope.policy) } } : {}) };
+      r.approval = { intentHash: r.intentHash, userOpHash: r.userOpHash, operationDigest: digest(unsigned), policyDigest: digest(s.envelope.policy), expiresAt: Math.min(approvedAt + 300_000, limits.expiresAt ?? Infinity, r.deadline ? (r.deadline - MIN_SWAP_REMAINING_SECONDS) * 1000 : Infinity), ...(liveTest ? { liveTest: { requestId: r.requestId, policyDigest: digest(s.envelope.policy) } } : {}) };
       r.sequence = ++journal.data.sequence; await journal.save();
     });
   }
@@ -1511,6 +1518,15 @@ function transportDiagnostic(error: unknown, siteListed: boolean): string {
 }
 function neverSent(error: unknown) {
   return error instanceof WalletError || sentNothing(error) || NEVER_SENT_CODES.includes((error as { code?: string } | undefined)?.code ?? "");
+}
+
+/** Expiry stops original wallet spends. Terminal same-nonce cancellation remains available. */
+function assertSpendPolicyLive(limits: Limits, record?: OperationRecord, now = Date.now()) {
+  if (limits.expiresAt === undefined || now < limits.expiresAt) return;
+  const recovery = record && ownsNonce(record.status)
+    ? ` A signed operation still holds its nonce. Check its status or review a replacement with wallet operation resolve ${record.requestId} --replace.`
+    : "";
+  throw new WalletError("policy_expired", `Local wallet policy has expired. Renew it with incentiv-mcp setup in your local terminal.${recovery}`);
 }
 
 /** Policy expiry is checked again at the last moment before a payment is signed or first leaves this computer. */
