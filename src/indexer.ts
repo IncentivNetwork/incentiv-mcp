@@ -35,7 +35,7 @@ function toBsType(v?: string): string | undefined {
 export class IndexerClient {
   constructor(private apiBase: string) {}
 
-  private async get(path: string, params?: Rec): Promise<Rec> {
+  private async get(path: string, params?: Rec, signal?: AbortSignal): Promise<Rec> {
     const url = new URL(this.apiBase.replace(/\/$/, "") + path);
     for (const [k, v] of Object.entries(params ?? {})) {
       // next_page_params includes null-valued keys. Dropping them makes the
@@ -43,7 +43,8 @@ export class IndexerClient {
       if (v === undefined) continue;
       url.searchParams.set(k, v === null ? "" : String(v));
     }
-    const res = await fetch(url, { redirect: "error", headers: { accept: "application/json" }, signal: AbortSignal.timeout(30_000) });
+    const timeout = AbortSignal.timeout(30_000);
+    const res = await fetch(url, { redirect: "error", headers: { accept: "application/json" }, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
     if (!res.ok) {
       throw new Error(`Explorer API ${path} returned HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
     }
@@ -113,8 +114,8 @@ export class IndexerClient {
   }
 
   // User operations
-  async getUserOperation(hash: string) {
-    const o = await this.get(`/proxy/account-abstraction/operations/${hash}`);
+  async getUserOperation(hash: string, signal?: AbortSignal) {
+    const o = await this.get(`/proxy/account-abstraction/operations/${hash}`, undefined, signal);
     return {
       hash: o.hash,
       sender: addr(o.sender),

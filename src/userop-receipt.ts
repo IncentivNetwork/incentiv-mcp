@@ -10,16 +10,19 @@ interface OperationIdentity {
 }
 
 /** Verify the operation's own EntryPoint event in a canonical bundle on every configured RPC. */
-export async function verifiedUserOperationReceipt(clients: readonly PublicClient[], entryPoint: Address, transactionHash: Hex, expected: OperationIdentity) {
+export async function verifiedUserOperationReceipt(clients: readonly PublicClient[], entryPoint: Address, transactionHash: Hex, expected: OperationIdentity, signal?: AbortSignal) {
   const receipts = await Promise.all(clients.map(c => c.getTransactionReceipt({ hash: transactionHash })));
+  signal?.throwIfAborted();
   const [first] = receipts;
   if (!first || receipts.some(r => r.transactionHash.toLowerCase() !== transactionHash.toLowerCase() ||
     r.blockHash.toLowerCase() !== first.blockHash.toLowerCase() || r.blockNumber !== first.blockNumber || r.status !== "success")) {
     throw new Error("Receipt disagreement");
   }
   const heads = await Promise.all(clients.map(c => c.getBlockNumber({ cacheTime: 0 })));
+  signal?.throwIfAborted();
   if (heads.some(head => head < first.blockNumber + 2n)) return;
   const blocks = await Promise.all(clients.map(c => c.getBlock({ blockNumber: first.blockNumber })));
+  signal?.throwIfAborted();
   if (blocks.some(block => block.hash?.toLowerCase() !== first.blockHash.toLowerCase())) {
     throw new Error("Receipt is not in the canonical chain");
   }

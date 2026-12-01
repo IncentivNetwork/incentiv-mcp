@@ -171,6 +171,38 @@ test("public broadcast rejects an unexpected bundler hash before polling", async
   assert.ok(response.content[0].text.includes(expected));
 });
 
+test("public broadcast returns the local hash when submission is uncertain", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  t.mock.method(globalThis, "fetch", async () => { throw new Error("Connection closed"); });
+  const response = await client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: userOpToJson(signedUserOp) } });
+  const expected = computeUserOpHash(signedUserOp, MAINNET.identity.entryPoint.address, MAINNET.identity.chainId);
+  assert.equal(response.isError, true);
+  assert.match(response.content[0].text, /may already have been submitted/);
+  assert.ok(response.content[0].text.includes(expected));
+});
+
+test("public confirmation times out during receipt verification", { timeout: 2_000 }, async t => {
+  const ctx = new Ctx(MAINNET);
+  const entryPoint = MAINNET.identity.entryPoint.address;
+  const expected = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);
+  const transactionHash = hash("11"), blockHash = hash("22");
+  t.mock.method(globalThis, "fetch", async () => Response.json({ result: { transactionHash } }));
+  const pending = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  ctx.client = {
+    getTransactionReceipt: () => { started.resolve(); return pending.promise; },
+    getBlockNumber: t.mock.fn(async () => 10n),
+  };
+  ctx.indexer.getUserOperation = t.mock.fn(async () => undefined);
+  const confirmation = waitForUserOp(ctx, signedUserOp, expected, 25);
+  await started.promise;
+  assert.equal(await confirmation, undefined);
+  pending.resolve({ transactionHash, blockHash, blockNumber: 8n, status: "success", logs: [] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ctx.client.getBlockNumber.mock.callCount(), 0);
+  assert.equal(ctx.indexer.getUserOperation.mock.callCount(), 0);
+});
+
 test("public polling ignores a different operation and uses the verified EntryPoint outcome", async t => {
   const entryPoint = MAINNET.identity.entryPoint.address;
   const expected = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);
