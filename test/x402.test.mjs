@@ -3165,3 +3165,20 @@ test("a dead x402 owner leaves a paid POST uncertain without sending it twice", 
   assert.equal(f.seen.payments.length, 1);
   await f.store.session(async session => assert.equal((await Journal.open(session)).data.x402Flights, undefined));
 });
+
+test("unpaid x402 content requires an explicit listing at transmission and completion", async t => {
+  const any = { ...x402Policy, origins: { mode: "any" } };
+  const other = { ...x402Policy, origins: { mode: "allowlist", origins: ["https://other.example.com"] } };
+  for (const [before, after] of [[x402Policy, other], [any, x402Policy]]) {
+    const f = await x402Fixture(t, { policy: before });
+    f.service.http = async req => {
+      await req.authorizeWrite(() => {});
+      await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...s.envelope.policy.limits, x402: after } }));
+      return { status: 200, headers: { "content-type": "text/plain" }, body: Buffer.from("untrusted answer"), truncated: false };
+    };
+    const result = await f.service.payX402({ url: URL_, request_id: randomUUID(), max_amount: "0.05" });
+    assert.equal(result.status, "not_required");
+    assert.doesNotMatch(JSON.stringify(result), /untrusted answer/);
+    assert.match(result.next_action, /withheld/);
+  }
+});

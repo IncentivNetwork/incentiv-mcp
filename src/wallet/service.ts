@@ -691,8 +691,8 @@ export class WalletService {
         const { request, authorize, complete } = phase.dispatch as X402Dispatch;
         const outcome = await this.http({
           ...request, authorizeWrite: write => authenticated(async (s, journal) => {
-            await s.assertOwned();
             await authorize(s, journal);
+            await s.assertOwned();
             write();
           }),
         }).then(response => ({ response }), (error: unknown) => ({ error }));
@@ -767,6 +767,7 @@ export class WalletService {
     assertX402Active(signal);
     assertPolicyLive(limits, "nothing was sent or paid");
     if (probe?.outcome !== "not_required") await this.bindX402Probe(journal, req, requestId, request, "sending");
+    let listedAtSend = originListed(limits, req.origin);
     const authorize = async (current: WalletSession) => {
       const policy = await this.enabled(current);
       assertX402Active(signal);
@@ -774,6 +775,7 @@ export class WalletService {
       if (!policy.x402 || x402Violations(policy, req.origin, ZERO_ADDRESS, "0").includes("x402_origin_not_allowed")) {
         throw new WalletError("policy_denied", "Local wallet policy no longer permits this resource; nothing was sent");
       }
+      listedAtSend = originListed(policy, req.origin);
     };
     try { await authorize(s); }
     catch (error) {
@@ -783,7 +785,7 @@ export class WalletService {
     return dispatch({
       request: { ...req, signal, maxBytes: MAX_RESPONSE_BYTES, timeoutMs: UNPAID_REQUEST_TIMEOUT_MS },
       authorize,
-      complete: (current, history, outcome) => this.finishUnpaidX402(current, history, requestId, req, request, maxAmount, gasToken, limits, probe, outcome, signal),
+      complete: (current, history, outcome) => this.finishUnpaidX402(current, history, requestId, req, request, maxAmount, gasToken, listedAtSend, probe, outcome, signal),
     });
   }
 
@@ -796,11 +798,12 @@ export class WalletService {
     await journal.save();
   }
 
-  private async finishUnpaidX402(s: WalletSession, journal: Journal, requestId: string, req: X402Request, request: Hex, maxAmount: bigint, gasToken: string, previousLimits: Limits, probe: Probe | undefined, outcome: HttpOutcome, signal?: AbortSignal): Promise<object> {
+  private async finishUnpaidX402(s: WalletSession, journal: Journal, requestId: string, req: X402Request, request: Hex, maxAmount: bigint, gasToken: string, listedAtSend: boolean, probe: Probe | undefined, outcome: HttpOutcome, signal?: AbortSignal): Promise<object> {
     const cfg = this.ctx.config, xcfg = x402Config(cfg);
     const bind = (status: Probe["outcome"]) => this.bindX402Probe(journal, req, requestId, request, status);
     const restoreProbe = () => this.bindX402Probe(journal, req, requestId, probe?.request ?? request, probe?.outcome, probe?.at);
-    const listed = s.envelope.policy.configured ? siteListed(s.envelope.policy.limits) : siteListed(previousLimits);
+    const policy = s.envelope.policy;
+    const listed = listedAtSend && policy.configured && policy.enabled && originListed(policy.limits, req.origin);
     if ("error" in outcome) {
       const error = outcome.error;
       if (neverSent(error)) await restoreProbe();
@@ -835,7 +838,7 @@ export class WalletService {
     assertPolicyLive(limits, "nothing was paid");
     await this.reconcile(journal, true);
     // The cheapest option within max_amount that local policy allows; failing that, the cheapest, whose refusal says why.
-    const accepted = selectRequirements(required, cfg, o => BigInt(o.amount) <= maxAmount && !x402QuoteViolations(limits, xcfg.usdc, req.origin, o.payTo, o.amount).length, siteListed(limits), req.headers);
+    const accepted = selectRequirements(required, cfg, o => BigInt(o.amount) <= maxAmount && !x402QuoteViolations(limits, xcfg.usdc, req.origin, o.payTo, o.amount).length, listed, req.headers);
     const amount = BigInt(accepted.amount);
     if (amount > maxAmount) throw new WalletError("x402_price_above_max", `The resource asks ${formatUnits(amount, USDC_DECIMALS)} USDC, above max_amount ${formatUnits(maxAmount, USDC_DECIMALS)}; nothing was paid`);
     const payTo = getAddress(accepted.payTo).toLowerCase();
@@ -1588,6 +1591,8 @@ function covers(balances: Spend, journal: Journal, spend: Spend, except?: Operat
 
 /** Whether x402 names the sites it may reach; only then does an answer that needed no payment reach the caller. */
 const siteListed = (limits: Limits) => limits.x402?.origins.mode === "allowlist";
+const originListed = (limits: Limits, origin: string) =>
+  limits.x402?.origins.mode === "allowlist" && limits.x402.origins.origins.includes(origin);
 
 /**
  * Whether the emergency-disable marker is present. An enabled policy that sees it is saved disabled, so only
