@@ -1,3 +1,4 @@
+import type { X402Request } from "./request.js";
 import { decodePaymentRequiredHeader, decodePaymentResponseHeader, encodePaymentSignatureHeader } from "@x402/core/http";
 import { PaymentRequiredV2Schema } from "@x402/core/schemas";
 import type { PaymentPayload, PaymentRequired, PaymentRequirements, SettleResponse } from "@x402/core/types";
@@ -78,11 +79,11 @@ export function usableRequirements(accepts: unknown[], { usdc, entryPoint }: Pic
  * A payable live option, or a reason why the requested payment is unsupported: the cheapest one `allowed` accepts,
  * such as one local policy lets this wallet pay, or else the cheapest, so a refusal can name its reasons.
  */
-export function selectRequirements(required: PaymentRequired, cfg: Config, allowed: (option: PaymentRequirements) => boolean = () => true, showOfferedLabels = false, headers: Record<string, string> = {}): PaymentRequirements {
+export function selectRequirements(required: PaymentRequired, cfg: Config, allowed: (option: PaymentRequirements) => boolean = () => true, showOfferedLabels = false, request?: Pick<X402Request, "url" | "headers">): PaymentRequirements {
   const supported = usableRequirements(required.accepts, x402Config(cfg));
   const options = supported.filter(option => {
     const partialHeader = paymentHeader(option, required.resource, {}, ZERO_HASH, ZERO_HASH, 9_999_999_999);
-    return paymentHeadersFit(headers, Buffer.byteLength(partialHeader) + PAYMENT_OPERATION_HEADER_ROOM);
+    return paymentHeadersFit(request, Buffer.byteLength(partialHeader) + PAYMENT_OPERATION_HEADER_ROOM);
   });
   if (supported.length && !options.length) throw new WalletError("x402_invalid_response", "The payment terms and request headers are too large to send");
   const usable = options.find(allowed) ?? options[0];
@@ -97,14 +98,16 @@ export function selectRequirements(required: PaymentRequired, cfg: Config, allow
   return usable;
 }
 
-// Leave space under a common 16 KiB server limit for the request line and transport-added headers.
+// Leave space under a common 16 KiB server limit for transport-added headers.
 const PAYMENT_HEADERS_MAX_BYTES = 15 * 1024;
 const PAYMENT_OPERATION_HEADER_ROOM = 4 * 1024;
 const ZERO_HASH = `0x${"0".repeat(64)}` as Hex;
 
-export function paymentHeadersFit(headers: Record<string, string>, paymentHeaderBytes: number): boolean {
-  const bytes = Object.entries(headers).reduce((sum, [name, value]) => sum + Buffer.byteLength(name) + Buffer.byteLength(value) + 4, 0);
-  return bytes + Buffer.byteLength("payment-signature: \r\n") + paymentHeaderBytes <= PAYMENT_HEADERS_MAX_BYTES;
+export function paymentHeadersFit(request: Pick<X402Request, "url" | "headers"> | undefined, paymentHeaderBytes: number): boolean {
+  const url = request && new URL(request.url);
+  const targetBytes = url ? Buffer.byteLength(url.pathname + url.search) : 0;
+  const bytes = Object.entries(request?.headers ?? {}).reduce((sum, [name, value]) => sum + Buffer.byteLength(name) + Buffer.byteLength(value) + 4, 0);
+  return targetBytes + bytes + Buffer.byteLength("payment-signature: \r\n") + paymentHeaderBytes <= PAYMENT_HEADERS_MAX_BYTES;
 }
 
 /** The `PAYMENT-SIGNATURE` header for a signed `incentiv-userop` payment (SPEC 4.2). */
