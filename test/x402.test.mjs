@@ -266,6 +266,44 @@ test("x402 stops before writing a signed payment if disabled or cancelled during
   }
 });
 
+test("x402 quotes and payments reject oversized terms and still select a fitting offer", async t => {
+  const f = await x402Fixture(t);
+  const purchase = { url: URL_, max_amount: "0.05", request_id: randomUUID() };
+  const large = { ...requirements, amount: "1", extra: { ...requirements.extra, data: "x".repeat(8_000) } };
+  const resource = { url: URL_, description: "y".repeat(5_000) };
+  const mock = f.service.http;
+  let accepts = [large];
+  f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify({ x402Version: 2, resource, accepts })), truncated: false,
+  });
+  const quote = await f.service.x402Requirements({ url: URL_ });
+  assert.equal(quote.payable, false);
+  assert.match(quote.unsupported, /too large/);
+  await assert.rejects(f.service.payX402(purchase), { code: "x402_unsupported" });
+  assert.deepEqual(await f.records(), []);
+
+  accepts = [large, requirements];
+  assert.equal((await f.service.x402Requirements({ url: URL_ })).price.amount_atomic, requirements.amount);
+  await f.service.payX402(purchase);
+  assert.equal(f.seen.payments.length, 1);
+  assert.equal(f.seen.payments[0].accepted.amount, requirements.amount);
+});
+
+test("a paid binary response over 64 KiB includes the payload", async t => {
+  const f = await x402Fixture(t), mock = f.service.http;
+  const body = Buffer.alloc(64 * 1024 + 1, 0xff);
+  f.service.http = async req => {
+    const response = await mock(req);
+    if (req.headers?.["payment-signature"]) return { ...response, body, headers: { ...response.headers, "content-type": "application/octet-stream" } };
+    return response;
+  };
+  const result = await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() });
+  assert.deepEqual(Buffer.from(result.content.base64, "base64"), body);
+  assert.equal(result.content.truncated, false);
+  const [record] = await f.records();
+  assert.equal(record.delivered, true);
+});
+
 test("an interrupted paid HTTP body preserves settlement evidence without marking the answer delivered", async t => {
   const { Duplex } = await import("node:stream");
   const { directAgent, httpsTransport } = await import("../src/x402/http.ts");

@@ -66,7 +66,7 @@ export function responseContent(response: HttpResponse) {
     const text = untyped ?? response.body.toString("utf8");
     return { ...base, text: text.length > MAX_TEXT_CHARS ? text.slice(0, MAX_TEXT_CHARS) : text, truncated: response.truncated || text.length > MAX_TEXT_CHARS };
   }
-  return response.body.length <= 64 * 1024 ? { ...base, base64: response.body.toString("base64") } : base;
+  return { ...base, base64: response.body.toString("base64") };
 }
 
 /**
