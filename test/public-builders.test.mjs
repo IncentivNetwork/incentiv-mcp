@@ -64,11 +64,20 @@ test("gas options survive explorer errors and bound optional token discovery", a
   const optional = Array.from({ length: 100 }, (_, i) => ({ contract: `0x${(1000 + i).toString(16).padStart(40, "0")}` }));
   const checked = [];
   let explorerDown = true, poolDown = false;
-  ctx.indexer.listAssets = async ({ max }) => {
-    assert.equal(max, 24);
-    if (explorerDown) throw new Error("Explorer unavailable");
-    return { items: [{ contract: usdc.toLowerCase() }, ...optional] };
-  };
+  let explorerRequests = 0, cancelled = false;
+  t.mock.method(globalThis, "fetch", async url => {
+    explorerRequests++;
+    assert.equal(new URL(url).searchParams.get("type"), "ERC-20");
+    if (explorerDown) return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(128 * 1024));
+        controller.enqueue(new Uint8Array(129 * 1024));
+      },
+      cancel() { cancelled = true; },
+    }));
+    const items = [{ contract: usdc.toLowerCase() }, ...optional].map(({ contract }) => ({ address_hash: contract }));
+    return Response.json({ items, next_page_params: { page: 2 } });
+  });
   ctx.client = {
     getBlock: async () => ({ baseFeePerGas: 1n }),
     readContract: async ({ address, functionName, args }) => {
@@ -93,11 +102,14 @@ test("gas options survive explorer errors and bound optional token discovery", a
   const call = async () => data(await client.callTool({ name: "get_gas_payment_options", arguments: {} }));
   const fallback = await call();
   assert.equal(fallback.discovery_available, false);
+  assert.equal(cancelled, true);
+  assert.equal(explorerRequests, 1);
   assert.deepEqual(fallback.options.map(o => o.token), ["CENT", "USDC", "WCENT"]);
 
   explorerDown = false; poolDown = true; checked.length = 0;
   const limited = await call();
   assert.equal(limited.discovery_available, true);
+  assert.equal(explorerRequests, 2);
   assert.deepEqual(limited.options.map(o => o.token), ["CENT", "USDC"]);
   assert.deepEqual(limited.temporarily_unavailable, [wcent]);
   assert.ok(checked.length <= 24);

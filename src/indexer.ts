@@ -35,7 +35,7 @@ function toBsType(v?: string): string | undefined {
 export class IndexerClient {
   constructor(private apiBase: string) {}
 
-  private async get(path: string, params?: Rec): Promise<Rec> {
+  private async get(path: string, params?: Rec, maxBytes?: number): Promise<Rec> {
     const url = new URL(this.apiBase.replace(/\/$/, "") + path);
     for (const [k, v] of Object.entries(params ?? {})) {
       // next_page_params includes null-valued keys. Dropping them makes the
@@ -45,9 +45,32 @@ export class IndexerClient {
     }
     const res = await fetch(url, { redirect: "error", headers: { accept: "application/json" }, signal: AbortSignal.timeout(30_000) });
     if (!res.ok) {
+      if (maxBytes !== undefined) {
+        void res.body?.cancel().catch(() => {});
+        throw new Error(`Explorer API ${path} returned HTTP ${res.status}`);
+      }
       throw new Error(`Explorer API ${path} returned HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
     }
-    return (await res.json()) as Rec;
+    if (maxBytes === undefined) return (await res.json()) as Rec;
+    const reader = res.body?.getReader();
+    if (!reader) throw new Error("Explorer response has no body");
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > maxBytes) throw new Error("Explorer response exceeds the byte limit");
+        chunks.push(value);
+      }
+    } catch (error) {
+      void reader.cancel().catch(() => {});
+      throw error;
+    } finally {
+      reader.releaseLock();
+    }
+    return JSON.parse(Buffer.concat(chunks, bytes).toString("utf8")) as Rec;
   }
 
   /** Follow cursor pagination up to `max` items. */
@@ -70,6 +93,13 @@ export class IndexerClient {
     const max = params.max ?? 50;
     const raw = await this.getPaged("/tokens", { type: toBsType(params.type), q: params.q }, max);
     return { total: undefined as number | undefined, items: raw.map(mapToken) };
+  }
+
+  /** Optional gas-token discovery reads just the first ERC-20 page and bounds the decoded response. */
+  async listAssetSample(max: number) {
+    const page = await this.get("/tokens", { type: "ERC-20" }, 256 * 1024);
+    if (!Array.isArray(page?.items)) throw new Error("Explorer response has no token list");
+    return { items: (page.items as Rec[]).slice(0, max).map(mapToken) };
   }
 
   async getAsset(assetId: string) {

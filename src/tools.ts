@@ -598,7 +598,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const [pmCfg, fees, discovery] = await Promise.all([
         getPaymasterConfig(ctx),
         getFees(ctx),
-        ctx.indexer.listAssets({ max: maxAdditionalTokens }).catch(() => undefined),
+        ctx.indexer.listAssetSample(maxAdditionalTokens).catch(() => undefined),
       ]);
       const addresses = new Map<string, Address>();
       for (const address of [
