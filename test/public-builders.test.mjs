@@ -181,6 +181,26 @@ test("public broadcast returns the local hash when submission is uncertain", asy
   assert.ok(response.content[0].text.includes(expected));
 });
 
+test("public broadcast treats uncorrelated and non-RPC errors as uncertain", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  const rejection = { code: -32500, message: "AA24 signature error" };
+  const replies = [
+    new Response("proxy failed", { status: 400 }),
+    Response.json({ id: 2, error: rejection }, { status: 400 }),
+    Response.json({ id: 1, error: rejection }, { status: 400 }),
+  ];
+  t.mock.method(globalThis, "fetch", async () => replies.shift());
+  const expected = computeUserOpHash(signedUserOp, MAINNET.identity.entryPoint.address, MAINNET.identity.chainId);
+  const call = () => client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: userOpToJson(signedUserOp) } });
+  for (let i = 0; i < 2; i++) {
+    const response = await call();
+    assert.equal(response.isError, true);
+    assert.match(response.content[0].text, /may already have been submitted/);
+    assert.ok(response.content[0].text.includes(expected));
+  }
+  assert.match((await call()).content[0].text, /Bundler rejected the operation/);
+});
+
 test("public confirmation times out during receipt verification", { timeout: 2_000 }, async t => {
   const ctx = new Ctx(MAINNET);
   const entryPoint = MAINNET.identity.entryPoint.address;
