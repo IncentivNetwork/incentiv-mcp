@@ -438,9 +438,9 @@ export class WalletService {
         // Without an approval the operation may have been rebuilt, so earlier reasons may not describe it; a retry evaluates it again.
         // A draft is dropped: a retry of its request ID is evaluated afresh.
         if (!journal.saved(r)) { /* nothing journaled */ }
-        else if (r.status === "preparing" && failure?.code === "policy_expired") {
+        else if (r.status === "preparing" && (failure instanceof SpendPolicyExpiredError || failure?.code === "policy_expired")) {
           delete r.approval;
-          r.lastError = failure.code;
+          r.lastError = "policy_expired";
           await journal.transition(r, "approval_required");
         }
         else if (r.status === "preparing" && TEMPORARY_ERRORS.includes(failure?.code ?? "")) { r.lastError = failure!.code; if (!r.approval) delete r.reasons; await journal.transition(r, "approval_required"); }
@@ -1527,6 +1527,8 @@ function neverSent(error: unknown) {
   return error instanceof WalletError || sentNothing(error) || NEVER_SENT_CODES.includes((error as { code?: string } | undefined)?.code ?? "");
 }
 
+class SpendPolicyExpiredError extends WalletError {}
+
 /** Expiry stops original wallet spends. Terminal same-nonce cancellation remains available. */
 function assertSpendPolicyLive(limits: Limits, record?: OperationRecord, now = Date.now()) {
   if (limits.expiresAt === undefined || now < limits.expiresAt) return;
@@ -1534,7 +1536,7 @@ function assertSpendPolicyLive(limits: Limits, record?: OperationRecord, now = D
     ? ` A signed operation still holds its nonce. Check its status or review a replacement with wallet operation resolve ${record.requestId} --replace.`
     : "";
   const code = record && isRegistryIntent(record.intent) ? "policy_denied" : "policy_expired";
-  throw new WalletError(code, `Local wallet policy has expired. Renew it with incentiv-mcp setup in your local terminal.${recovery}`);
+  throw new SpendPolicyExpiredError(code, `Local wallet policy has expired. Renew it with incentiv-mcp setup in your local terminal.${recovery}`);
 }
 
 /** Policy expiry is checked again at the last moment before a payment is signed or first leaves this computer. */
