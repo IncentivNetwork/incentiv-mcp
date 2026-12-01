@@ -581,7 +581,6 @@ export class WalletService {
         next_action: "Give this URL to the user and tell them the connection is permanent: once made, neither Portal nor this wallet offers a way to disconnect it. In Portal they trust this agent, then submit the connection from their account and pay its fee. Do not call link_agent. Check get_agent_registry_status afterwards. The request expires at agent_deadline, which is never later than local policy expiry, or earlier if this agent's registry nonce changes. To withdraw outstanding requests, use wallet agent-consent revoke in your local terminal." };
     });
   }
-  /** Asks an x402 resource what it costs, without paying. Signs and records nothing. */
   private consentsAt(journal: Journal, registry: string, nonce: string) {
     const now = BigInt(Math.floor(Date.now() / 1000));
     return (journal.data.agentConsents ?? []).filter(consent => consent.registry === registry && consent.nonce === nonce && BigInt(consent.deadline) > now);
@@ -629,25 +628,25 @@ export class WalletService {
       await this.canSubmit(s, record);
       const signature = await this.signRaw(s, record.userOpHash as Hex);
       await this.canSubmit(s, record);
-      const saved = await journal.create(record.requestId, record.intent);
-      saved.operation = { ...record.operation, signature }; saved.userOpHash = record.userOpHash;
-      saved.nonce = record.nonce; saved.reservation = record.reservation; saved.fromBlock = state.block.toString();
+      const saved = { ...record, operation: { ...record.operation, signature }, fromBlock: state.block.toString() };
       await journal.transition(saved, "signed");
       await this.submit(s, journal, saved);
       return result(saved);
     });
   }
 
-  async agentConsentsRemovedBy(limits: Limits) {
-    return this.store.session(async s => {
-      const journal = await Journal.open(s, !s.envelope.policy.configured);
-      const registry = this.ctx.config.manifest.agentRegistry?.proxy.address.toLowerCase();
-      const now = BigInt(Math.floor(Date.now() / 1000));
-      return [...new Set((journal.data.agentConsents ?? []).filter(consent =>
-        consent.registry === registry && BigInt(consent.deadline) > now && !registryParentAllowed(limits, consent.parent)).map(consent => consent.parent))];
-    });
+  private consentParentsOutsidePolicy(journal: Journal, limits: Limits) {
+    const registry = this.ctx.config.manifest.agentRegistry?.proxy.address.toLowerCase();
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    return [...new Set((journal.data.agentConsents ?? []).filter(consent =>
+      consent.registry === registry && BigInt(consent.deadline) > now && !registryParentAllowed(limits, consent.parent)).map(consent => consent.parent))];
   }
 
+  async agentConsentsRemovedBy(limits: Limits) {
+    return this.store.session(async s => this.consentParentsOutsidePolicy(await Journal.open(s, !s.envelope.policy.configured), limits));
+  }
+
+  /** Asks an x402 resource what it costs, without paying. Signs and records nothing. */
   async x402Requirements(args: Record<string, unknown>) {
     const req = x402Request(args);
     // The request goes out from this computer and the endpoint may act on it, so x402 must be on and the site allowed.
@@ -1098,13 +1097,16 @@ export class WalletService {
       return { wallet: publicWallet(s.envelope), records: journal.data.records.filter(r => id ? r.requestId === id : !terminal(r.status)) };
     });
   }
-  async configure(limits: Limits, passphrase: Buffer, acknowledgedRestored: boolean, reviewedDigest: Hex, enabled = true) {
+  async configure(limits: Limits, passphrase: Buffer, acknowledgedRestored: boolean, reviewedDigest: Hex, enabled = true, reviewedConsentParents: readonly string[] = []) {
     limitsSchema.parse(limits);
     await this.store.session(async s => {
       const old = s.envelope.policy;
       if (old.configured) await authorize(old, passphrase);
       const journal = await Journal.open(s, !old.configured); await this.reconcile(journal);
       if (digest(journal.data.records.filter(r => !terminal(r.status))) !== reviewedDigest) throw new WalletError("approval_required", "Pending operations changed; review them again");
+      if (this.consentParentsOutsidePolicy(journal, limits).some(parent => !reviewedConsentParents.includes(parent))) {
+        throw new WalletError("approval_required", "Outstanding consent changed. Review the wallet policy and affected parents again");
+      }
       if (enabled && old.configured && old.restored && !acknowledgedRestored) throw new WalletError("policy_denied", "Confirm the source wallet is disabled or destroyed before re-enabling this restored wallet");
       await this.chain.state(s.envelope); // Reconcile the live nonce before re-enable.
       await journal.save();

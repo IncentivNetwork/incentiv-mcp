@@ -297,10 +297,11 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
   if (approve && review.records[0]) assertNeedsApproval(review.records[0]);
   if (configure) console.error(SAME_USER_LIMIT);
   let limits;
+  let outstanding: string[] = [];
   if (configure) {
     limits = await policyPrompt();
     console.error(JSON.stringify(limits, null, 2));
-    const outstanding = await service.agentConsentsRemovedBy(limits);
+    outstanding = await service.agentConsentsRemovedBy(limits);
     if (outstanding.length) console.error(`Outstanding consent for ${outstanding.join(", ")} may remain usable until it expires or you run wallet agent-consent revoke.`);
   }
   if (await textPrompt("Type APPROVE to authorize the displayed policy/operation or encrypted backup: ") !== "APPROVE") throw new WalletError("policy_denied", "Action cancelled");
@@ -308,7 +309,7 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
   try {
     if (configure) {
       const acknowledged = await textPrompt("Type SINGLE ACTIVE INSTANCE to confirm every source/restored copy is disabled or destroyed: ") === "SINGLE ACTIVE INSTANCE";
-      await service.configure(limits!, administration, acknowledged, digest(review.records));
+      await service.configure(limits!, administration, acknowledged, digest(review.records), true, outstanding);
       console.error(WALLET_CANDIDATE_SIGNING_ENABLED ? "Policy saved. Permitted MCP transfers and swaps execute automatically within these limits." : "Policy saved. Candidate signing is disabled in this build.");
     } else if (approve) { if (review.records.length !== 1) throw new WalletError("operation_not_found", "Unknown request ID"); await service.approve(id!, administration, digest(review.records[0])); console.error("Exact operation approved for at most five minutes. Retry the same request ID."); }
     else if (resolveOperation) console.error(JSON.stringify(replacing ? await service.replace(id!, administration, digest(review.records[0])) : await service.resolve(id!, administration), null, 2));

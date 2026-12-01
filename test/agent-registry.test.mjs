@@ -1756,7 +1756,11 @@ test("a bundler's HTTP 400 keeps its RPC error's reason", async t => {
 });
 
 test("agent consent is recorded without the signature and revocation needs terminal authorization", async t => {
-  const f = await signedLinkFixture(t), state = f.chain.state;
+  const writes = [];
+  const f = await signedLinkFixture(t, true, {}, {}, { checkpoint: async point => {
+    if (point.startsWith("journal_")) writes.push(point);
+  } });
+  const state = f.chain.state;
   f.chain.state = async () => ({ ...await state(), deployed: true });
   let nonce = 4n;
   f.chain.registryConsentNonce = async () => nonce;
@@ -1786,6 +1790,8 @@ test("agent consent is recorded without the signature and revocation needs termi
   nonce--;
   const result = await f.service.revokeAgentConsent(review, password);
   assert.equal(result.status, "submitted");
+  assert.ok(writes.includes("journal_signed:directory_flushed"));
+  assert.ok(!writes.some(point => point.startsWith("journal_preparing")));
   const { args } = decodeFunctionData({ abi: (await import("../src/abi.ts")).accountAbi, data: f.submissions[0].callData });
   assert.equal(decodeFunctionData({ abi: agentRegistryAbi, data: args[2][0] }).functionName, "invalidateNonce");
   assert.deepEqual(args[1], [0n]);
@@ -1804,4 +1810,18 @@ test("registry revocation verifies the voided nonce, registry, and agent in the 
   assert.equal(hasRegistryEvent(MAINNET, revocation, agent, [log(agent, 5n)]), false);
   assert.equal(hasRegistryEvent(MAINNET, revocation, agent, [log(parent, 4n)]), false);
   assert.equal(hasRegistryEvent(MAINNET, revocation, agent, [{ ...log(agent, 4n), address: parent }]), false);
+});
+
+test("a policy change requires fresh review if consent is issued for a removed parent", async t => {
+  const f = await signedLinkFixture(t);
+  const reviewed = await f.service.agentConsentsRemovedBy(limits);
+  assert.deepEqual(reviewed, []);
+  const pending = digest((await f.service.review()).records);
+  await f.service.signAgentLink(parent);
+
+  await assert.rejects(f.service.configure(limits, password, false, pending, true, reviewed), { code: "approval_required" });
+  const updated = await f.service.agentConsentsRemovedBy(limits);
+  assert.deepEqual(updated, [parent]);
+  await f.service.configure(limits, password, false, pending, true, updated);
+  assert.equal((await f.service.signAgentLink(parent)).link_blocked, "registry_parent_not_allowed");
 });
