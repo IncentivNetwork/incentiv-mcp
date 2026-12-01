@@ -1192,8 +1192,9 @@ export class WalletService {
       // A signed token-paid replacement can become unsendable: the bundler refuses the same bytes once the paymaster's
       // terms move. It may still land, so it is kept, but a native replacement may be reviewed over it, once.
       const overToken = !!r?.replacement?.signed && r.replacement.gasToken !== undefined && !r.priorReplacement;
-      const archived = r ? undefined : journal.data.archived?.find(a => a.requestId === id) ?? journal.archivedMainOperation(id);
-      if (archived) throw new WalletError("operation_pending", `Request ${id} already ended as ${archived.status} and is archived; it holds no nonce, so there is nothing to replace`);
+      const archived = r ? undefined : journal.data.archived?.find(a => a.requestId === id);
+      const ended = archived ?? journal.archivedMainOperation(id);
+      if (ended) throw new WalletError("operation_pending", `Request ${id} already ended as ${ended.status} and is archived; it holds no nonce, so there is nothing to replace`);
       if (!r || !ownsNonce(r.status) || (r.replacement?.signed && !(overToken && nativeGas))) throw new WalletError("operation_pending", `Replacement requires an unresolved original operation without a signed replacement${overToken ? `; a signed replacement that pays gas in a token can be replaced once more with wallet operation resolve ${id} --replace --native-gas` : ""}`);
       if (r.priorReplacement && !nativeGas) throw new WalletError("operation_pending", `Request ${id} already has a signed token-paid replacement, so only a native one can follow it: run wallet operation resolve ${id} --replace --native-gas`);
       // For an x402 payment this cancels it: any operation on its nonce lane makes the payment unusable (SPEC 6).
