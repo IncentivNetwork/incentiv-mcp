@@ -272,8 +272,8 @@ until a day after it was first recorded or ten minutes after it was cancelled,
 whichever is later. A lapsed request is evaluated afresh on retry. Replacement
 review builds a zero-value self-transfer at the original nonce using the original operation’s gas token,
 or native gas with `--native-gas` when the token balance or paymaster cannot cover it;
-either original or replacement may win. Both reservations remain until a verified
-receipt resolves the nonce. When the bundler no longer reports a receipt, the
+either original or replacement may win. For each asset, the wallet reserves the
+largest amount one candidate can spend until a verified receipt resolves the nonce. When the bundler no longer reports a receipt, the
 wallet searches the EntryPoint's events from the block the operation was signed at
 once its nonce has been used. Disabling prevents either from being rebroadcast by this wallet; an x402 payment the seller holds can still settle after its seller deadline if its nonce has yet to be consumed.
 A signed token-paid replacement can become unsendable when the paymaster's terms
@@ -283,8 +283,6 @@ another native fee bump at the same nonce. Every signed candidate may still win,
 so the wallet checks each hash and keeps the reservations until a verified receipt.
 Once a replacement settles, `settled_replacement_user_op_hash` identifies the
 confirmed candidate. `replacement_user_op_hash` shows the latest signed candidate.
-Native replacement candidates on the same nonce share one reservation for the
-largest of their gas ceilings.
 Use a version that supports native fee-bump history to open a journal after it
 stores that history.
 

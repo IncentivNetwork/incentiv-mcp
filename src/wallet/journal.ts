@@ -80,20 +80,24 @@ const recordSchema = z.strictObject({
 /** Every signed replacement of an operation; any of them, or the original, may take its nonce. */
 export const signedReplacements = (r: OperationRecord) => [...(r.replacement?.signed ? [r.replacement] : []), ...(r.priorNativeReplacements ?? []), ...(r.priorReplacement ? [r.priorReplacement] : [])];
 export type OperationRecord = z.infer<typeof recordSchema>;
-/** Native replacements share a nonce, so hold their largest gas charge once. The persisted sum stays
- * unchanged for older journal records and for calculating the original operation's spend. */
+/**
+ * At most one signed operation at this nonce can execute. Reserve the largest possible spend in each asset.
+ * The journal retains the historical sum so settlement can recover the original operation's gas charge.
+ */
 export function pendingReservation(record: OperationRecord): Spend {
-  if (!record.priorNativeReplacements?.length) return record.reservation;
-  const prior = record.priorNativeReplacements;
-  const native = record.replacement?.signed && record.replacement.gasToken === undefined ? [record.replacement, ...prior] : prior;
-  let total = 0n, maximum = 0n;
-  for (const candidate of native) {
-    const gas = BigInt(candidate.maxGasCost);
-    total += gas;
-    if (gas > maximum) maximum = gas;
-  }
+  const candidates = signedReplacements(record);
+  if (!candidates.length) return record.reservation;
   const reservation = { ...record.reservation };
-  addSpend(reservation, "native", maximum - total);
+  const replacementMaximum: Spend = {};
+  for (const candidate of candidates) {
+    const token = (candidate.gasToken ?? "native").toLowerCase();
+    const charge = BigInt(candidate.gasCharge ?? candidate.maxGasCost);
+    addSpend(reservation, token, -charge);
+    if (charge > BigInt(replacementMaximum[token] ?? "0")) replacementMaximum[token] = charge.toString();
+  }
+  for (const [token, amount] of Object.entries(replacementMaximum)) {
+    if (BigInt(amount) > BigInt(reservation[token] ?? "0")) reservation[token] = amount;
+  }
   return reservation;
 }
 /**

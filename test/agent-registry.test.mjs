@@ -783,7 +783,7 @@ test("a stale link can be replaced and retried with USDC and zero native CENT", 
   await assert.rejects(f.service.replace(id, password, digest(record)), error => error.code === "policy_denied" && /--native-gas/.test(error.message));
   f.chain.balances = balances;
   assert.equal((await f.service.replace(id, password, digest(record))).status, "superseding");
-  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "273" }));
+  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "150" }));
   f.chain.receipt = async r => r.userOpHash === record.replacement.userOpHash ? { success: true, actualGasCost: 400n, transactionHash: `0x${"44".repeat(32)}` } : undefined;
   assert.equal((await f.service.operation(id)).status, "superseded");
   await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "150" }));
@@ -798,13 +798,13 @@ test("when the original token-paid link wins, only its gas payment is consumed",
   await f.service.send("link_agent", { request_id: id, approval: f.approval, gas_token: "USDC" });
   const review = await f.service.reviewReplacement(id), record = review.records[0];
   await f.service.replace(id, password, digest(record));
-  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "273" }));
+  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "150" }));
   f.chain.receipt = async r => r.userOpHash === record.userOpHash ? { success: true, actualGasCost: 400n, transactionHash: `0x${"55".repeat(32)}` } : undefined;
   assert.equal((await f.service.operation(id)).status, "confirmed");
   await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "123" }));
 });
 
-test("uncertain token-paid replacement retries exact signed bytes and retains both reservations", async t => {
+test("uncertain token-paid replacement retries exact signed bytes and reserves the larger charge", async t => {
   const f = await tokenRegistryFixture(t), id = randomUUID(), args = { request_id: id, approval: f.approval, gas_token: "USDC" };
   await f.service.send("link_agent", args);
   const review = await f.service.reviewReplacement(id), relay = f.chain.relay;
@@ -813,7 +813,7 @@ test("uncertain token-paid replacement retries exact signed bytes and retains bo
   f.chain.relay = relay;
   await f.service.send("link_agent", args);
   assert.deepEqual(f.submissions[1], f.submissions[2]);
-  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "273" }));
+  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "150" }));
 });
 
 test("a stuck token-paid link can be replaced with native gas when requested", async t => {
@@ -1455,8 +1455,8 @@ test("a token-paid replacement the bundler keeps refusing can be replaced once m
     f.chain.relay = relay;
     const sent = await f.service.replace(id, password, digest(held));
     assert.equal(sent.status, "superseding"); assert.equal(sent.prior_replacement_user_op_hash, token.replacement.userOpHash);
-    // Every signed operation keeps its reservation until a receipt shows which one won.
-    await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "273", native: native.replacement.maxGasCost }));
+    // Keep the largest possible charge per asset until a receipt shows which operation won.
+    await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "150", native: native.replacement.maxGasCost }));
     const landed = { prior: token.replacement.userOpHash, native: native.replacement.userOpHash, original: token.userOpHash }[winner];
     f.chain.receipt = async r => {
       if (r.userOpHash === landed) return { success: true, actualGasCost: 400n, transactionHash: `0x${"77".repeat(32)}` };

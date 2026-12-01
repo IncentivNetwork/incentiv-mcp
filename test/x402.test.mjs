@@ -770,6 +770,27 @@ test("ordinary reconciliation restores a rolled-back payment's reservation befor
   assert.equal(f.seen.payments.length, 1);
 });
 
+test("a same-nonce replacement leaves the remaining native budget available on another lane", async t => {
+  const f = await x402Fixture(t), id = randomUUID(), state = f.chain.state;
+  f.chain.state = async (...params) => ({ ...await state(...params), deployed: true });
+  await f.service.send("transfer", args(id));
+  const [review] = (await f.service.reviewReplacement(id, true)).records;
+  assert.equal((await f.service.replace(id, password, digest(review))).status, "superseding");
+
+  const balances = f.chain.balances;
+  f.chain.balances = async (...params) => ({ ...await balances(...params), native: "1600" });
+  await f.store.session(s => {
+    const policy = s.envelope.policy;
+    const tokens = { ...policy.limits.tokens, native: { ...policy.limits.tokens.native, perTransaction: "1000", daily: "1600" } };
+    return s.savePolicy({ ...policy, limits: { ...policy.limits, tokens } });
+  });
+  assert.equal((await f.service.get()).pending_reservations.native, "1300");
+  assert.equal((await f.service.payX402({
+    url: URL_, max_amount: "0.05", gas_token: "native", request_id: randomUUID(),
+  })).status, "submitted");
+  assert.equal((await f.service.get()).pending_reservations.native, "1600");
+});
+
 test("a rolled-back x402 cancellation restores the original and replacement reservations", async t => {
   const f = await x402Fixture(t), id = randomUUID();
   await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: id });
