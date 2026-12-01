@@ -23,7 +23,7 @@ export function onboardingHtml(localTools: number): string {
     <div data-client="codex"><h4>Codex</h4><p>Choose Codex in setup. It uses the Codex CLI and preserves other connections. If the CLI is unavailable, copy the generated TOML into your Codex configuration. Restart the app or reconnect MCP.</p></div>
     <div data-client="claude"><h4>Claude Desktop</h4><p>Choose Claude Desktop in setup on Windows or macOS. It adds the local server to your desktop configuration and preserves other settings. Fully quit and reopen the app. A remote Claude connector cannot reach this wallet.</p></div>
     <div data-client="cursor"><h4>Cursor</h4><p>Choose Cursor in setup. It updates your personal MCP configuration while preserving existing servers. Restart Cursor and check that the Incentiv wallet server is enabled.</p></div>
-    <div data-client="manual"><h4>Another MCP client</h4><p>Choose manual in setup. Copy the generated command, arguments and environment into your client’s local stdio MCP configuration. Keep the displayed absolute paths and wallet profile.</p></div>
+    <div data-client="manual"><h4>Another MCP client</h4><p>Choose manual in setup. Copy the generated command, arguments and environment into your client’s local stdio MCP configuration. Keep the displayed absolute paths and wallet profile. Fill in endpoint URL placeholders directly in the app configuration.</p></div>
   `)}
   <h3>4. Verify your wallet</h3>
   ${copyBlock("Show the Incentiv network status, then show my Incentiv wallet balance.", "local connection prompt")}
@@ -37,7 +37,7 @@ export function onboardingHtml(localTools: number): string {
   </details>
   <details><summary>Stop signing, back up or restore</summary>
     ${copyBlock("incentiv-mcp wallet disable", "disable signing command")}
-    <p>Stops new signing and rebroadcast; already-submitted transactions cannot be revoked. Rerun setup to reconnect or review permissions.</p>
+    <p>Stops new signing and rebroadcast. Already-submitted operations and x402 payments already sent to a seller may still settle. Rerun setup to reconnect or review permissions. See the <a href="https://github.com/IncentivNetwork/incentiv-mcp/blob/main/docs/x402.md#after-the-payment-is-sent">x402 cancellation steps</a> if a pending payment blocks setup.</p>
     ${copyBlock("incentiv-mcp wallet backup --out /absolute/path/to/new-backup.json\nincentiv-mcp wallet restore --in /absolute/path/to/backup.json", "backup and restore commands")}
     <p>Use a full drive path on Windows and quote paths containing spaces. Keep the backup away from this computer and passwords separately. Restore into an empty profile and disable other copies before re-enabling. Never delete a wallet to force setup.</p>
     ${copyBlock("incentiv-mcp --wallet-profile second setup", "separate profile command")}

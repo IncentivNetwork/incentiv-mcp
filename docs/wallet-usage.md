@@ -15,7 +15,11 @@ The wizard registers the absolute Node and package paths; users do not need to c
 
 To run from a source checkout instead, use `npm ci --ignore-scripts`, `npm run build`, then `node --use-system-ca dist/index.js setup`, and replace `incentiv-mcp` in the commands below with `node --use-system-ca dist/index.js`.
 
-### Existing wallets from the previous implementation
+### Upgrade an existing wallet
+
+Keep a verified encrypted backup. Wallets created or used by 0.4.0 need 0.4.0 or later. If an older build reports `wallet_recovery_required` after a downgrade, reinstall the build that last used the wallet or a newer one before attempting recovery. Journals and backups containing native fee-bump history or compacted main-lane history need a build that supports those records.
+
+#### Existing wallets from the previous implementation
 
 The package pins IncentivAccount 2.1.0, already active on mainnet. Check the upgrade state with:
 
@@ -61,7 +65,7 @@ An identity mismatch still blocks wallet access; do not bypass that check.
 
 Your daily budget must cover both the transfer/swap input and gas in that asset. The underlying gas ceiling still applies when another token pays gas. Maximum holdings are checked separately: funding above that cap can block spending until you authenticate a policy change.
 
-If setup cannot update an app automatically, it prints the exact configuration to copy. Claude Desktop local wallet setup supports Windows and macOS. Codex and Cursor can use the local server on Windows, macOS and Linux. Cloud sessions cannot access this computer's local wallet.
+If setup cannot update an app automatically, copy the configuration it prints. Fill in any endpoint URL placeholders directly in the app configuration. Provider URLs can contain credentials, so keep their values out of chat and shared logs. Claude Desktop local wallet setup supports Windows and macOS. Codex and Cursor can use the local server on Windows, macOS and Linux. Cloud sessions cannot access this computer's local wallet.
 
 ### 3. Confirm the connection
 
@@ -93,7 +97,7 @@ Replace the capitalized placeholders with your own choices. These prompts author
 
 > Send AMOUNT USDC to RECIPIENT and pay gas in USDC. Use a new request ID and check its status.
 
-Token-paid gas needs a nonzero gas allowance and sufficient daily budget in that token. Swaps need both assets in your policy and approved RPC trust. Your AI app may ask for its own confirmation in addition to the wallet policy.
+Token-paid gas needs a nonzero gas allowance and sufficient daily budget in that token. Ask for `get_gas_payment_options` for a typical transfer estimate, then check the live operation quote. For `gas_token_unavailable`, choose a different gas token for a fresh operation. To replace a signed operation that still holds a nonce, follow [same-nonce recovery](wallet-storage.md#policy-and-recovery-commands) with the original request ID. Swaps need both assets in your policy and approved RPC trust. Your AI app may ask for its own confirmation in addition to the wallet policy.
 
 **Pending operation**
 
@@ -101,7 +105,13 @@ Token-paid gas needs a nonzero gas allowance and sufficient daily budget in that
 
 A timeout does not mean a transfer failed. Never use a new request ID to retry an uncertain operation. Confirmed requests cannot execute again with the same ID. An `approval_required` result can be reviewed locally with `incentiv-mcp wallet approve REQUEST_ID`; that approval cannot override the maximum-holdings limit. A new review request is refused, without being recorded, while 32 unsigned transfers and swaps await review or were refused after review in the last ten minutes; the refusal says when the first of them lapses. A review nobody approves is removed a day after it was first recorded, and one refused after review ten minutes after it ended; a retry after the review lapses is evaluated as a new request. Lapsed records are removed when a new transfer or swap writes to the journal. Approving a review before it lapses keeps it for the approval window of up to five minutes, so the agent must retry that request within it. A transfer or swap refused before it awaits review or is signed, for example by a failed simulation or an insufficient balance, is not recorded, so its request ID is not bound and retrying it evaluates it again. A request ID is bound to its intent once it is recorded, and a signed one for the wallet's lifetime.
 
+### Connect an agent or pay for a resource
+
+For Portal connections, see [Agent Registry](agent-registry.md) for the two linking flows, existing-wallet capability approval, and withdrawing outstanding consent in your terminal. For paid websites and APIs, see [x402 setup and first purchase](x402.md#enable-x402-and-make-a-first-purchase).
+
 ### Stop, back up, restore or change permissions
+
+If a seller already received a signed x402 payment, disabling the wallet cannot recall it. See [x402 cancellation](x402.md#after-the-payment-is-sent) for how to replace it, including when setup cannot re-enable a wallet with a pending payment.
 
 ```sh
 incentiv-mcp wallet disable
@@ -135,7 +145,7 @@ The separate profile gets its own app connection. Default setup retains the orig
 | `wallet_permissions_invalid` | Use your own terminal and inspect directory permissions. Setup does not silently weaken or repair wallet ACLs. |
 | Policy or gas limit blocks an operation | Review the quote and balances; authenticate a deliberate policy change through setup. |
 | `operation_pending` | Check the existing request ID; do not start a second intent as a retry. |
-| `rpc_unavailable` | A temporary RPC failure interrupted the request. Retry with the same request ID. |
+| `rpc_unavailable` | A temporary RPC or bundler failure interrupted the request. Follow its retry message. For x402, a payment recorded as failed during preparation can require a new ID. Check the original request before starting another purchase. |
 | `wallet_recovery_required` | Preserve files and follow [authenticated recovery](wallet-storage.md); never delete the wallet to restart. |
 
-Client references: [Codex](https://learn.chatgpt.com/docs/extend/mcp?surface=cli), [Claude Desktop](https://modelcontextprotocol.io/docs/2026-07-28/develop/connect-local-servers), [Cursor](https://cursor.com/docs/mcp). Historical local-test commands and machine-specific workarounds are in [development notes](wallet-development.md).
+Client references: [Codex](https://learn.chatgpt.com/docs/extend/mcp?surface=cli), [Claude Desktop](https://modelcontextprotocol.io/docs/2026-07-28/develop/connect-local-servers), [Cursor](https://cursor.com/docs/mcp).
