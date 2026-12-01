@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { canonicalJson } from "./config.js";
-import { writeNew, isMissing } from "./wallet/files.js";
+import { privateDirectory, writeNew, isMissing } from "./wallet/files.js";
 import { WalletError } from "./wallet/errors.js";
 import { walletProfile } from "./wallet-profile.js";
 import { yesNo, type Ask, type Tell } from "./setup-policy.js";
@@ -81,14 +81,23 @@ function codexEnvironment(name: string, env: Connection["env"]): string {
   return `\n[mcp_servers.${tomlString(name)}.env]\n${entries.map(([key, value]) => `${tomlString(key)} = ${tomlString(value)}`).join("\n")}\n`;
 }
 
+function codexOptions(connection: Connection, codexHome?: string) {
+  const env = { ...process.env };
+  for (const key of Object.keys(connection.env)) delete env[key];
+  if (codexHome) env.CODEX_HOME = codexHome;
+  return { timeout: 15_000, windowsHide: true, env };
+}
+
 async function saveCodexConnection(path: string, before: string | undefined, name: string, connection: Connection) {
   const staging = await mkdtemp(join(tmpdir(), "incentiv-codex-"));
   try {
-    const stagedPath = join(staging, "config.toml");
+    // Codex may replace the copy itself. Its home directory must protect files created by the child, too.
+    const codexHome = join(staging, "home");
+    await privateDirectory(codexHome);
+    const stagedPath = join(codexHome, "config.toml");
     if (before !== undefined) await writeNew(stagedPath, before);
     // Codex edits TOML itself. Stage that edit without values in argv, then add the environment in the protected file.
-    const options = { timeout: 15_000, windowsHide: true, env: { ...process.env, CODEX_HOME: staging } };
-    await execute("codex", ["mcp", "add", name, "--", connection.command, ...connection.args], options);
+    await execute("codex", ["mcp", "add", name, "--", connection.command, ...connection.args], codexOptions(connection, codexHome));
     const staged = await readConfig(stagedPath);
     if (staged === undefined) throw new WalletError("validation_failed", "Codex did not write the staged app configuration");
     const content = staged + codexEnvironment(name, connection.env);
@@ -121,7 +130,7 @@ export async function connectClient(client: SetupClient, profile: string, connec
   try {
     const before = await readConfig(path);
     if (client === "codex") {
-      const { stdout } = await execute("codex", ["mcp", "list", "--json"], { timeout: 15_000, windowsHide: true });
+      const { stdout } = await execute("codex", ["mcp", "list", "--json"], codexOptions(connection));
       const servers = JSON.parse(stdout);
       if (!Array.isArray(servers)) throw new Error("Unexpected client response");
       const sameLaunch = (server: any) => server.transport?.type === "stdio" && server.transport.command === connection.command && canonicalJson(server.transport.args ?? []) === canonicalJson(connection.args);
