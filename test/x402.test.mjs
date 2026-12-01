@@ -3259,6 +3259,32 @@ test("x402 HTTP waits let another wallet session run and exclude duplicate reque
   await f.store.session(async session => assert.equal((await Journal.open(session)).data.x402Flights, undefined));
 });
 
+test("x402 keeps the seller answer and receipt hint when cancellation starts during delivery", async t => {
+  const f = await x402Fixture(t), original = f.service.http;
+  const sent = Promise.withResolvers(), release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  f.service.http = async req => {
+    if (req.headers?.["payment-signature"]) {
+      await req.authorizeWrite(() => sent.resolve());
+      await release.promise;
+    }
+    return original(req);
+  };
+  const request = { url: URL_, request_id: randomUUID(), method: "POST", body: "{}", max_amount: "0.05" };
+  const pending = f.service.payX402(request);
+  await Promise.race([sent.promise, pending]);
+  const [review] = (await f.service.reviewReplacement(request.request_id, true)).records;
+  assert.equal((await f.service.replace(request.request_id, password, digest(review))).status, "superseding");
+  release.resolve();
+  const payment = await pending;
+  assert.equal(payment.status, "superseding");
+  assert.equal(payment.content.text, '{"tempC":21}');
+  assert.equal(payment.settlement_confirmed, false);
+  const [record] = await f.records();
+  assert.equal(record.delivered, true);
+  assert.equal(record.transactionHash, `0x${"ab".repeat(32)}`);
+});
+
 test("a dead x402 owner leaves a paid POST uncertain without sending it twice", async t => {
   const { hostIdentity } = await import("../src/wallet/files.ts");
   const f = await x402Fixture(t), id = randomUUID();

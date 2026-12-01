@@ -1120,8 +1120,10 @@ export class WalletService {
   }
   private async finishX402Delivery(s: WalletSession, journal: Journal, r: OperationRecord, req: X402Request, before: "signed" | "submission_unknown", outcome: HttpOutcome) {
     // Another wallet session can have advanced the payment or its cancellation while HTTP was in flight.
-    if (r.status !== "submitting") return { ...x402Result(r), next_action: "The payment status changed while waiting for the seller. Check get_agent_operation before retrying." };
+    const statusChanged = r.status !== "submitting";
+    const checkStatus = "The payment status changed while waiting for the seller. Check get_agent_operation before retrying.";
     if ("error" in outcome) {
+      if (statusChanged) return { ...x402Result(r), next_action: checkStatus };
       const error = outcome.error;
       if (neverSent(error)) {
         r.attempts--; await journal.transition(r, before);
@@ -1138,9 +1140,14 @@ export class WalletService {
     // The seller's report of a successful settlement is kept whatever the HTTP status, since an upfront payment
     // can settle before a handler fails. Reconciliation verifies it on chain either way.
     const paid = settled?.success === true && response.status !== 402;
-    if (settled?.success === true && settled.transaction) r.transactionHash = settled.transaction;
-    if (served) r.delivered = true;
-    if (paid) { delete r.lastError; await journal.transition(r, "submitted"); }
+    const hint = settled?.success === true ? settled.transaction : undefined;
+    const newHint = hint !== undefined && r.transactionHash !== hint && (r.status === "submitting" || r.status === "superseding");
+    const newlyDelivered = served && !r.delivered;
+    if (newHint) r.transactionHash = hint;
+    if (newlyDelivered) r.delivered = true;
+    if (statusChanged) {
+      if (newHint || newlyDelivered) { r.sequence = ++journal.data.sequence; await journal.save(); }
+    } else if (paid) { delete r.lastError; await journal.transition(r, "submitted"); }
     else {
       r.lastError = response.status === 402 ? "x402_payment_refused" : "x402_settlement_unconfirmed";
       await journal.transition(r, "submission_unknown");
@@ -1153,10 +1160,10 @@ export class WalletService {
       ...(sellerError ? { seller_error: sellerError } : {}),
       // Content the seller served is returned even when settlement is unconfirmed: it is already here.
       // The seller's report is not a receipt: settlement stays pending until get_agent_operation shows confirmed.
-      seller_reported_settlement: paid, settlement_confirmed: false,
+      seller_reported_settlement: paid, settlement_confirmed: r.status === "confirmed",
       ...(served ? { content: responseContent(response) } : { http_status: response.status }),
       ...(response.incomplete ? { response_incomplete: true } : {}),
-      next_action: paid && served ? "The seller reported settling the payment; it is pending until get_agent_operation shows it confirmed on chain. Check it before buying again."
+      next_action: statusChanged ? checkStatus : paid && served ? "The seller reported settling the payment; it is pending until get_agent_operation shows it confirmed on chain. Check it before buying again."
         : paid ? `The seller reported settling the payment but ${response.incomplete ? "the response ended before its answer was complete" : `answered HTTP ${response.status} without its answer`}. ${recover} Settlement is pending until get_agent_operation shows it confirmed on chain.`
         : response.status === 402 ? `The seller refused the payment. ${X402_UNKNOWN_ACTION(r.requestId)}`
         : served ? `The seller served its answer without confirming settlement. ${X402_UNKNOWN_ACTION(r.requestId)}`

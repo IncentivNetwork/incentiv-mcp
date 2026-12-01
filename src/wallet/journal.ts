@@ -112,7 +112,8 @@ const transitions: Record<OperationRecord["status"], string[]> = {
   // An x402 payment whose nonce lane was used needs receipt reconciliation even if it was recorded as unsent.
   signed: ["submitting", "superseding", "expired", "submission_unknown"],
   // Back to its earlier status only when the last check before the outbound request or broadcast refused it, so it never left.
-  submitting: ["submitted", "submission_unknown", "signed"],
+  // An x402 cancellation can also be reviewed and signed while the seller is responding.
+  submitting: ["submitted", "submission_unknown", "signed", "superseding"],
   submitted: ["confirmed", "reverted", "submission_unknown", "superseding"],
   submission_unknown: ["submitting", "submitted", "confirmed", "reverted", "superseding"],
   superseding: ["confirmed", "reverted", "superseded"],
@@ -121,7 +122,7 @@ const transitions: Record<OperationRecord["status"], string[]> = {
   failed: [], cancelled: [], expired: [], superseded: ["superseding"],
 };
 /** The moves above that only an x402 payment may make. */
-const X402_ONLY_TRANSITIONS = ["signed>expired", "signed>submission_unknown", "confirmed>submitted", "confirmed>superseding", "reverted>submission_unknown", "reverted>superseding", "superseded>superseding"];
+const X402_ONLY_TRANSITIONS = ["signed>expired", "signed>submission_unknown", "submitting>superseding", "confirmed>submitted", "confirmed>superseding", "reverted>submission_unknown", "reverted>superseding", "superseded>superseding"];
 
 /** A review nobody approves is dropped a day after it was first recorded. Retries do not extend this. */
 export const UNSIGNED_RETENTION_MS = 86_400_000;
