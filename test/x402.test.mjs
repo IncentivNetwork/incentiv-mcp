@@ -266,6 +266,18 @@ test("x402 stops before writing a signed payment if disabled or cancelled during
   }
 });
 
+test("an unpaid POST quote checks wallet disable before transmission", async t => {
+  const f = await x402Fixture(t);
+  const mock = f.service.http;
+  f.service.http = async req => {
+    await f.store.disable();
+    await req.beforeWrite();
+    return mock(req);
+  };
+  await assert.rejects(f.service.x402Requirements({ url: URL_, method: "POST", body: "{}" }), { code: "wallet_locked" });
+  assert.equal(f.seen.unpaid, 0);
+});
+
 test("cancelling during x402 simulation preserves a POST challenge for the same request ID", async t => {
   const f = await x402Fixture(t);
   const controller = new AbortController();

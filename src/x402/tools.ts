@@ -56,8 +56,8 @@ export function registerX402Tools(server: McpServer, wallet: WalletService, scre
 
   add("get_x402_payment_requirements",
     "Ask an x402 resource what it costs, without paying: sends the request once unpaid and reads its 402 answer. Needs x402 on in local wallet policy and the site allowed; otherwise nothing is sent. Reports the price, whether this wallet can pay it, and whether local policy allows it. Signs nothing. The request is sent as given, POST body included, so an endpoint that does not ask for payment acts on it.",
-    request, "request", async args => {
-      const answer = await wallet.x402Requirements(args) as Record<string, unknown>;
+    request, "request", async (args, signal) => {
+      const answer = await wallet.x402Requirements(args, signal) as Record<string, unknown>;
       return { result: "description" in answer || "unsupported" in answer ? screening.fields(answer, ["description", "unsupported"]) : screenFailure(answer) };
     });
 
