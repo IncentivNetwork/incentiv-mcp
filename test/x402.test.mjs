@@ -1392,6 +1392,45 @@ test("a quote starts before releasing the authorized wallet session and does not
   assert.equal((await quote).payment_required, false);
 });
 
+test("a quote withholds seller content when the site's permission changes during the request", async t => {
+  const f = await x402Fixture(t);
+  const mock = f.service.http;
+  const other = { ...x402Policy, origins: { mode: "allowlist", origins: ["https://other.example.com"] } };
+  const any = { ...x402Policy, origins: { mode: "any" } };
+  const setPolicy = x402 => f.store.session(s => s.savePolicy({
+    ...s.envelope.policy, limits: { ...s.envelope.policy.limits, x402 },
+  }));
+  const body = status => async () => ({
+    status, headers: { "content-type": "text/plain" }, body: Buffer.from("seller-controlled body"), truncated: false,
+  });
+  for (const [before, after, response, check] of [
+    [x402Policy, other, body(200), result => assert.equal(result.content.text, undefined)],
+    [x402Policy, other, body(404), result => assert.equal(result.content.text, undefined)],
+    [any, x402Policy, body(200), result => assert.equal(result.content.text, undefined)],
+    [x402Policy, other, mock, result => {
+      assert.equal(result.description, undefined);
+      assert.deepEqual(result.policy, { allowed: false, reasons: ["x402_origin_not_allowed"] });
+    }],
+  ]) {
+    await setPolicy(before);
+    f.service.http = async req => {
+      await req.authorizeWrite(() => {});
+      await setPolicy(after);
+      return response(req);
+    };
+    check(await f.service.x402Requirements({ url: URL_ }));
+  }
+
+  await setPolicy(x402Policy);
+  f.service.http = async req => {
+    await req.authorizeWrite(() => {});
+    await setPolicy(other);
+    throw new Error("seller-controlled diagnostic");
+  };
+  await assert.rejects(f.service.x402Requirements({ url: URL_ }), error =>
+    error.code === "x402_request_failed" && !error.message.includes("seller-controlled diagnostic"));
+});
+
 test("a paid result shows amounts in USDC, _meta carries the x402 SettleResponse, and a full journal pauses new payments", async t => {
   const f = await x402Fixture(t), tools = {}, state = f.chain.state;
   f.chain.state = async (...a) => ({ ...(await state(...a)), deployed: true });

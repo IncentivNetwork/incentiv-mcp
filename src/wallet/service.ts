@@ -578,16 +578,16 @@ export class WalletService {
       if (x402Violations(policy.limits, req.origin, ZERO_ADDRESS, "0").includes("x402_origin_not_allowed")) throw new WalletError("policy_denied", "Local wallet policy does not allow this site for x402, so nothing was sent");
       return siteListed(policy.limits);
     };
-    let listed = false;
+    let listedAtSend = false;
     // Start connecting under the initial policy. Release that session before taking the short write-time lock.
     const authorized = this.store.session(async s => {
-      listed = await checkPolicy(s);
+      listedAtSend = await checkPolicy(s);
       assertX402Active(signal);
       const authorizeWrite = async (write: () => void) => {
         await authorized;
         assertX402Active(signal);
         await this.store.session(async current => {
-          listed = await checkPolicy(current);
+          listedAtSend = await checkPolicy(current);
           await current.assertOwned();
           write();
         });
@@ -598,31 +598,33 @@ export class WalletService {
     });
     const { pending } = await authorized;
     const result = await pending;
+    if ("error" in result && result.error instanceof WalletError) throw result.error;
+    // Use the same fresh policy for seller content and payment eligibility.
+    const current = await this.store.session(async s => {
+      const policy = s.envelope.policy;
+      if (!policy.configured) return { limits: undefined, reasons: ["policy_not_configured"] };
+      const disabled = !policy.enabled || await latchDisabled(s);
+      return { limits: policy.limits, reasons: disabled ? ["wallet_disabled"] : [] };
+    }).catch((error: unknown) => {
+      if (error instanceof WalletError && WALLET_DAMAGE_CODES.includes(error.code)) throw error;
+      return { limits: undefined, reasons: ["wallet_unavailable"] };
+    });
+    const origins = current.limits?.x402?.origins;
+    const listed = listedAtSend && !current.reasons.length && origins?.mode === "allowlist" && origins.origins.includes(req.origin);
     if ("error" in result) {
-      if (listed || result.error instanceof WalletError) throw result.error;
+      if (listed) throw result.error;
       throw new WalletError("x402_request_failed", `The resource could not be reached, so nothing was paid${transportDiagnostic(result.error, false)}.`);
     }
     const { response } = result;
     if (httpSucceeded(response.status) && !response.incomplete) return { url: req.url, payment_required: false, content: unpaidContent(response, listed), next_action: listed ? "This request needs no payment; its answer is in content." : "This request needs no payment. Its answer is withheld because the site is not on the local x402 site list." };
     if (response.status !== 402) return { url: req.url, ...unpaidHttpFailure(response, listed) };
     const required = parsePaymentRequired(response);
+    const usdc = x402Config(this.ctx.config).usdc;
+    const violations = (o: PaymentRequirements) => current.limits ? x402QuoteViolations(current.limits, usdc, req.origin, o.payTo, o.amount) : [];
     let accepted: PaymentRequirements | undefined, unsupported: string | undefined;
-    try { accepted = selectRequirements(required, this.ctx.config, undefined, listed, req); }
+    try { accepted = selectRequirements(required, this.ctx.config, o => !violations(o).length, listed, req); }
     catch (error) { if (!(error instanceof WalletError)) throw error; unsupported = error.detail; }
-    // Select and assess the offer under the same policy, which may have changed while the seller was answering.
-    const reasons = accepted ? await this.store.session(async s => {
-      const policy = s.envelope.policy;
-      if (!policy.configured) return ["policy_not_configured"];
-      const disabled = !policy.enabled || await latchDisabled(s);
-      const usdc = x402Config(this.ctx.config).usdc;
-      const violations = (o: PaymentRequirements) => x402QuoteViolations(policy.limits, usdc, req.origin, o.payTo, o.amount);
-      accepted = selectRequirements(required, this.ctx.config, o => !violations(o).length, listed, req);
-      const reasons = violations(accepted);
-      return disabled ? ["wallet_disabled", ...reasons] : reasons;
-    }).catch((error: unknown) => {
-      if (error instanceof WalletError && WALLET_DAMAGE_CODES.includes(error.code)) throw error;
-      return ["wallet_unavailable"];
-    }) : undefined;
+    const reasons = accepted ? [...current.reasons, ...violations(accepted)] : undefined;
     return {
       url: req.url, payment_required: true, payable: !!accepted, ...(unsupported ? { unsupported } : {}),
       ...(accepted ? { price: { amount: formatUnits(BigInt(accepted.amount), USDC_DECIMALS), amount_atomic: accepted.amount, asset: "USDC", pay_to: getAddress(accepted.payTo), scheme: accepted.scheme, network: accepted.network, max_timeout_seconds: accepted.maxTimeoutSeconds, settles_before_handler: accepted.extra?.paymentFlow === "upfront" } } : {}),
