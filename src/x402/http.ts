@@ -174,7 +174,8 @@ export const httpsTransport: HttpTransport = (req) => new Promise((resolve, reje
       if (req.authorizeWrite) await req.authorizeWrite(write);
       else { await req.beforeWrite?.(); write(); }
     } catch (error) {
-      call.destroy(error instanceof Error ? error : new Error("Request authorization failed"));
+      if (writing) call.destroy(new Error("The request may have been sent before its wallet session ended"));
+      else call.destroy(error instanceof Error ? error : new Error("Request authorization failed"));
     }
   };
   call.on("socket", socket => {

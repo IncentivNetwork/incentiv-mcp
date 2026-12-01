@@ -774,9 +774,9 @@ test("an unpaid purchase does not send a POST after expiry or disable", async t 
   assert.equal(expired.seen.unpaid, 0);
 
   const disabled = await x402Fixture(t), id = randomUUID();
-  let disabledAtBind = false;
+  let disabledAtBind = false, emptyJournalWrites = 0;
   disabled.deps.checkpoint = async point => {
-    if (!disabledAtBind && /^journal_\d+_empty$/.test(point)) {
+    if (/^journal_\d+_empty$/.test(point) && ++emptyJournalWrites === 2) {
       disabledAtBind = true;
       await disabled.store.disable();
     }
