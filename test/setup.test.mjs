@@ -143,7 +143,7 @@ test("manual app setup replaces endpoint URLs with placeholders", async () => {
 test("automatic Codex setup keeps endpoint overrides in protected configuration", { skip: process.platform === "win32" }, async t => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "incentiv-codex-config-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const previous = { CODEX_HOME: process.env.CODEX_HOME, PATH: process.env.PATH, INCENTIV_RPC_URL: process.env.INCENTIV_RPC_URL };
+  const previous = { CODEX_HOME: process.env.CODEX_HOME, PATH: process.env.PATH, INCENTIV_RPC_URL: process.env.INCENTIV_RPC_URL, incentiv_rpc_url: process.env.incentiv_rpc_url, codex_home: process.env.codex_home };
   t.after(() => {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
@@ -158,9 +158,10 @@ test("automatic Codex setup keeps endpoint overrides in protected configuration"
 const fs = require("node:fs");
 const path = require("node:path");
 const args = process.argv.slice(2);
-if (process.env.INCENTIV_RPC_URL) process.exit(2);
+if (process.env.INCENTIV_RPC_URL || process.env.incentiv_rpc_url) process.exit(2);
 if (args[1] === "list") console.log("[]");
 else {
+  if (process.env.codex_home) process.exit(4);
   if ((fs.statSync(process.env.CODEX_HOME).mode & 0o777) !== 0o700) process.exit(3);
   fs.writeFileSync(${JSON.stringify(argv)}, JSON.stringify(args));
   fs.appendFileSync(path.join(process.env.CODEX_HOME, "config.toml"), '\\n[mcp_servers.incentiv-wallet]\\ncommand = "node"\\n');
@@ -170,6 +171,8 @@ else {
 
   const secret = "https://rpc.example.test/credential-canary?key=secret";
   process.env.INCENTIV_RPC_URL = secret;
+  process.env.incentiv_rpc_url = secret;
+  process.env.codex_home = root;
   const connection = connectionFor("default", { INCENTIV_RPC_URL: secret });
   const messages = [];
   assert.equal(await connectClient("codex", "default", connection, async () => "y", message => messages.push(message)), true);

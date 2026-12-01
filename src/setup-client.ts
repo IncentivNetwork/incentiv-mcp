@@ -83,7 +83,10 @@ function codexEnvironment(name: string, env: Connection["env"]): string {
 
 function codexOptions(connection: Connection, codexHome?: string) {
   const env = { ...process.env };
-  for (const key of Object.keys(connection.env)) delete env[key];
+  // Windows treats environment names case-insensitively and may retain the caller's spelling.
+  const excluded = new Set(Object.keys(connection.env).map(key => key.toUpperCase()));
+  if (codexHome) excluded.add("CODEX_HOME");
+  for (const key of Object.keys(env)) if (excluded.has(key.toUpperCase())) delete env[key];
   if (codexHome) env.CODEX_HOME = codexHome;
   return { timeout: 15_000, windowsHide: true, env };
 }
