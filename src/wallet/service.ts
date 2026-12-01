@@ -748,6 +748,7 @@ export class WalletService {
       await journal.save();
     };
     assertPolicyLive(limits, "nothing was sent or paid");
+    if (!probe && req.method === "POST") await journal.reserveNewOperation();
     if (probe?.outcome !== "not_required") await bind("sending");
     // The earlier binding comes back as it was, its own request included.
     const restoreProbe = () => bind(probe?.outcome, probe?.at, probe?.request);
@@ -815,10 +816,9 @@ export class WalletService {
     });
     if (!parsed.success) throw new WalletError("x402_invalid_response", "The resource's payment terms or URL are too large to record; nothing was paid");
     const intent = parsed.data;
-    // The payment record now binds the request ID; its probe is no longer needed.
+    await journal.reserveNewOperation();
+    // Save the payment and remove its probe in the same journal write.
     if (journal.data.probes) journal.data.probes = journal.data.probes.filter(p => p.requestId !== requestId);
-    // Past this size, new payments wait so that transfers and recovery always have room; old ones are archived over time.
-    if (journal.bytes > X402_JOURNAL_BYTES) throw new WalletError("policy_denied", "The wallet's operation history is nearly full, so x402 payments pause; transfers still work. Nothing was paid. The user can free room by clearing old archived payments with incentiv-mcp wallet x402 clear-archive in their own terminal");
     const r = await journal.create(requestId, intent);
     try {
       const key = paymentNonceKey(paymentId, validUntil);
@@ -1422,7 +1422,6 @@ export const X402_SETTLEMENT_CONCURRENCY = 4;
 /** Terminal x402 payments older than this are archived; the daily limit only looks back one day. */
 const COMPACT_AFTER_MS = 2 * 86_400_000;
 /** New x402 payments pause above this journal size, leaving room below the 16 MiB limit for everything else. */
-const X402_JOURNAL_BYTES = 12 * 1024 * 1024;
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 /** Payments that never reached a seller: nothing can send them again or ask for their answer, so they are archived at once. */
 const UNSENT_TERMINAL = ["failed", "expired", "cancelled"];
@@ -1588,6 +1587,8 @@ function x402Result(r: OperationRecord) {
   return { ...result(r), intent: { kind: r.intent.kind, amount: formatUnits(BigInt(r.intent.amount), USDC_DECIMALS), asset: "USDC", pay_to: r.intent.to, gas_token: r.intent.gasToken, scheme: X402_SCHEME, ...x402, maxAmount: formatUnits(BigInt(x402.maxAmount), USDC_DECIMALS) } };
 }
 
+const REGISTRY_EVENT_MISSING_ACTION = "The operation succeeded on-chain but its registry event was not found. Check get_agent_registry_status before relying on this change.";
+
 function archivedMainResult(record: ArchivedMainOperation) {
   const { intent, status, lastError } = record;
   const registryError = lastError?.startsWith("registry_") ? lastError : undefined;
@@ -1601,7 +1602,7 @@ function archivedMainResult(record: ArchivedMainOperation) {
     replacement_user_op_hash: record.replacementHashes?.[0],
     prior_replacement_user_op_hash: record.replacementHashes?.[1],
     actual_native_gas_cost_wei: nativeGas, registry_error: registryError,
-    next_action: registryError ? registryNextAction(intent.kind, registryError) : undefined,
+    next_action: registryError === "registry_event_missing" ? REGISTRY_EVENT_MISSING_ACTION : registryError ? registryNextAction(intent.kind, registryError) : undefined,
   };
 }
 
@@ -1616,7 +1617,7 @@ function result(r: OperationRecord) {
   const registryError = eventMissing || (r.status === "reverted" && isRegistryIntent(r.intent) && r.lastError?.startsWith("registry_")) ? r.lastError : undefined;
   const interrupted = r.status === "approval_required" && TEMPORARY_ERRORS.includes(r.lastError ?? "");
   const lapsed = unsignedReviewLapsed(r, Date.now());
-  return { request_id: r.requestId, ...(r.externalUserOpHash ? { external_user_op_hash: r.externalUserOpHash } : {}), intent, registry_error: registryError, ...(lapsed ? { next_action: LAPSED_REVIEW_ACTION } : eventMissing ? { next_action: "The operation succeeded on-chain but its registry event was not found. Check get_agent_registry_status before relying on this change." } : registryError ? { next_action: registryNextAction(r.intent.kind, registryError) } : interrupted ? { next_action: `${r.lastError === "registry_factory_not_allowed" ? "The Agent Registry does not currently allow this account's factory. Retry with the same request ID once it does, while the Portal approval is still valid" : r.lastError === "registry_parent_not_eligible" ? "The Agent Registry does not currently accept this Portal account as a parent. Retry with the same request ID once it does, while the Portal approval is still valid"
+  return { request_id: r.requestId, ...(r.externalUserOpHash ? { external_user_op_hash: r.externalUserOpHash } : {}), intent, registry_error: registryError, ...(lapsed ? { next_action: LAPSED_REVIEW_ACTION } : eventMissing ? { next_action: REGISTRY_EVENT_MISSING_ACTION } : registryError ? { next_action: registryNextAction(r.intent.kind, registryError) } : interrupted ? { next_action: `${r.lastError === "registry_factory_not_allowed" ? "The Agent Registry does not currently allow this account's factory. Retry with the same request ID once it does, while the Portal approval is still valid" : r.lastError === "registry_parent_not_eligible" ? "The Agent Registry does not currently accept this Portal account as a parent. Retry with the same request ID once it does, while the Portal approval is still valid"
       : r.lastError === "registry_limit_reached" ? "This Portal account has reached its agent limit. Retry with the same request ID if the limit changes, while the Portal approval is still valid"
       : r.lastError === "operation_pending" ? "Check the pending operation with get_agent_operation and retry with the same request ID once it settles"
       : r.lastError === "registry_approval_outlasts_policy" ? "The Portal approval lasts past the local wallet policy's expiry. Once the user renews the policy with incentiv-mcp setup, retry with the same request ID while the Portal approval is still valid" : "A temporary RPC failure interrupted this request. Retry with the same request ID"}${r.reasons?.length ? "." : "; terminal approval is not needed."}` } : {}), status: r.status, user_op_hash: r.userOpHash, replacement_user_op_hash: r.replacement?.userOpHash, prior_replacement_user_op_hash: r.priorReplacement?.userOpHash, transaction_hash: r.transactionHash, actual_native_gas_cost_wei: nativeGas, reasons: r.status === "approval_required" ? r.reasons : undefined, attempts: r.attempts, last_error: ["confirmed", "reverted", "superseded"].includes(r.status) ? undefined : r.lastError };

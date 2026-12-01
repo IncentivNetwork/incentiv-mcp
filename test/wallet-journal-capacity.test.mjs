@@ -173,6 +173,10 @@ test("journal pressure compacts final main-lane history and retains request bind
     const journal = await Journal.open(s), [current] = journal.data.records;
     const legacy = structuredClone(current);
     legacy.requestId = legacyId;
+    const { to: registryParent, ...intent } = legacy.intent;
+    legacy.intent = { ...intent, kind: "unlink_agent", registryParent, amount: "0" };
+    legacy.intentHash = digest(legacy.intent);
+    legacy.lastError = "registry_event_missing";
     legacy.consumedAt = Date.now() - UNSIGNED_RETENTION_MS - 1000;
     current.settlementFinal = true;
     current.operation.padding = "0".repeat(9 * 1024 * 1024);
@@ -199,7 +203,10 @@ test("journal pressure compacts final main-lane history and retains request bind
     assert.equal(settled.archived, true);
     assert.equal(settled.actual_native_gas_cost_wei, "150");
   }
-  assert.equal((await f.service.operation(legacyId)).archived, true);
+  const archivedLegacy = await f.service.operation(legacyId);
+  assert.equal(archivedLegacy.archived, true);
+  assert.equal(archivedLegacy.registry_error, "registry_event_missing");
+  assert.match(archivedLegacy.next_action, /succeeded on-chain but its registry event was not found/);
   assert.equal((await f.service.send("transfer", args(id))).status, "confirmed");
   await assert.rejects(f.service.send("transfer", overLimit(id)), { code: "idempotency_conflict" });
   await assert.rejects(
@@ -227,6 +234,20 @@ test("journal admission preserves room for a pending receipt when no completed r
   f.setReceipt({ success: true, actualGasCost: 150n, transactionHash: `0x${"99".repeat(32)}` });
   assert.equal((await f.service.operation(id)).status, "confirmed");
   await assert.rejects(f.service.send("transfer", args(next)), /nearly full/);
+  await f.store.session(async s => s.savePolicy({
+    ...s.envelope.policy,
+    limits: { ...s.envelope.policy.limits, x402: { origins: { mode: "any" }, payTo: { mode: "any" }, maxPerPayment: "100000" } },
+  }));
+  let requests = 0;
+  f.service.http = async () => {
+    requests++;
+    return { status: 200, headers: {}, body: Buffer.alloc(0), truncated: false };
+  };
+  await assert.rejects(f.service.payX402({
+    url: "https://seller.example.test/weather", request_id: next, max_amount: "0.05", method: "POST", body: "{}",
+  }), /nearly full/);
+  assert.equal(requests, 0);
+  await f.store.session(async s => assert.equal((await Journal.open(s)).data.probes, undefined));
   const after = await journalOf(f);
   assert.equal(after.records.length, 1);
   assert.equal(after.records[0].requestId, id);
