@@ -782,13 +782,16 @@ test("a rolled-back x402 cancellation restores the original and replacement rese
   f.chain.receipt = async r => r.userOpHash === userOpHash
     ? { success: true, actualGasCost: 5n, transactionHash: `0x${"ee".repeat(32)}`, blockNumber: 1n }
     : undefined;
-  assert.equal((await f.service.operation(id)).status, "superseded");
+  const settled = await f.service.operation(id);
+  assert.equal(settled.status, "superseded");
+  assert.equal(settled.settled_replacement_user_op_hash, userOpHash);
 
   f.chain.laneNonce = laneNonce;
   f.chain.receipt = async () => undefined;
   assert.equal(await f.chain.laneNonce(undefined, nonce >> 64n, 1n), nonce);
   const reopened = await f.service.operation(id);
   assert.equal(reopened.status, "superseding");
+  assert.equal(reopened.settled_replacement_user_op_hash, undefined);
   assert.equal(reopened.last_error, "x402_settlement_rolled_back");
   const wallet = await f.service.get();
   assert.equal(wallet.pending_reservations[usdc], "80000");
@@ -885,6 +888,7 @@ test("archiving a cancelled payment keeps its signed replacement hash findable",
   assert.equal(archived.archived, true);
   assert.equal(archived.transaction_hash, transactionHash);
   assert.equal(archived.replacement_user_op_hash, replacementHash);
+  assert.equal(archived.settled_replacement_user_op_hash, replacementHash);
   assert.deepEqual(await f.service.operation(payment.user_op_hash), archived);
 });
 

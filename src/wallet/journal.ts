@@ -73,6 +73,7 @@ const recordSchema = z.strictObject({
   // A signed token-paid replacement the bundler kept refusing, kept after a native replacement was reviewed over it:
   // it may still land, so its hash is still checked and its reservation is still held.
   priorReplacement: replacementSchema.refine(replacement => replacement.signed && replacement.gasToken !== undefined, "A prior replacement is a signed token-paid one").optional(),
+  settledReplacementHash: hash.optional(),
   // Newest first. Keep the legacy token-paid candidate separately to preserve old journal records.
   priorNativeReplacements: z.array(replacementSchema.refine(replacement => replacement.signed && replacement.gasToken === undefined, "A prior native replacement is signed and uses native gas")).optional(),
 });
@@ -105,7 +106,7 @@ export type Probe = z.infer<typeof probeSchema>;
 export const archivedSchema = z.strictObject({
   requestId: z.string().uuid(), request: hash, status: z.enum(statuses), lastError: z.string().max(64).optional(),
   userOpHash: hash.optional(), replacementUserOpHash: hash.optional(), priorReplacementUserOpHash: hash.optional(), priorNativeReplacementHashes: z.array(hash).optional(),
-  transactionHash: hash.optional(), at: z.number().int(),
+  settledReplacementHash: hash.optional(), transactionHash: hash.optional(), at: z.number().int(),
 });
 export const journalSchema = z.strictObject({
   schemaVersion: z.literal(1), walletId: z.string().uuid(), networkId: hash, manifestId: hash,

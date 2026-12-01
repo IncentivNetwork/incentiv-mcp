@@ -180,6 +180,7 @@ export class WalletService {
     // RPC caused the reopen, the payment confirms again in the same block and keeps its original spend time.
     delete r.consumed;
     delete r.transactionHash;
+    delete r.settledReplacementHash;
     delete r.settledBlock;
     delete r.settlementFinal;
     delete r.searchedBlock;
@@ -240,6 +241,7 @@ export class WalletService {
           if (replaced.blockNumber !== undefined) r.settledBlock = replaced.blockNumber.toString();
           if (blockHash) r.settledBlockHash = blockHash; else delete r.settledBlockHash;
           // A mined replacement consumes the nonce even if its execution reverted.
+          r.settledReplacementHash = candidate.userOpHash;
           await journal.transition(r, "superseded"); superseded = true; break;
         }
         if (superseded) continue;
@@ -646,6 +648,7 @@ export class WalletService {
       if (archived.request !== request) throw new WalletError("idempotency_conflict", "This request ID is permanently bound to a different request");
       const paid = archived.status === "confirmed";
       return { request_id: requestId, status: archived.status, user_op_hash: archived.userOpHash, transaction_hash: archived.transactionHash, last_error: archivedError(archived), archived: true, content_delivered: false,
+        ...(archived.settledReplacementHash ? { settled_replacement_user_op_hash: archived.settledReplacementHash } : {}),
         next_action: paid
           ? "This payment settled and its record is archived, so its answer is no longer available. Buying again with a new request ID pays again."
           // Any outcome other than confirmed (never sent, expired, cancelled, reverted) left the seller unpaid.
@@ -1375,8 +1378,10 @@ const SETTLED_STATUSES = ["confirmed", "reverted", "superseded"];
 function archivedResult(archived: z.infer<typeof archivedSchema>) {
   return {
     request_id: archived.requestId, intent: { kind: "x402_payment" }, status: archived.status,
-    user_op_hash: archived.userOpHash, replacement_user_op_hash: archived.replacementUserOpHash,
+    user_op_hash: archived.userOpHash,
+    replacement_user_op_hash: archived.replacementUserOpHash ?? archived.priorNativeReplacementHashes?.[0] ?? archived.priorReplacementUserOpHash,
     prior_replacement_user_op_hash: archived.priorReplacementUserOpHash, prior_native_replacement_hashes: archived.priorNativeReplacementHashes, transaction_hash: archived.transactionHash,
+    ...(archived.settledReplacementHash ? { settled_replacement_user_op_hash: archived.settledReplacementHash } : {}),
     last_error: archivedError(archived), archived: true,
   };
 }
@@ -1412,6 +1417,7 @@ async function compactX402(journal: Journal, now = Date.now()) {
       ...(r.replacement?.signed ? { replacementUserOpHash: r.replacement.userOpHash } : {}),
       ...(r.priorReplacement ? { priorReplacementUserOpHash: r.priorReplacement.userOpHash } : {}),
       ...(r.priorNativeReplacements ? { priorNativeReplacementHashes: r.priorNativeReplacements.map(candidate => candidate.userOpHash) } : {}),
+      ...(r.settledReplacementHash ? { settledReplacementHash: r.settledReplacementHash } : {}),
       ...(r.transactionHash ? { transactionHash: r.transactionHash } : {}),
     });
     return false;
@@ -1547,5 +1553,5 @@ function result(r: OperationRecord) {
   return { request_id: r.requestId, intent, registry_error: registryError, ...(lapsed ? { next_action: LAPSED_REVIEW_ACTION } : eventMissing ? { next_action: "The operation succeeded on-chain but its registry event was not found. Check get_agent_registry_status before relying on this change." } : registryError ? { next_action: registryNextAction(r.intent.kind, registryError) } : interrupted ? { next_action: `${r.lastError === "registry_factory_not_allowed" ? "The Agent Registry does not currently allow this account's factory. Retry with the same request ID once it does, while the Portal approval is still valid" : r.lastError === "registry_parent_not_eligible" ? "The Agent Registry does not currently accept this Portal account as a parent. Retry with the same request ID once it does, while the Portal approval is still valid"
       : r.lastError === "registry_limit_reached" ? "This Portal account has reached its agent limit. Retry with the same request ID if the limit changes, while the Portal approval is still valid"
       : r.lastError === "operation_pending" ? "Check the pending operation with get_agent_operation and retry with the same request ID once it settles"
-      : r.lastError === "registry_approval_outlasts_policy" ? "The Portal approval lasts past the local wallet policy's expiry. Once the user renews the policy with incentiv-mcp setup, retry with the same request ID while the Portal approval is still valid" : "A temporary RPC failure interrupted this request. Retry with the same request ID"}${r.reasons?.length ? "." : "; terminal approval is not needed."}` } : {}), status: r.status, user_op_hash: r.userOpHash, replacement_user_op_hash: signedReplacement?.userOpHash, replacement_review_user_op_hash: ownsNonce(r.status) && !r.replacement?.signed ? r.replacement?.userOpHash : undefined, prior_replacement_user_op_hash: r.priorReplacement?.userOpHash, prior_native_replacement_hashes: r.priorNativeReplacements?.map(candidate => candidate.userOpHash), transaction_hash: r.transactionHash, actual_native_gas_cost_wei: nativeGas, reasons: r.status === "approval_required" ? r.reasons : undefined, attempts: r.attempts, last_error: ["confirmed", "reverted", "superseded"].includes(r.status) ? undefined : r.lastError };
+      : r.lastError === "registry_approval_outlasts_policy" ? "The Portal approval lasts past the local wallet policy's expiry. Once the user renews the policy with incentiv-mcp setup, retry with the same request ID while the Portal approval is still valid" : "A temporary RPC failure interrupted this request. Retry with the same request ID"}${r.reasons?.length ? "." : "; terminal approval is not needed."}` } : {}), status: r.status, user_op_hash: r.userOpHash, replacement_user_op_hash: signedReplacement?.userOpHash, ...(r.settledReplacementHash ? { settled_replacement_user_op_hash: r.settledReplacementHash } : {}), replacement_review_user_op_hash: ownsNonce(r.status) && !r.replacement?.signed ? r.replacement?.userOpHash : undefined, prior_replacement_user_op_hash: r.priorReplacement?.userOpHash, prior_native_replacement_hashes: r.priorNativeReplacements?.map(candidate => candidate.userOpHash), transaction_hash: r.transactionHash, actual_native_gas_cost_wei: nativeGas, reasons: r.status === "approval_required" ? r.reasons : undefined, attempts: r.attempts, last_error: ["confirmed", "reverted", "superseded"].includes(r.status) ? undefined : r.lastError };
 }

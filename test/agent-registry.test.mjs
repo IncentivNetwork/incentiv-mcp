@@ -1581,6 +1581,8 @@ test("a native replacement can be fee-bumped without losing earlier signed candi
     : undefined;
   const settled = await f.service.operation(first.replacement.userOpHash);
   assert.equal(settled.status, "superseded");
+  assert.equal(settled.replacement_user_op_hash, second.replacement.userOpHash);
+  assert.equal(settled.settled_replacement_user_op_hash, first.replacement.userOpHash);
   assert.equal(settled.actual_native_gas_cost_wei, "400");
   await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { native: "400" }));
 });
