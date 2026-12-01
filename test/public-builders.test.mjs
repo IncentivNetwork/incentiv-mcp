@@ -238,8 +238,11 @@ test("public polling ignores a different operation and uses the verified EntryPo
     assert.equal(JSON.parse(options.body).method, "eth_getUserOperationReceipt");
     return Response.json({ result: { success: true, receipt: { transactionHash: bundled } } });
   });
-  let verifiedHint = false;
-  ctx.indexer.getUserOperation = async () => verifiedHint ? { transactionHash: indexed, success: true } : { transactionHash: bundled, success: true };
+  let verifiedHint = false, indexedPolls = 0;
+  ctx.indexer.getUserOperation = async () => {
+    if (stall && ++indexedPolls === 1) return undefined;
+    return { transactionHash: verifiedHint ? indexed : bundled, success: true };
+  };
   ctx.client = {
     getBlockNumber: async () => 10n,
     getBlock: async () => ({ hash: blockHash }),
@@ -264,7 +267,8 @@ test("public polling ignores a different operation and uses the verified EntryPo
   assert.equal(receipt.success, false);
 
   stall = true;
-  const explorerReceipt = await waitForUserOp(ctx, signedUserOp, expected, 500);
+  const explorerReceipt = await waitForUserOp(ctx, signedUserOp, expected, 5_000);
   assert.equal(explorerReceipt?.transactionHash, indexed);
   assert.equal(stalledBundler.aborted, true);
+  assert.equal(indexedPolls, 2);
 });
