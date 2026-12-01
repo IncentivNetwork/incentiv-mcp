@@ -1,4 +1,4 @@
-import { AGENT_LINK_MIN_SECONDS, AGENT_LINK_REQUEST_SECONDS, assertAgentSignature, assertNotUnlink, assertRegistryApproved, freshBlockTime, hasRegistryEvent, linkBlocker, parentBlocker, readAgentLinkDigest, isContractRejection, isRegistryIntent, isTransportFailure, registryApprovalSchema, registryCall, registryCapability, registryRevertCode, registryStatus, verifyRegistryDeployment, verifyRegistryIntent } from "../agent-registry.js";
+import { agentRegistryAbi, AGENT_LINK_MIN_SECONDS, AGENT_LINK_REQUEST_SECONDS, assertAgentSignature, assertNotUnlink, assertRegistryApproved, freshBlockTime, hasRegistryEvent, linkBlocker, parentBlocker, readAgentLinkDigest, isContractRejection, isRegistryIntent, isTransportFailure, registryApprovalSchema, registryCall, registryCapability, registryRevertCode, registryStatus, verifyRegistryDeployment, verifyRegistryIntent } from "../agent-registry.js";
 import { BaseError, createPublicClient, decodeEventLog, decodeFunctionData, encodeFunctionData, getAddress, http, isAddress, keccak256, parseAbiItem, parseUnits, type Address, type Hex, type PublicClient } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { Ctx, type TokenInfo } from "../context.js";
@@ -225,6 +225,17 @@ export class WalletChain {
       if (refusals.length !== verdicts.length || !same(codes)) throw new RpcDisagreementError("Registry verification disagrees across RPCs");
       const outage = refusals.find(isTransportFailure);
       throw outage ?? refusals[0];
+    });
+  }
+  async registryConsentNonce(wallet: WalletEnvelope, state: ChainState): Promise<bigint> {
+    return this.registryRead(wallet, async () => {
+      const registry = registryCapability(this.ctx.config).proxy.address;
+      const nonces = await Promise.all(this.clients.map(async client => {
+        await verifyRegistryDeployment(client, this.ctx.config, state.block);
+        return client.readContract({ address: registry, abi: agentRegistryAbi, functionName: "nonces", args: [wallet.account as Address], blockNumber: state.block });
+      }));
+      if (!same(nonces)) throw new RpcDisagreementError("Registry nonces disagree across RPCs");
+      return nonces[0];
     });
   }
   async registryStatus(wallet: WalletEnvelope, parent?: Address) {

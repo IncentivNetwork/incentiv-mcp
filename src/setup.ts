@@ -92,6 +92,10 @@ export async function setupWallet(service: WalletService, root: string, io: Setu
   } else {
     ({ limits, tokens } = await promptPolicy(config, ref => service.chain.token(ref), ask, tell, !review || review.wallet.manifest_id === config.manifest.manifestId, review?.wallet.account));
   }
+  if (review) {
+    const outstanding = await service.agentConsentsRemovedBy(limits);
+    if (outstanding.length) tell(`Outstanding consent for ${outstanding.join(", ")} may remain usable until it expires or you run wallet agent-consent revoke.`);
+  }
   tell(policySummary(limits, tokens, config.identity.nativeSymbol));
   tell(SAME_USER_LIMIT);
   if (!await yesNo(ask, tell, review ? "Continue with these permissions and create an encrypted backup?" : "Create this wallet DISABLED and make an encrypted backup?")) {

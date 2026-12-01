@@ -1,5 +1,5 @@
 import { AGENT_LINK_MIN_SECONDS, assertRegistryApproved, isRegistryIntent, registryCapability, linkBlocker } from "../agent-registry.js";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { formatUnits, getAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { type Hex } from "viem";
@@ -72,7 +72,7 @@ export class WalletService {
   private async canSubmit(s: WalletSession, r?: OperationRecord): Promise<void> {
     await s.assertOwned();
     const limits = await this.enabled(s);
-    if (r && r.intent.kind !== "x402_payment") assertSpendPolicyLive(limits, r);
+    if (r && r.intent.kind !== "x402_payment" && r.intent.kind !== "revoke_agent_consent") assertSpendPolicyLive(limits, r);
     if (!this.signingEnabled && !this.liveTestApproved(s, r)) throw new WalletError("wallet_release_unreviewed", "Candidate signing is disabled; a funded transfer needs local approval of this exact operation");
   }
   private approved(s: WalletSession, r: OperationRecord): boolean {
@@ -92,7 +92,8 @@ export class WalletService {
     if (ownsNonce(r.status)) for (const [token, amount] of Object.entries(r.reservation)) addSpend(used, token, -BigInt(amount));
     const policyInput = { ...this.registryPolicy(r.intent), token: r.intent.token, tokenOut: r.intent.tokenOut, amount: r.intent.amount, to: r.intent.to, swap: r.intent.kind === "swap", slippage: r.intent.slippageBps, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: r.intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls };
     const permitted = () => {
-      const violations = policyViolations(limits, policyInput);
+      const violations = policyViolations(limits, policyInput).filter(reason => r.intent.kind !== "revoke_agent_consent" ||
+        (reason !== "target_or_selector_not_allowed" && reason !== "policy_expired"));
       if (violations.includes("exposure_limit") || (violations.length && (!this.approved(s, r) || r.approval?.liveTest))) throw new WalletError("policy_denied", "Current policy does not permit this signed operation; reservation preserved");
       if (r.approval && !this.approved(s, r)) throw new WalletError("approval_required", "Exact-operation approval expired or policy changed; reservation preserved");
     };
@@ -317,6 +318,7 @@ export class WalletService {
     await journal.transition(r, "submitted");
   }
   async send(kind: Intent["kind"], args: Record<string, unknown>, prepareOnly = false) {
+    if (kind === "revoke_agent_consent") throw new WalletError("policy_denied", "Use wallet agent-consent revoke in your local terminal");
     const requestId = z.string().uuid().parse(args.request_id).toLowerCase();
     let response = await this.store.session(async s => {
       const limits = await this.enabled(s);
@@ -458,7 +460,7 @@ export class WalletService {
     return response;
   }
   private registryPolicy(intent: Intent) {
-    return isRegistryIntent(intent) ? { registryKind: intent.kind as "link_agent" | "unlink_agent", registryParent: intent.registryParent } : {};
+    return intent.kind === "link_agent" || intent.kind === "unlink_agent" ? { registryKind: intent.kind, registryParent: intent.registryParent } : {};
   }
   async registryStatus(parent?: string) {
     return this.store.session(s => this.chain.registryStatus(s.envelope, parent ? getAddress(parent) : undefined));
@@ -526,18 +528,19 @@ export class WalletService {
     // An unlink recorded by an earlier build is never sent again, so only a same-nonce replacement clears it.
     if (pending?.intent.kind === "unlink_agent" && pending.status === "signed") throw new WalletError("operation_pending", `Registry request ${pending.requestId} is an unlink signed by an earlier build, which this wallet no longer sends. Clear it with wallet operation resolve ${pending.requestId} --replace in your local terminal, then call sign_agent_link again`);
     if (pending?.intent.kind === "unlink_agent" && pending.status === "submission_unknown") throw new WalletError("operation_pending", `Registry request ${pending.requestId} is an unlink from an earlier build that was submitted but never confirmed. Check it with get_agent_operation; if it does not confirm, clear it with wallet operation resolve ${pending.requestId} --replace in your local terminal, then call sign_agent_link again`);
+    if (pending?.intent.kind === "revoke_agent_consent") throw new WalletError("operation_pending", `Registry revocation ${pending.requestId} may still land. Check get_agent_operation, or use wallet operation resolve ${pending.requestId} in your local terminal before signing new consent`);
     if (pending?.status === "signed") throw new WalletError("operation_pending", `Registry request ${pending.requestId} is signed but was never submitted. Retry link_agent with that request_id to submit it, then call sign_agent_link again`);
     if (pending?.status === "submission_unknown") throw new WalletError("operation_pending", `Registry request ${pending.requestId} was submitted but has not been confirmed and may have been dropped. Retry link_agent with that request_id to send it again, check it with get_agent_operation, then call sign_agent_link again`);
     if (pending) throw new WalletError("operation_pending", `Registry request ${pending.requestId} is still unresolved. Check it with get_agent_operation until it settles, then call sign_agent_link again`);
     // An unlink from an earlier build that awaits approval can never be approved now, so it cannot land.
-    return { limits, queued: registry.filter(r => r.intent.kind !== "unlink_agent").map(r => r.requestId) };
+    return { limits, journal, queued: registry.filter(r => r.intent.kind !== "unlink_agent").map(r => r.requestId) };
   }
   /**
    * This agent's own AgentLink consent to `parent`, in a Portal URL, so Portal can submit the link from the
    * parent's account once the user trusts this agent. That needs the same authenticated local policy as
    * link_agent: the parent must be allowed, and the wallet enabled for signing. The signature names this one
    * parent, which still has to send the link itself, so it gives nobody else a way to link this agent. It
-   * expires no later than the local policy, and nothing here can withdraw it before then.
+   * expires no later than the local policy and can be withdrawn by invalidating the registry nonce.
    */
   async signAgentLink(parent: string) {
     return this.store.session(async s => {
@@ -548,7 +551,7 @@ export class WalletService {
         if (error instanceof WalletError && LINK_CONSENT_REFUSALS.includes(error.code)) return linkRefusal({ agent: s.envelope.account, requested_parent: requested }, [error.code, error.detail]);
         throw error;
       }
-      const { limits, queued } = local;
+      const { limits, journal, queued } = local;
       // How soon the policy ends is decided against the block's clock, with the deadline, in agentLinkConsent.
       const { status, blocked, consent } = await this.chain.agentLinkConsent(s.envelope, requested, limits.expiresAt ? Math.floor(limits.expiresAt / 1000) : undefined);
       if (blocked) return linkRefusal(status, blocked);
@@ -559,16 +562,92 @@ export class WalletService {
       await this.chain.verifyAgentLinkSignature(s.envelope, consent.digest, signature, consent.block);
       // As for operations, the wallet must still be enabled and owned once the signature exists.
       await this.canSubmit(s);
+      const registry = registryCapability(this.ctx.config).proxy.address.toLowerCase();
+      const nonce = consent.nonce.toString(), deadline = consent.deadline.toString();
+      const outstanding = (journal.data.agentConsents ?? []).filter(issued =>
+        BigInt(issued.deadline) > BigInt(Math.floor(Date.now() / 1000)) &&
+        (issued.registry !== registry || BigInt(issued.nonce) >= consent.nonce) && issued.digest !== consent.digest);
+      if (outstanding.length >= 256) throw new WalletError("policy_denied", "Too many outstanding registry consents; review revocation in your local terminal");
+      journal.data.agentConsents = [...outstanding, { registry, parent: requested.toLowerCase(), nonce, deadline, digest: consent.digest }];
+      journal.data.sequence++; await journal.save();
+      await this.canSubmit(s);
+      assertSpendPolicyLive(limits);
       url.searchParams.set("parent", requested);
       url.searchParams.set("agent_nonce", consent.nonce.toString());
       url.searchParams.set("agent_deadline", consent.deadline.toString());
       url.searchParams.set("agent_signature", signature);
       return { ...status, portal_url: url.href, agent_signed: true, agent_link: { parent: requested, agent_nonce: consent.nonce.toString(), agent_deadline: consent.deadline.toString() },
         ...(queued.length ? { warning: `Registry request ${queued.join(", ")} has not been sent yet. If it is later approved or retried and lands, it changes this agent's registry nonce and this consent stops working.` } : {}),
-        next_action: "Give this URL to the user and tell them the connection is permanent: once made, neither Portal nor this wallet offers a way to disconnect it. In Portal they trust this agent, then submit the connection from their account and pay its fee. Do not call link_agent. Check get_agent_registry_status afterwards. The request expires at agent_deadline, which is never later than local policy expiry, or earlier if this agent's registry nonce changes. Changing local policy does not withdraw it." };
+        next_action: "Give this URL to the user and tell them the connection is permanent: once made, neither Portal nor this wallet offers a way to disconnect it. In Portal they trust this agent, then submit the connection from their account and pay its fee. Do not call link_agent. Check get_agent_registry_status afterwards. The request expires at agent_deadline, which is never later than local policy expiry, or earlier if this agent's registry nonce changes. To withdraw outstanding requests, use wallet agent-consent revoke in your local terminal." };
     });
   }
   /** Asks an x402 resource what it costs, without paying. Signs and records nothing. */
+  private consentsAt(journal: Journal, registry: string, nonce: string) {
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    return (journal.data.agentConsents ?? []).filter(consent => consent.registry === registry && consent.nonce === nonce && BigInt(consent.deadline) > now);
+  }
+
+  async reviewAgentConsentRevocation() {
+    return this.store.session(async s => {
+      await this.canSubmit(s);
+      const journal = await Journal.open(s); await this.reconcile(journal, true);
+      const holder = journal.data.records.find(holdsMainNonce);
+      if (holder) throw mainNoncePending(holder, "review revocation");
+      const state = await this.chain.state(s.envelope);
+      if (!state.deployed) throw new WalletError("validation_failed", "The agent account must be deployed before it can revoke consent");
+      const nonce = (await this.chain.registryConsentNonce(s.envelope, state)).toString();
+      const registry = registryCapability(this.ctx.config).proxy.address.toLowerCase();
+      const intent = intentSchema.parse({ intentSchemaVersion: 1, kind: "revoke_agent_consent", token: "native", amount: "0",
+        gasToken: "native", feeTier: 3000, slippageBps: 0, registryNonce: nonce });
+      const built = await this.chain.build(s.envelope, intent, state);
+      const record = journal.draft(randomUUID(), intent);
+      record.operation = userOpToJson(built.op); record.userOpHash = built.userOpHash; record.nonce = state.nonce.toString();
+      const validated = validateOperation(this.ctx.config, s.envelope, intent, record.operation, { nonce: state.nonce, deployed: true, hash: built.userOpHash });
+      record.reservation = validated.spend;
+      await this.revalidate(s, journal, record);
+      return { record, registry, outstanding: this.consentsAt(journal, registry, nonce), policyDigest: digest(s.envelope.policy), expiresAt: Date.now() + 300_000 };
+    });
+  }
+
+  async revokeAgentConsent(review: Awaited<ReturnType<WalletService["reviewAgentConsentRevocation"]>>, passphrase: Buffer) {
+    return this.store.session(async s => {
+      await authorize(s.envelope.policy, passphrase);
+      const journal = await Journal.open(s); await this.reconcile(journal, true);
+      const holder = journal.data.records.find(holdsMainNonce);
+      if (holder) throw mainNoncePending(holder, "retry revocation");
+      const { record, registry } = review;
+      const state = await this.chain.state(s.envelope);
+      if (record.intent.kind !== "revoke_agent_consent" || !record.operation || !record.userOpHash ||
+        review.policyDigest !== digest(s.envelope.policy) || review.expiresAt <= Date.now() ||
+        registry !== registryCapability(this.ctx.config).proxy.address.toLowerCase() ||
+        (await this.chain.registryConsentNonce(s.envelope, state)).toString() !== record.intent.registryNonce ||
+        digest(this.consentsAt(journal, registry, record.intent.registryNonce!)) !== digest(review.outstanding)) {
+        throw new WalletError("approval_required", "Registry consent or wallet policy changed. Review revocation again");
+      }
+      await this.revalidate(s, journal, record);
+      if (review.expiresAt <= Date.now()) throw new WalletError("approval_required", "Revocation review expired before signing");
+      await this.canSubmit(s, record);
+      const signature = await this.signRaw(s, record.userOpHash as Hex);
+      await this.canSubmit(s, record);
+      const saved = await journal.create(record.requestId, record.intent);
+      saved.operation = { ...record.operation, signature }; saved.userOpHash = record.userOpHash;
+      saved.nonce = record.nonce; saved.reservation = record.reservation; saved.fromBlock = state.block.toString();
+      await journal.transition(saved, "signed");
+      await this.submit(s, journal, saved);
+      return result(saved);
+    });
+  }
+
+  async agentConsentsRemovedBy(limits: Limits) {
+    return this.store.session(async s => {
+      const journal = await Journal.open(s, !s.envelope.policy.configured);
+      const registry = this.ctx.config.manifest.agentRegistry?.proxy.address.toLowerCase();
+      const now = BigInt(Math.floor(Date.now() / 1000));
+      return [...new Set((journal.data.agentConsents ?? []).filter(consent =>
+        consent.registry === registry && BigInt(consent.deadline) > now && !registryParentAllowed(limits, consent.parent)).map(consent => consent.parent))];
+    });
+  }
+
   async x402Requirements(args: Record<string, unknown>) {
     const req = x402Request(args);
     // The request goes out from this computer and the endpoint may act on it, so x402 must be on and the site allowed.
@@ -1326,6 +1405,7 @@ const UNSENDABLE_REGISTRY_ERRORS = ["registry_approval_stale", "registry_approva
 const PORTAL_APPROVAL_ERRORS = ["registry_approval_stale", "registry_approval_expired", "registry_approval_invalid"];
 /** What an agent should do after the registry reverted its request; only a link's parent consent comes from a Portal approval. */
 function registryNextAction(kind: Intent["kind"], code: string) {
+  if (kind === "revoke_agent_consent") return "Check registry status and review revocation again in your local terminal";
   // Only an unlink recorded by an earlier build reaches this: connections are permanent, so it is never retried.
   if (kind === "unlink_agent") return code === "registry_link_changed"
     ? "This agent is no longer linked to that parent, so there was nothing to unlink. Check get_agent_registry_status; no Portal approval is needed."

@@ -18,6 +18,7 @@ export const agentRegistryAbi = parseAbi([
   "function eip712Domain() view returns(bytes1 fields,string name,string version,uint256 chainId,address verifyingContract,bytes32 salt,uint256[] extensions)",
   "event AgentLinked(address indexed parent,address indexed agent)",
   "event AgentUnlinked(address indexed parent,address indexed agent,address indexed by)",
+  "event NonceInvalidated(address indexed account,uint256 nonce)",
   "error AgentLimitReached(address parent,uint256 maxAgents)", "error AgentAlreadyHasParent(address agent)",
   "error ParentIsAgent(address parent)", "error AgentIsParent(address agent)",
   "error ParentNotIncentivAccount(address parent)", "error AgentNotIncentivAccount(address agent)",
@@ -61,7 +62,7 @@ export function isTransportFailure(error: unknown): boolean {
   return !!error.walk(cause => cause instanceof InvalidInputRpcError ? !/revert/i.test(cause.message)
     : [HttpRequestError, TimeoutError, InternalRpcError, LimitExceededRpcError, ResourceUnavailableRpcError, BlockNotFoundError].some(type => cause instanceof type));
 }
-export const isRegistryIntent = (intent: Intent) => intent.kind === "link_agent" || intent.kind === "unlink_agent";
+export const isRegistryIntent = (intent: Intent) => intent.kind === "link_agent" || intent.kind === "unlink_agent" || intent.kind === "revoke_agent_consent";
 export function registryCapability(cfg: Config) {
   const capability = cfg.manifest.agentRegistry;
   if (!capability) throw new WalletError("registry_unavailable", "Agent Registry is not enabled in this network's approved manifest");
@@ -117,6 +118,7 @@ export function linkBlocker(status: { parent: string; agent_is_parent: boolean; 
 }
 export function registryCall(cfg: Config, agent: Address, intent: Intent) {
   const cap = registryCapability(cfg);
+  if (intent.kind === "revoke_agent_consent") return { to: cap.proxy.address, value: 0n, data: encodeFunctionData({ abi: agentRegistryAbi, functionName: "invalidateNonce" }) };
   if (intent.kind === "unlink_agent") return { to: cap.proxy.address, value: 0n, data: encodeFunctionData({ abi: agentRegistryAbi, functionName: "unlink" }) };
   const a = registryApprovalSchema.parse(intent.registryApproval);
   if (a.chain_id !== cfg.identity.chainId || !sameAddress(a.registry, cap.proxy.address) || !sameAddress(a.agent, agent)
@@ -136,6 +138,11 @@ export async function verifyRegistryIntent(client: PublicClient, cfg: Config, wa
   assertNotUnlink(intent);
   await verifyRegistryDeployment(client, cfg, state.block);
   registryCall(cfg, wallet.account as Address, intent);
+  if (intent.kind === "revoke_agent_consent") {
+    const nonce = await client.readContract({ address: registryCapability(cfg).proxy.address, abi: agentRegistryAbi, functionName: "nonces", args: [wallet.account as Address], blockNumber: state.block });
+    if (nonce.toString() !== intent.registryNonce) throw new WalletError("registry_link_changed", "The agent registry nonce changed; check registry status before reviewing revocation again");
+    return;
+  }
   const status = await registryStatus(client, cfg, wallet.account as Address, intent.registryParent as Address, state.block);
   const a = intent.registryApproval!;
   const now = freshBlockTime(state.timestamp);
@@ -228,6 +235,8 @@ export function hasRegistryEvent(cfg: Config, intent: Intent, agent: string, log
     if (!sameAddress(log.address, proxy)) return false;
     try {
       const decoded = decodeEventLog({ abi: agentRegistryAbi, data: log.data, topics: log.topics as [Hex, ...Hex[]], strict: true });
+      if (intent.kind === "revoke_agent_consent") return decoded.eventName === "NonceInvalidated"
+        && sameAddress(decoded.args.account, agent) && decoded.args.nonce.toString() === intent.registryNonce;
       return decoded.eventName === event && "parent" in decoded.args && sameAddress(decoded.args.parent, intent.registryParent!) && sameAddress(decoded.args.agent, agent)
         && (decoded.eventName !== "AgentUnlinked" || sameAddress(decoded.args.by, agent));
     } catch { return false; }

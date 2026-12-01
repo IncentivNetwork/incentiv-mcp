@@ -196,6 +196,17 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
     requireTerminal();
     await (args[1] === "clear-bindings" ? clearX402Bindings : clearX402Archive)(service, args[3]); return;
   }
+  if (args.join(" ") === "agent-consent revoke") {
+    requireTerminal();
+    const review = await service.reviewAgentConsentRevocation();
+    console.error("Revocation spends native gas and invalidates all outstanding consents at this registry nonce. Existing connections remain permanent.");
+    console.error(JSON.stringify({ registry: review.registry, outstanding: review.outstanding, operation: review.record }, null, 2));
+    if (await textPrompt("Type REVOKE to authorize this registry operation: ") !== "REVOKE") throw new WalletError("policy_denied", "Revocation cancelled");
+    const administration = await secretPrompt("Existing wallet administration passphrase: ");
+    try { console.error(JSON.stringify(await service.revokeAgentConsent(review, administration), null, 2)); }
+    finally { administration.fill(0); }
+    return;
+  }
   if (args[0] === "migrate" && args.length <= 2) { console.error(JSON.stringify(await migrateWallet(service.store, Number(args[1] ?? 1)))); return; }
   const configure = args.join(" ") === "policy configure";
   const approve = args[0] === "approve" && args.length === 2;
@@ -289,6 +300,8 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
   if (configure) {
     limits = await policyPrompt();
     console.error(JSON.stringify(limits, null, 2));
+    const outstanding = await service.agentConsentsRemovedBy(limits);
+    if (outstanding.length) console.error(`Outstanding consent for ${outstanding.join(", ")} may remain usable until it expires or you run wallet agent-consent revoke.`);
   }
   if (await textPrompt("Type APPROVE to authorize the displayed policy/operation or encrypted backup: ") !== "APPROVE") throw new WalletError("policy_denied", "Action cancelled");
   const administration = review.wallet.policy.configured ? await secretPrompt("Existing wallet administration passphrase: ") : await confirmedSecret("Choose administration passphrase (at least 12 bytes): ");

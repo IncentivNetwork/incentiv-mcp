@@ -15,7 +15,7 @@ This flow needs a deployed agent account.
 
 The consent lasts 24 hours, never past the local policy's expiry, and ends earlier if this agent's registry nonce changes. A policy that expires within 15 minutes signs nothing. The consent names one parent, and the registry accepts it only in a `link` sent by that parent or signed by it, so the URL gives nobody else a way to link this agent. A parent missing from local policy, an expired policy or a disabled wallet signs nothing.
 
-A signed consent cannot be withdrawn from MCP. Removing the parent from policy, disabling the wallet or renewing the policy stops new signatures but leaves an issued URL usable until its `agent_deadline`. Treat the URL like an approval and share it only with that parent's owner. A connection that goes through cannot be undone.
+Removing the parent from policy, disabling the wallet or renewing the policy does not invalidate an already issued URL. It remains usable until its `agent_deadline` or an on-chain registry nonce change. See the terminal revocation command below. Treat the URL like an approval and share it only with that parent's owner. A connection that goes through cannot be undone.
 
 Any `link` changes this agent's registry nonce and voids its outstanding consents. So `sign_agent_link` refuses with `operation_pending` while a `link_agent` request (or an `unlink_agent` request recorded by an earlier build) may still land, and names the request. A request that is signed but was never sent is cleared by retrying it with the same `request_id`, or with `wallet operation resolve <request_id> --replace` once its deadline has passed. A request that has not been sent yet, such as one awaiting local approval, does not block signing, but the result names it in `warning`. An expired local policy is refused before any registry read.
 
@@ -64,6 +64,15 @@ The manifest pins the proxy and implementation bytecode, implementation slot and
 ## Expiry and cancellation
 
 Registry consent nonces are separate from EntryPoint nonces. Every link increments both participants' registry nonces, including a parent's other-agent changes. Obtain approvals one at a time. A stale or invalid parent approval requires signing again in Portal. If consent goes bad while a request awaits local approval, the next `link_agent` retry returns the error and closes that request as `failed`; `wallet approve` returns the same error but leaves the request pending. Use a fresh approval with a new request UUID. A temporary RPC failure closes nothing, so the same request can be retried. It may show `approval_required` with `last_error: registry_rpc_unavailable` or `rpc_unavailable`; terminal approval is only needed if `reasons` lists a policy exception. A request ID that already holds an approval must be retried rather than replaced, and one approval allows at most eight request IDs.
+
+To withdraw all agent-signed consents at the current registry nonce, run
+`incentiv-mcp wallet agent-consent revoke` in your local terminal. Review the
+tracked parents, registry nonce, and native gas cost, then authorize with your
+administration passphrase. The wallet may still revoke after policy expiry while
+it remains enabled. Older consents can be revoked even if they were issued
+before the wallet started tracking them. Check `get_agent_operation` for
+confirmation. A parent can still submit its consent first while revocation is
+pending, and completed connections remain permanent.
 
 If an operation succeeds on-chain but its registry event can't be found, it settles as `confirmed` with `registry_error: registry_event_missing`; check `get_agent_registry_status` before relying on it. A failed on-chain execution consumes the user-operation nonce and gas but does not consume registry consent. If abandoning the approval, use Portal's **Cancel outstanding approvals**, which sends `invalidateNonce()` from the parent and invalidates all its pending approvals. Clearing JSON or cancelling a local request does not revoke on-chain consent.
 
