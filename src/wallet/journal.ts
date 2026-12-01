@@ -73,9 +73,11 @@ const recordSchema = z.strictObject({
   // A signed token-paid replacement the bundler kept refusing, kept after a native replacement was reviewed over it:
   // it may still land, so its hash is still checked and its reservation is still held.
   priorReplacement: replacementSchema.refine(replacement => replacement.signed && replacement.gasToken !== undefined, "A prior replacement is a signed token-paid one").optional(),
+  // Newest first. Keep the legacy token-paid candidate separately to preserve old journal records.
+  priorNativeReplacements: z.array(replacementSchema.refine(replacement => replacement.signed && replacement.gasToken === undefined, "A prior native replacement is signed and uses native gas")).optional(),
 });
 /** Every signed replacement of an operation; any of them, or the original, may take its nonce. */
-export const signedReplacements = (r: OperationRecord) => [...(r.replacement?.signed ? [r.replacement] : []), ...(r.priorReplacement ? [r.priorReplacement] : [])];
+export const signedReplacements = (r: OperationRecord) => [...(r.replacement?.signed ? [r.replacement] : []), ...(r.priorNativeReplacements ?? []), ...(r.priorReplacement ? [r.priorReplacement] : [])];
 export type OperationRecord = z.infer<typeof recordSchema>;
 /**
  * x402 only: an unpaid POST, journaled under its request ID before it is sent. The digest binds any seller-side
@@ -86,7 +88,7 @@ export type Probe = z.infer<typeof probeSchema>;
 /** x402 only: what is left of an ended payment once its record is archived, so its request ID stays bound and its hashes findable. */
 export const archivedSchema = z.strictObject({
   requestId: z.string().uuid(), request: hash, status: z.enum(statuses), lastError: z.string().max(64).optional(),
-  userOpHash: hash.optional(), replacementUserOpHash: hash.optional(), priorReplacementUserOpHash: hash.optional(),
+  userOpHash: hash.optional(), replacementUserOpHash: hash.optional(), priorReplacementUserOpHash: hash.optional(), priorNativeReplacementHashes: z.array(hash).optional(),
   transactionHash: hash.optional(), at: z.number().int(),
 });
 export const journalSchema = z.strictObject({

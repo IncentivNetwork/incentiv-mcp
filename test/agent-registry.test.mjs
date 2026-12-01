@@ -14,7 +14,7 @@ import { approveCapabilities, reviewCapabilities } from "../src/wallet/capabilit
 import { limitsSchema, policyViolations } from "../src/wallet/policy.ts";
 import { isTransportFailure, replacementFees, WalletChain } from "../src/wallet/chain.ts";
 import { Ctx } from "../src/context.ts";
-import { buildUserOpUnsigned, computeUserOpHash, encodeExecuteBatch, userOpToJson } from "../src/userop.ts";
+import { buildUserOpUnsigned, computeUserOpHash, encodeExecuteBatch, userOpFromJson, userOpToJson } from "../src/userop.ts";
 import { args as transfer, fixture, limits, password, unsigned } from "../scripts/wallet-pipeline-fixture.mjs";
 import { join } from "node:path";
 import { previousImplementationConfig } from "../src/account-upgrade.ts";
@@ -1433,7 +1433,7 @@ test("a token-paid replacement the bundler keeps refusing can be replaced once m
     assert.equal((await f.service.replace(id, password, digest(token))).status, "superseding");
     assert.equal((await f.service.resolve(id, password)).status, "superseding");
     await assert.rejects(f.service.send("link_agent", { ...args, request_id: randomUUID() }), { code: "operation_pending" });
-    // Only native gas may follow it, once.
+    // Only a native-gas candidate may follow a signed replacement.
     await assert.rejects(f.service.reviewReplacement(id), e => e.code === "operation_pending" && /--native-gas/.test(e.message));
     f.chain.buildReplacement = (wallet, original, state, gasToken) => {
       assert.equal(gasToken, "native");
@@ -1457,7 +1457,6 @@ test("a token-paid replacement the bundler keeps refusing can be replaced once m
     assert.equal(sent.status, "superseding"); assert.equal(sent.prior_replacement_user_op_hash, token.replacement.userOpHash);
     // Every signed operation keeps its reservation until a receipt shows which one won.
     await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "273", native: native.replacement.maxGasCost }));
-    await assert.rejects(f.service.reviewReplacement(id, true), { code: "operation_pending" });
     const landed = { prior: token.replacement.userOpHash, native: native.replacement.userOpHash, original: token.userOpHash }[winner];
     f.chain.receipt = async r => {
       if (r.userOpHash === landed) return { success: true, actualGasCost: 400n, transactionHash: `0x${"77".repeat(32)}` };
@@ -1539,23 +1538,44 @@ test("the replacement builder prices above every signed operation and ignores an
   assert.equal(built.op.maxPriorityFeePerGas, 16n);
 });
 
-test("only a token-paid replacement can be followed by a native one", async t => {
+test("a native replacement can be fee-bumped without losing earlier signed candidates", async t => {
   const f = await tokenRegistryFixture(t), id = randomUUID(), balances = f.chain.balances;
-  await f.service.send("link_agent", { request_id: id, approval: f.approval, gas_token: "USDC" });
+  const args = { request_id: id, approval: f.approval, gas_token: "USDC" };
+  await f.service.send("link_agent", args);
   f.chain.balances = async (...a) => ({ ...await balances(...a), native: "1000000" });
-  f.chain.buildReplacement = (wallet, _original, state) => {
+  let fee = 2n;
+  f.chain.buildReplacement = (wallet, _original, state, gasToken) => {
+    assert.equal(gasToken, "native");
     const built = unsigned(wallet, { to: wallet.account, amount: "0" }, state);
-    built.op.maxFeePerGas = 2n; built.op.maxPriorityFeePerGas = 2n;
+    built.op.maxFeePerGas = fee; built.op.maxPriorityFeePerGas = fee++;
     built.userOpHash = computeUserOpHash(built.op, MAINNET.identity.entryPoint.address, 24101);
     return built;
   };
-  const native = (await f.service.reviewReplacement(id, true)).records[0];
-  assert.equal(native.replacement.gasToken, undefined);
-  assert.equal((await f.service.replace(id, password, digest(native))).status, "superseding");
-  // A signed native replacement leaves nothing a second native one could fix, so no follower is offered.
-  await assert.rejects(f.service.reviewReplacement(id, true), e => e.code === "operation_pending" && !/--native-gas/.test(e.message));
-  const [record] = await f.store.session(async s => (await Journal.open(s)).data.records);
-  assert.equal(record.priorReplacement, undefined);
+  const attempts = [];
+  f.chain.relay = async (op, beforeRelay) => {
+    await beforeRelay?.();
+    attempts.push(op.maxFeePerGas);
+    if (BigInt(op.maxFeePerGas) === 2n) throw new Error("Bundler base fee is higher than the signed fee");
+    return computeUserOpHash(userOpFromJson(op), MAINNET.identity.entryPoint.address, 24101);
+  };
+  const first = (await f.service.reviewReplacement(id, true)).records[0];
+  assert.equal((await f.service.replace(id, password, digest(first))).status, "superseding");
+  await assert.rejects(f.service.send("link_agent", { ...args, request_id: randomUUID() }), { code: "operation_pending" });
+  const second = (await f.service.reviewReplacement(id, true)).records[0];
+  assert.equal(second.priorNativeReplacements[0].userOpHash, first.replacement.userOpHash);
+  assert.equal((await f.service.operation(first.replacement.userOpHash)).request_id, id);
+  await f.service.resolve(id, password);
+  const [reviewed] = (await f.service.review(id)).records;
+  await f.service.replace(id, password, digest(reviewed));
+  assert.deepEqual(attempts.map(BigInt), [2n, 2n, 3n]);
+
+  // An earlier candidate can still win even after a later fee bump was sent.
+  f.chain.receipt = async r => r.userOpHash === first.replacement.userOpHash
+    ? { success: true, actualGasCost: 400n, transactionHash: `0x${"77".repeat(32)}` }
+    : undefined;
+  const settled = await f.service.operation(first.replacement.userOpHash);
+  assert.equal(settled.status, "superseded");
+  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { native: "400" }));
 });
 
 test("a Portal approval lasting past 24 hours or the local policy's expiry is refused before signing", async () => {

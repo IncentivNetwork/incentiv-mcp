@@ -277,9 +277,10 @@ receipt resolves the nonce. When the bundler no longer reports a receipt, the
 wallet searches the EntryPoint's events from the block the operation was signed at
 once its nonce has been used. Disabling prevents either from being rebroadcast by this wallet; an x402 payment the seller holds can still be submitted by its facilitator until it is cancelled or expires.
 A signed token-paid replacement can become unsendable when the paymaster's terms
-move, since the bundler then refuses the same bytes. It can be replaced once more
-with `--native-gas`. The token-paid one is kept and may still win, so its hash is
-still checked and all three reservations remain until a verified receipt.
+move, since the bundler then refuses the same bytes. Use `--native-gas` to review
+a replacement. If a signed native replacement also becomes unrelayable, review
+another native fee bump at the same nonce. Every signed candidate may still win,
+so the wallet checks each hash and keeps the reservations until a verified receipt.
 
 Backup refuses while any operation owns a nonce. The portable bundle encrypts
 the envelope, wrapping key and complete authenticated journal using scrypt

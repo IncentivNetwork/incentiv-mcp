@@ -185,7 +185,7 @@ export class WalletService {
     delete r.searchedBlock;
     delete r.discoveredBlock;
     delete r.retryLogs;
-    for (const replacement of [r.replacement, r.priorReplacement]) if (replacement) { delete replacement.searchedBlock; delete replacement.discoveredBlock; delete replacement.retryLogs; }
+    for (const replacement of signedReplacements(r)) { delete replacement.searchedBlock; delete replacement.discoveredBlock; delete replacement.retryLogs; }
     const confirmed = r.status === "confirmed";
     r.lastError = confirmed ? "x402_confirmation_rolled_back" : "x402_settlement_rolled_back";
     const status = signedReplacements(r).length ? "superseding" : confirmed ? "submitted" : "submission_unknown";
@@ -999,9 +999,9 @@ export class WalletService {
       const journal = await Journal.open(s); await this.reconcile(journal);
       const key = id.toLowerCase();
       const r = journal.data.records.find(r => r.requestId === key || r.userOpHash === key ||
-        r.replacement?.userOpHash === key || r.priorReplacement?.userOpHash === key);
+        r.replacement?.userOpHash === key || signedReplacements(r).some(candidate => candidate.userOpHash === key));
       const archived = r ? undefined : journal.data.archived?.find(a => a.requestId === key || a.userOpHash === key ||
-        a.replacementUserOpHash === key || a.priorReplacementUserOpHash === key);
+        a.replacementUserOpHash === key || a.priorReplacementUserOpHash === key || a.priorNativeReplacementHashes?.includes(key));
       if (archived) return archivedResult(archived);
       if (!r) throw new WalletError("operation_not_found", "No journaled operation matches this ID or hash");
       // An x402 payment is shown as pay_x402_resource shows it, in USDC rather than atomic units.
@@ -1132,22 +1132,24 @@ export class WalletService {
       await this.enabled(s);
       const journal = await Journal.open(s); await this.reconcile(journal);
       const r = journal.data.records.find(r => r.requestId === id);
-      // A signed token-paid replacement can become unsendable: the bundler refuses the same bytes once the paymaster's
-      // terms move. It may still land, so it is kept, but a native replacement may be reviewed over it, once.
-      const overToken = !!r?.replacement?.signed && r.replacement.gasToken !== undefined && !r.priorReplacement;
       const archived = r ? undefined : journal.data.archived?.find(a => a.requestId === id);
       if (archived) throw new WalletError("operation_pending", `Request ${id} already ended as ${archived.status} and is archived; it holds no nonce, so there is nothing to replace`);
-      if (!r || !ownsNonce(r.status) || (r.replacement?.signed && !(overToken && nativeGas))) throw new WalletError("operation_pending", `Replacement requires an unresolved original operation without a signed replacement${overToken ? `; a signed replacement that pays gas in a token can be replaced once more with wallet operation resolve ${id} --replace --native-gas` : ""}`);
-      if (r.priorReplacement && !nativeGas) throw new WalletError("operation_pending", `Request ${id} already has a signed token-paid replacement, so only a native one can follow it: run wallet operation resolve ${id} --replace --native-gas`);
+      if (!r || !ownsNonce(r.status)) throw new WalletError("operation_pending", "Replacement requires an unresolved original operation");
+      const gasToken = nativeGas ? "native" : r.intent.gasToken;
+      if (gasToken !== "native" && signedReplacements(r).length) throw new WalletError("operation_pending", `Request ${id} already has a signed replacement. To review another replacement, run wallet operation resolve ${id} --replace --native-gas`);
       // For an x402 payment this cancels it: any operation on its nonce lane makes the payment unusable (SPEC 6).
       const state = await this.chain.stateFor(s.envelope, r).catch((error: unknown) => { throw rpcOutage(error); });
-      // Native gas clears the nonce when the token balance or paymaster cannot.
-      const gasToken = nativeGas ? "native" : r.intent.gasToken;
       const built = await this.replacementStep(r.requestId, gasToken, () => this.chain.buildReplacement(s.envelope, r, state, gasToken));
       const wire = userOpToJson(built.op);
       const validated = validateOperation(this.ctx.config, s.envelope, this.replacementIntent(s, gasToken), wire, { nonce: BigInt(r.nonce!), deployed: state.deployed, hash: built.userOpHash });
       await this.replacementStep(r.requestId, gasToken, () => this.chain.simulate(validated));
-      if (overToken) r.priorReplacement = r.replacement;
+      if (validated.hash === r.userOpHash || signedReplacements(r).some(candidate => candidate.userOpHash === validated.hash)) {
+        throw new WalletError("validation_failed", "Replacement must use a new operation hash");
+      }
+      if (r.replacement?.signed) {
+        if (r.replacement.gasToken === undefined) r.priorNativeReplacements = [r.replacement, ...(r.priorNativeReplacements ?? [])];
+        else r.priorReplacement = r.replacement;
+      }
       r.replacement = { operation: wire, userOpHash: validated.hash, maxGasCost: validated.gasCost.toString(), ...(gasToken !== "native" ? { gasToken, gasCharge: validated.gasCharge.toString() } : {}), signed: false, expiresAt: Date.now() + 300_000 };
       r.sequence = ++journal.data.sequence; await journal.save();
       return { wallet: publicWallet(s.envelope), records: [structuredClone(r)] };
@@ -1188,7 +1190,7 @@ export class WalletService {
       if (replacement.expiresAt <= Date.now()) throw new WalletError("approval_required", "Replacement review expired before signing");
       replacement.operation.signature = await this.signRaw(s, validated.hash);
       replacement.signed = true; replacement.fromBlock = state.block.toString();
-      // Keep the original reservation, and an earlier replacement's, as well: any signed operation might win.
+      // Keep all signed candidates' reservations until the winning operation is known.
       addSpend(r.reservation, gasToken, validated.gasCharge);
       if (r.status === "superseding") { r.sequence = ++journal.data.sequence; await journal.save(); }
       else await journal.transition(r, "superseding");
@@ -1203,8 +1205,8 @@ export class WalletService {
   }
   private async submitReplacement(s: WalletSession, journal: Journal, r: OperationRecord) {
     await this.canSubmit(s);
-    // The latest signed replacement; while a native one reviewed over a token-paid one is unsigned, that earlier one.
-    const signed = r.replacement?.signed ? r.replacement : r.priorReplacement;
+    // A new unsigned review leaves the latest signed candidate available for retry.
+    const [signed] = signedReplacements(r);
     if (!signed || r.status !== "superseding") throw new WalletError("wallet_recovery_required", "Missing signed replacement");
     r.attempts++; r.sequence = ++journal.data.sequence; await journal.save();
     let refusal: { error: unknown } | undefined, landed = false;
@@ -1374,7 +1376,7 @@ function archivedResult(archived: z.infer<typeof archivedSchema>) {
   return {
     request_id: archived.requestId, intent: { kind: "x402_payment" }, status: archived.status,
     user_op_hash: archived.userOpHash, replacement_user_op_hash: archived.replacementUserOpHash,
-    prior_replacement_user_op_hash: archived.priorReplacementUserOpHash, transaction_hash: archived.transactionHash,
+    prior_replacement_user_op_hash: archived.priorReplacementUserOpHash, prior_native_replacement_hashes: archived.priorNativeReplacementHashes, transaction_hash: archived.transactionHash,
     last_error: archivedError(archived), archived: true,
   };
 }
@@ -1409,6 +1411,7 @@ async function compactX402(journal: Journal, now = Date.now()) {
       ...(r.userOpHash ? { userOpHash: r.userOpHash } : {}),
       ...(r.replacement?.signed ? { replacementUserOpHash: r.replacement.userOpHash } : {}),
       ...(r.priorReplacement ? { priorReplacementUserOpHash: r.priorReplacement.userOpHash } : {}),
+      ...(r.priorNativeReplacements ? { priorNativeReplacementHashes: r.priorNativeReplacements.map(candidate => candidate.userOpHash) } : {}),
       ...(r.transactionHash ? { transactionHash: r.transactionHash } : {}),
     });
     return false;
@@ -1543,5 +1546,5 @@ function result(r: OperationRecord) {
   return { request_id: r.requestId, intent, registry_error: registryError, ...(lapsed ? { next_action: LAPSED_REVIEW_ACTION } : eventMissing ? { next_action: "The operation succeeded on-chain but its registry event was not found. Check get_agent_registry_status before relying on this change." } : registryError ? { next_action: registryNextAction(r.intent.kind, registryError) } : interrupted ? { next_action: `${r.lastError === "registry_factory_not_allowed" ? "The Agent Registry does not currently allow this account's factory. Retry with the same request ID once it does, while the Portal approval is still valid" : r.lastError === "registry_parent_not_eligible" ? "The Agent Registry does not currently accept this Portal account as a parent. Retry with the same request ID once it does, while the Portal approval is still valid"
       : r.lastError === "registry_limit_reached" ? "This Portal account has reached its agent limit. Retry with the same request ID if the limit changes, while the Portal approval is still valid"
       : r.lastError === "operation_pending" ? "Check the pending operation with get_agent_operation and retry with the same request ID once it settles"
-      : r.lastError === "registry_approval_outlasts_policy" ? "The Portal approval lasts past the local wallet policy's expiry. Once the user renews the policy with incentiv-mcp setup, retry with the same request ID while the Portal approval is still valid" : "A temporary RPC failure interrupted this request. Retry with the same request ID"}${r.reasons?.length ? "." : "; terminal approval is not needed."}` } : {}), status: r.status, user_op_hash: r.userOpHash, replacement_user_op_hash: r.replacement?.userOpHash, prior_replacement_user_op_hash: r.priorReplacement?.userOpHash, transaction_hash: r.transactionHash, actual_native_gas_cost_wei: nativeGas, reasons: r.status === "approval_required" ? r.reasons : undefined, attempts: r.attempts, last_error: ["confirmed", "reverted", "superseded"].includes(r.status) ? undefined : r.lastError };
+      : r.lastError === "registry_approval_outlasts_policy" ? "The Portal approval lasts past the local wallet policy's expiry. Once the user renews the policy with incentiv-mcp setup, retry with the same request ID while the Portal approval is still valid" : "A temporary RPC failure interrupted this request. Retry with the same request ID"}${r.reasons?.length ? "." : "; terminal approval is not needed."}` } : {}), status: r.status, user_op_hash: r.userOpHash, replacement_user_op_hash: r.replacement?.userOpHash, prior_replacement_user_op_hash: r.priorReplacement?.userOpHash, prior_native_replacement_hashes: r.priorNativeReplacements?.map(candidate => candidate.userOpHash), transaction_hash: r.transactionHash, actual_native_gas_cost_wei: nativeGas, reasons: r.status === "approval_required" ? r.reasons : undefined, attempts: r.attempts, last_error: ["confirmed", "reverted", "superseded"].includes(r.status) ? undefined : r.lastError };
 }
