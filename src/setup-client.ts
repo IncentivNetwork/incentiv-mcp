@@ -19,7 +19,7 @@ const serverName = (profile: string) => profile === "default" ? "incentiv-wallet
 export function connectionFor(profile: string, env = process.env, executable = process.execPath, entry = fileURLToPath(new URL("./index.js", import.meta.url))): Connection {
   walletProfile(profile);
   const environment: Record<string, string> = {};
-  for (const key of ["INCENTIV_NETWORK_CONFIG", "INCENTIV_RPC_URL", "INCENTIV_BUNDLER_URL", "INCENTIV_EXPLORER_API_URL", "INCENTIV_EXPLORER_URL"]) {
+  for (const key of ["INCENTIV_NETWORK_CONFIG", "INCENTIV_RPC_URL", "INCENTIV_BUNDLER_URL", "INCENTIV_EXPLORER_API_URL", "INCENTIV_EXPLORER_URL", "INCENTIV_PORTAL_URL"]) {
     if (env[key]) environment[key] = key === "INCENTIV_NETWORK_CONFIG" ? resolve(env[key]!) : env[key]!;
   }
   return { command: resolve(executable), args: ["--use-system-ca", resolve(entry), ...(profile === "default" ? [] : ["--wallet-profile", profile])], env: environment };

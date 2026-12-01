@@ -133,17 +133,20 @@ test("app connection cancellation, repeat runs, malformed files and missing Code
 
 test("manual app setup replaces endpoint URLs with placeholders", async () => {
   const secret = "https://rpc.example.test/endpoint-canary?key=secret";
-  const connection = connectionFor("default", { INCENTIV_RPC_URL: secret });
+  const portal = "https://portal-canary.incentiv.io/connect?key=portal-canary";
+  const connection = connectionFor("default", { INCENTIV_RPC_URL: secret, INCENTIV_PORTAL_URL: portal });
   const messages = [];
   assert.equal(await connectClient("manual", "default", connection, async () => assert.fail("Unexpected prompt"), message => messages.push(message)), false);
   assert.match(messages.join("\n"), /<YOUR_INCENTIV_RPC_URL>/);
+  assert.match(messages.join("\n"), /<YOUR_INCENTIV_PORTAL_URL>/);
   assert.ok(!messages.join("\n").includes(secret));
+  assert.ok(!messages.join("\n").includes(portal));
 });
 
 test("automatic Codex setup keeps endpoint overrides in protected configuration", { skip: process.platform === "win32" }, async t => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "incentiv-codex-config-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const previous = { CODEX_HOME: process.env.CODEX_HOME, PATH: process.env.PATH, INCENTIV_RPC_URL: process.env.INCENTIV_RPC_URL, incentiv_rpc_url: process.env.incentiv_rpc_url, codex_home: process.env.codex_home };
+  const previous = { CODEX_HOME: process.env.CODEX_HOME, PATH: process.env.PATH, INCENTIV_RPC_URL: process.env.INCENTIV_RPC_URL, incentiv_rpc_url: process.env.incentiv_rpc_url, INCENTIV_PORTAL_URL: process.env.INCENTIV_PORTAL_URL, codex_home: process.env.codex_home };
   t.after(() => {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
@@ -158,7 +161,7 @@ test("automatic Codex setup keeps endpoint overrides in protected configuration"
 const fs = require("node:fs");
 const path = require("node:path");
 const args = process.argv.slice(2);
-if (process.env.INCENTIV_RPC_URL || process.env.incentiv_rpc_url) process.exit(2);
+if (process.env.INCENTIV_RPC_URL || process.env.incentiv_rpc_url || process.env.INCENTIV_PORTAL_URL) process.exit(2);
 if (args[1] === "list") console.log("[]");
 else {
   if (process.env.codex_home) process.exit(4);
@@ -172,15 +175,19 @@ else {
   const secret = "https://rpc.example.test/credential-canary?key=secret";
   process.env.INCENTIV_RPC_URL = secret;
   process.env.incentiv_rpc_url = secret;
+  const portal = "https://portal-canary.incentiv.io/connect?key=portal-canary";
+  process.env.INCENTIV_PORTAL_URL = portal;
   process.env.codex_home = root;
-  const connection = connectionFor("default", { INCENTIV_RPC_URL: secret });
+  const connection = connectionFor("default", { INCENTIV_RPC_URL: secret, INCENTIV_PORTAL_URL: portal });
   const messages = [];
   assert.equal(await connectClient("codex", "default", connection, async () => "y", message => messages.push(message)), true);
   assert.ok(!messages.join("\n").includes(secret));
-  assert.ok(!JSON.parse(await readFile(argv, "utf8")).some(value => value.includes(secret)));
+  assert.ok(!messages.join("\n").includes(portal));
+  assert.ok(!JSON.parse(await readFile(argv, "utf8")).some(value => value.includes(secret) || value.includes(portal)));
   const saved = await readFile(config, "utf8");
   assert.ok(saved.startsWith(original));
   assert.ok(saved.includes(`"INCENTIV_RPC_URL" = ${JSON.stringify(secret)}`));
+  assert.ok(saved.includes(`"INCENTIV_PORTAL_URL" = ${JSON.stringify(portal)}`));
   const backup = (await readdir(root)).find(file => file.endsWith(".bak"));
   assert.equal(await readFile(join(root, backup), "utf8"), original);
 });
