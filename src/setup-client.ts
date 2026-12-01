@@ -10,16 +10,22 @@ import { privateDirectory, writeNew, isMissing } from "./wallet/files.js";
 import { WalletError } from "./wallet/errors.js";
 import { walletProfile } from "./wallet-profile.js";
 import { yesNo, type Ask, type Tell } from "./setup-policy.js";
+import { FACILITATOR_ENV } from "./x402/discovery.js";
 
 export type SetupClient = "codex" | "claude" | "cursor" | "manual";
 export interface Connection { command: string; args: string[]; env: Record<string, string> }
 const execute = promisify(execFile);
 const serverName = (profile: string) => profile === "default" ? "incentiv-wallet" : `incentiv-wallet-${profile}`;
 
+const connectionEnvKeys = [
+  "INCENTIV_NETWORK_CONFIG", "INCENTIV_RPC_URL", "INCENTIV_BUNDLER_URL",
+  "INCENTIV_EXPLORER_API_URL", "INCENTIV_EXPLORER_URL", "INCENTIV_PORTAL_URL", FACILITATOR_ENV,
+];
+
 export function connectionFor(profile: string, env = process.env, executable = process.execPath, entry = fileURLToPath(new URL("./index.js", import.meta.url))): Connection {
   walletProfile(profile);
   const environment: Record<string, string> = {};
-  for (const key of ["INCENTIV_NETWORK_CONFIG", "INCENTIV_RPC_URL", "INCENTIV_BUNDLER_URL", "INCENTIV_EXPLORER_API_URL", "INCENTIV_EXPLORER_URL", "INCENTIV_PORTAL_URL"]) {
+  for (const key of connectionEnvKeys) {
     if (env[key]) environment[key] = key === "INCENTIV_NETWORK_CONFIG" ? resolve(env[key]!) : env[key]!;
   }
   return { command: resolve(executable), args: ["--use-system-ca", resolve(entry), ...(profile === "default" ? [] : ["--wallet-profile", profile])], env: environment };
@@ -84,7 +90,7 @@ function codexEnvironment(name: string, env: Connection["env"]): string {
 function codexOptions(connection: Connection, codexHome?: string) {
   const env = { ...process.env };
   // Windows treats environment names case-insensitively and may retain the caller's spelling.
-  const excluded = new Set(Object.keys(connection.env).map(key => key.toUpperCase()));
+  const excluded = new Set([...connectionEnvKeys, ...Object.keys(connection.env)].map(key => key.toUpperCase()));
   if (codexHome) excluded.add("CODEX_HOME");
   for (const key of Object.keys(env)) if (excluded.has(key.toUpperCase())) delete env[key];
   if (codexHome) env.CODEX_HOME = codexHome;
