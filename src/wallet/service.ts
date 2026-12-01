@@ -359,7 +359,8 @@ export class WalletService {
       }
       if (!existing && isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent);
       if (r?.status === "approval_required") {
-        if (TEMPORARY_ERRORS.includes(r.lastError ?? "")) delete r.lastError;
+        if (r.lastError === "policy_expired" || TEMPORARY_ERRORS.includes(r.lastError ?? "")) delete r.lastError;
+        if (r.approval && r.approval.policyDigest !== digest(s.envelope.policy)) delete r.approval;
         if (r.approval && r.approval.expiresAt <= Date.now()) { await journal.transition(r, "expired"); return result(r); }
         await journal.transition(r, "preparing");
       }
@@ -427,8 +428,9 @@ export class WalletService {
         await this.canSubmit(s, r);
         if (r.approval && r.approval.expiresAt <= Date.now()) throw new WalletError("approval_required", "Exact-operation approval expired before signing");
         if (r.deadline && r.deadline <= Math.floor(Date.now() / 1000) + MIN_SWAP_REMAINING_SECONDS) throw new WalletError("validation_failed", "Operation deadline is too close");
-        r.operation!.signature = await this.signRaw(s, validated.hash);
+        const signature = await this.signRaw(s, validated.hash);
         await this.canSubmit(s, r);
+        r.operation!.signature = signature;
         // The receipt search starts here if the bundler cannot report this operation.
         r.fromBlock = fresh.block.toString();
         await journal.transition(r, "signed"); // fsync completes before any submission.
@@ -438,6 +440,11 @@ export class WalletService {
         // Without an approval the operation may have been rebuilt, so earlier reasons may not describe it; a retry evaluates it again.
         // A draft is dropped: a retry of its request ID is evaluated afresh.
         if (!journal.saved(r)) { /* nothing journaled */ }
+        else if (r.status === "preparing" && (failure instanceof SpendPolicyExpiredError || failure?.code === "policy_expired")) {
+          delete r.approval;
+          r.lastError = "policy_expired";
+          await journal.transition(r, "approval_required");
+        }
         else if (r.status === "preparing" && TEMPORARY_ERRORS.includes(failure?.code ?? "")) { r.lastError = failure!.code; if (!r.approval) delete r.reasons; await journal.transition(r, "approval_required"); }
         else if (r.status === "preparing") { r.lastError = failure?.code ?? "validation_failed"; await journal.transition(r, "failed"); }
         if (failure) throw failure;
@@ -557,21 +564,28 @@ export class WalletService {
       if (blocked) return linkRefusal(status, blocked);
       // The registry checks a signature through the agent account's ERC-1271, so an undeployed agent cannot consent this way.
       if (!consent) return { ...status, link_blocked: "registry_agent_not_deployed", next_action: "This agent is not deployed yet, so it cannot sign link consent. Call prepare_agent_link and use the Portal approval flow with link_agent instead." };
-      await this.canSubmit(s);
-      const signature = await this.signRaw(s, consent.digest);
-      await this.chain.verifyAgentLinkSignature(s.envelope, consent.digest, signature, consent.block);
-      // As for operations, the wallet must still be enabled and owned once the signature exists.
-      await this.canSubmit(s);
-      const registry = registryCapability(this.ctx.config).proxy.address.toLowerCase();
-      const nonce = consent.nonce.toString(), deadline = consent.deadline.toString();
-      const outstanding = (journal.data.agentConsents ?? []).filter(issued =>
-        BigInt(issued.deadline) > BigInt(Math.floor(Date.now() / 1000)) &&
-        (issued.registry !== registry || BigInt(issued.nonce) >= consent.nonce) && issued.digest !== consent.digest);
-      if (outstanding.length >= 256) throw new WalletError("policy_denied", "Too many outstanding registry consents; review revocation in your local terminal");
-      journal.data.agentConsents = [...outstanding, { registry, parent: requested.toLowerCase(), nonce, deadline, digest: consent.digest }];
-      journal.data.sequence++; await journal.save();
-      await this.canSubmit(s);
-      assertSpendPolicyLive(limits);
+      let signature: Hex;
+      try {
+        await this.canSubmit(s);
+        assertSpendPolicyLive(limits);
+        signature = await this.signRaw(s, consent.digest);
+        await this.chain.verifyAgentLinkSignature(s.envelope, consent.digest, signature, consent.block);
+        await this.canSubmit(s);
+        assertSpendPolicyLive(limits);
+        const registry = registryCapability(this.ctx.config).proxy.address.toLowerCase();
+        const nonce = consent.nonce.toString(), deadline = consent.deadline.toString();
+        const outstanding = (journal.data.agentConsents ?? []).filter(issued =>
+          BigInt(issued.deadline) > BigInt(Math.floor(Date.now() / 1000)) &&
+          (issued.registry !== registry || BigInt(issued.nonce) >= consent.nonce) && issued.digest !== consent.digest);
+        if (outstanding.length >= 256) throw new WalletError("policy_denied", "Too many outstanding registry consents; review revocation in your local terminal");
+        journal.data.agentConsents = [...outstanding, { registry, parent: requested.toLowerCase(), nonce, deadline, digest: consent.digest }];
+        journal.data.sequence++; await journal.save();
+        await this.canSubmit(s);
+        assertSpendPolicyLive(limits);
+      } catch (error) {
+        if (error instanceof SpendPolicyExpiredError) return linkRefusal(status, [error.code, error.detail]);
+        throw error;
+      }
       url.searchParams.set("parent", requested);
       url.searchParams.set("agent_nonce", consent.nonce.toString());
       url.searchParams.set("agent_deadline", consent.deadline.toString());
@@ -1602,6 +1616,8 @@ function neverSent(error: unknown) {
   return error instanceof WalletError || sentNothing(error) || NEVER_SENT_CODES.includes((error as { code?: string } | undefined)?.code ?? "");
 }
 
+class SpendPolicyExpiredError extends WalletError {}
+
 /** Expiry stops original wallet spends. Terminal same-nonce cancellation remains available. */
 function assertSpendPolicyLive(limits: Limits, record?: OperationRecord, now = Date.now()) {
   if (limits.expiresAt === undefined || now < limits.expiresAt) return;
@@ -1609,7 +1625,7 @@ function assertSpendPolicyLive(limits: Limits, record?: OperationRecord, now = D
     ? ` A signed operation still holds its nonce. Check its status or review a replacement with wallet operation resolve ${record.requestId} --replace.`
     : "";
   const code = record && isRegistryIntent(record.intent) ? "policy_denied" : "policy_expired";
-  throw new WalletError(code, `Local wallet policy has expired. Renew it with incentiv-mcp setup in your local terminal.${recovery}`);
+  throw new SpendPolicyExpiredError(code, `Local wallet policy has expired. Renew it with incentiv-mcp setup in your local terminal.${recovery}`);
 }
 
 /** Policy expiry is checked again at the last moment before a payment is signed or first leaves this computer. */

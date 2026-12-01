@@ -289,6 +289,29 @@ test("bad consent closes an existing link record on retry", async t => {
   assert.equal((await f.service.operation(crashed)).status, "failed");
 });
 
+test("expiry during a saved registry review leaves the same request retryable after renewal", async t => {
+  const f = await registryFixture(t, false);
+  const request = { request_id: randomUUID(), approval: f.approval };
+  const now = Date.now();
+  let clock = now;
+  t.mock.method(Date, "now", () => clock);
+  const expiresAt = now + 60_000;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...s.envelope.policy.limits, expiresAt } }));
+  assert.equal((await f.service.send("link_agent", request)).status, "approval_required");
+
+  const simulate = f.chain.simulate;
+  f.chain.simulate = async (...args) => { await simulate(...args); clock = expiresAt; };
+  await assert.rejects(f.service.send("link_agent", request), { code: "policy_denied" });
+  assert.equal((await f.service.operation(request.request_id)).status, "approval_required");
+
+  f.chain.simulate = simulate;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...s.envelope.policy.limits, expiresAt: now + 120_000 } }));
+  const renewed = await f.service.send("link_agent", request);
+  assert.equal(renewed.status, "approval_required");
+  assert.equal(renewed.last_error, undefined);
+  assert.equal(f.submissions.length, 0);
+});
+
 test("an expired terminal approval still expires its link record", async t => {
   const f = await registryFixture(t, false), id = randomUUID(), args = { request_id: id, approval: f.approval }, now = Date.now();
   assert.equal((await f.service.send("link_agent", args)).status, "approval_required");
@@ -1011,6 +1034,18 @@ test("a release with candidate signing disabled refuses to sign link consent bef
   f.chain.registryStatus = async () => assert.fail("a release that cannot sign needs no registry read");
   const prepared = await service.prepareAgentLink();
   assert.equal(prepared.link_blocked, "wallet_release_unreviewed"); assert.equal(prepared.portal_url, undefined);
+});
+
+test("sign_agent_link withholds a consent if policy expires during signature verification", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const expiresAt = now + 60 * 60 * 1000;
+  const f = await signedLinkFixture(t, true, {}, { expiresAt });
+  f.chain.verifyAgentLinkSignature = async () => { now = expiresAt; };
+  const result = await f.service.signAgentLink(parent);
+  assert.equal(result.link_blocked, "policy_expired");
+  assert.equal(result.portal_url, undefined);
+  assert.equal(result.agent_signed, undefined);
 });
 
 test("sign_agent_link signs nothing for a parent that local policy or the registry refuses", async t => {

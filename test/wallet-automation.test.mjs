@@ -104,7 +104,34 @@ test("expiry caps approvals and blocks an approved transfer while it is being pr
 
   await assert.rejects(f.service.send("transfer", request), { code: "policy_expired" });
   assert.equal(f.submissions.length, 0);
-  assert.equal((await f.service.review(id)).records[0].operation.signature, "0x");
+  const [interrupted] = (await f.service.review(id)).records;
+  assert.equal(interrupted.status, "approval_required");
+  assert.equal(interrupted.operation.signature, "0x");
+  assert.equal(interrupted.approval, undefined);
+
+  f.chain.simulate = async () => {};
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt: now + 60_000 } }));
+  assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+  const [renewed] = (await f.service.review(id)).records;
+  await f.service.approve(id, password, digest(renewed));
+  assert.equal((await f.service.send("transfer", request)).status, "submitted");
+  assert.equal(f.submissions.length, 1);
+});
+
+test("policy renewal lets a pending request seek a fresh review after its capped approval expired", async t => {
+  const f = await fixture(t), id = randomUUID();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const expiresAt = now + 60_000;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt } }));
+  const request = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  await f.service.send("transfer", request);
+  await f.service.approve(id, password, digest((await f.service.review(id)).records[0]));
+  now = expiresAt;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt: now + 60_000 } }));
+  assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+  assert.equal((await f.service.review(id)).records[0].approval, undefined);
+  assert.equal(f.submissions.length, 0);
 });
 
 test("expiry before original relay retains signed evidence and permits reviewed cancellation", async t => {
