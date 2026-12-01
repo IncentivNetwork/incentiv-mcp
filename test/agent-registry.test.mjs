@@ -1833,6 +1833,23 @@ test("agent consent is recorded without the signature and revocation needs termi
   assert.equal((await f.service.signAgentLink(parent)).link_blocked, "policy_expired");
 });
 
+test("consent at an earlier registry nonce stays in the review after a rollback", async t => {
+  const f = await signedLinkFixture(t), state = f.chain.state, consent = f.chain.agentLinkConsent;
+  f.chain.state = async () => ({ ...await state(), deployed: true });
+  let nonce = 4n;
+  f.chain.registryConsentNonce = async () => nonce;
+  f.chain.agentLinkConsent = async (...args) => {
+    const result = await consent(...args);
+    return { ...result, consent: { ...result.consent, nonce, digest: nonce === 4n ? digestToSign : digest("new consent") } };
+  };
+  assert.equal((await f.service.signAgentLink(parent)).agent_signed, true);
+  nonce = 5n;
+  assert.equal((await f.service.signAgentLink(parent)).agent_signed, true);
+  nonce = 4n;
+  const { outstanding } = await f.service.reviewAgentConsentRevocation();
+  assert.deepEqual(outstanding.map(item => item.digest), [digestToSign]);
+});
+
 test("registry revocation verifies the voided nonce, registry, and agent in the receipt", () => {
   const revocation = intentSchema.parse({ intentSchemaVersion: 1, kind: "revoke_agent_consent", token: "native",
     amount: "0", gasToken: "native", slippageBps: 0, feeTier: 3000, registryNonce: "4" });

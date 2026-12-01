@@ -575,9 +575,9 @@ export class WalletService {
         const registry = registryCapability(this.ctx.config).proxy.address.toLowerCase();
         const nonce = consent.nonce.toString(), deadline = consent.deadline.toString();
         const outstanding = (journal.data.agentConsents ?? []).filter(issued =>
-          BigInt(issued.deadline) > BigInt(Math.floor(Date.now() / 1000)) &&
-          (issued.registry !== registry || BigInt(issued.nonce) >= consent.nonce) && issued.digest !== consent.digest);
-        if (outstanding.length >= 256) throw new WalletError("policy_denied", "Too many outstanding registry consents; review revocation in your local terminal");
+          BigInt(issued.deadline) > BigInt(Math.floor(Date.now() / 1000)) && issued.digest !== consent.digest);
+        // A registry nonce can roll back. Keep consent metadata through the signed deadline.
+        if (outstanding.length >= 256) throw new WalletError("policy_denied", "The wallet has 256 unexpired registry consents recorded. Wait for a recorded consent to expire before signing another");
         journal.data.agentConsents = [...outstanding, { registry, parent: requested.toLowerCase(), nonce, deadline, digest: consent.digest }];
         journal.data.sequence++; await journal.save();
         await this.canSubmit(s);
