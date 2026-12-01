@@ -599,7 +599,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const [pricing, fees, discovery] = await Promise.all([
         getPaymasterConfig(ctx).then(async pmCfg => ({ pmCfg, requiredUsdc: await requiredPaymentUsdc(ctx, pmCfg, sample) }))
           .catch(error => { if (!isTransportFailure(error)) throw error; return undefined; }),
-        getFees(ctx),
+        getFees(ctx).catch(error => { if (!isTransportFailure(error)) throw error; return undefined; }),
         ctx.indexer.listAssetSample(maxAdditionalTokens).catch(() => undefined),
       ]);
       const addresses = new Map<string, Address>();
@@ -611,14 +611,20 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         if (typeof address === "string" && isAddress(address) && !/^0x0{40}$/i.test(address)) addresses.set(address.toLowerCase(), address);
         if (addresses.size >= maxAdditionalTokens + 2) break;
       }
-      const options: Record<string, unknown>[] = [
-        {
+      const readBalance = (token: TokenInfo) => account ? tokenBalance(ctx, token, account).catch(() => undefined) : undefined;
+      const options: Record<string, unknown>[] = [];
+      if (fees) {
+        const cost = (sample.callGasLimit + sample.verificationGasLimit + sample.preVerificationGas) * fees.maxFeePerGas;
+        const balance = await readBalance(ctx.nativeToken());
+        options.push({
           token: cfg.identity.nativeSymbol,
           method: "native (no paymaster)",
-          estimated_cost: `${formatUnits((sample.callGasLimit + sample.verificationGasLimit + sample.preVerificationGas) * fees.maxFeePerGas, 18)} ${cfg.identity.nativeSymbol} (max)`,
-          balance: account ? formatUnits(await ctx.client.getBalance({ address: account }), 18) : undefined,
-        },
-      ];
+          estimated_cost: `${formatUnits(cost, 18)} ${cfg.identity.nativeSymbol} (max)`,
+          balance: balance !== undefined ? formatUnits(balance, 18) : undefined,
+          balance_available: account ? balance !== undefined : undefined,
+          sufficient: balance !== undefined ? balance >= cost : undefined,
+        });
+      }
       const temporarilyUnavailable: Address[] = [];
       const candidates = [...addresses.values()];
       for (let start = 0; pricing && start < candidates.length; start += 4) {
@@ -626,7 +632,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           try {
             const t = await ctx.resolveToken(address, { loadExplorer: false });
             const amount = await computeGasTokenAmount(ctx, pricing.pmCfg, t, pricing.requiredUsdc);
-            const balance = account ? await tokenBalance(ctx, t, account) : undefined;
+            const balance = await readBalance(t);
             const report = screening.report();
             return report.output({
               token: displaySymbol(t, report, "token"),
@@ -634,6 +640,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
               method: "Unified Token Paymaster",
               estimated_cost: `${formatUnits(amount, t.decimals)} ${displaySymbol(t, report, "estimated_cost")}`,
               balance: balance !== undefined ? formatUnits(balance, t.decimals) : undefined,
+              balance_available: account ? balance !== undefined : undefined,
               sufficient: balance !== undefined ? balance >= amount : undefined,
             });
           } catch (error) {
@@ -646,6 +653,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       return ok({
         account,
         discovery_available: discovery !== undefined,
+        native_pricing_available: fees !== undefined,
         token_pricing_available: pricing !== undefined,
         temporarily_unavailable: temporarilyUnavailable,
         note: "Estimates assume a typical single-transfer user operation. Pass gas_token to send_transfer, send_swap or link_agent to use one.",

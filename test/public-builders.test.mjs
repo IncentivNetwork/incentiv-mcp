@@ -64,6 +64,8 @@ test("gas options survive explorer errors and bound optional token discovery", a
   const optional = Array.from({ length: 100 }, (_, i) => ({ contract: `0x${(1000 + i).toString(16).padStart(40, "0")}` }));
   const checked = [];
   let explorerDown = true, poolDown = false, pricingDown = false;
+  let feeDown = false, nativeBalanceDown = false, usdcBalanceDown = false;
+  const outage = () => new HttpRequestError({ url: "https://rpc.example.test", status: 503 });
   let explorerRequests = 0, cancelled = false;
   t.mock.method(globalThis, "fetch", async url => {
     explorerRequests++;
@@ -79,7 +81,14 @@ test("gas options survive explorer errors and bound optional token discovery", a
     return Response.json({ items, next_page_params: { page: 2 } });
   });
   ctx.client = {
-    getBlock: async () => ({ baseFeePerGas: 1n }),
+    getBlock: async () => {
+      if (feeDown) throw outage();
+      return { baseFeePerGas: 1n };
+    },
+    getBalance: async () => {
+      if (nativeBalanceDown) throw outage();
+      return 10n ** 18n;
+    },
     readContract: async ({ address, functionName, args }) => {
       switch (functionName) {
         case "usdcToken": return usdc;
@@ -92,6 +101,9 @@ test("gas options survive explorer errors and bound optional token discovery", a
         case "name":
         case "symbol": return address.toLowerCase() === usdc.toLowerCase() ? "USDC" : address.toLowerCase() === wcent.toLowerCase() ? "WCENT" : "OTHER";
         case "decimals": return 6;
+        case "balanceOf":
+          if (usdcBalanceDown && address.toLowerCase() === usdc.toLowerCase()) throw outage();
+          return 1_000_000n;
         case "allowedPaymentToken": checked.push(args[0]); return false;
         case "quoteExactInputSingle":
           if (poolDown) throw new HttpRequestError({ url: "https://rpc.example.test", status: 503 });
@@ -101,7 +113,7 @@ test("gas options survive explorer errors and bound optional token discovery", a
     },
   };
   const client = await connect(t, ctx);
-  const call = async () => data(await client.callTool({ name: "get_gas_payment_options", arguments: {} }));
+  const call = async (args = {}) => data(await client.callTool({ name: "get_gas_payment_options", arguments: args }));
   const fallback = await call();
   assert.equal(fallback.discovery_available, false);
   assert.equal(cancelled, true);
@@ -121,6 +133,21 @@ test("gas options survive explorer errors and bound optional token discovery", a
   assert.equal(nativeOnly.token_pricing_available, false);
   assert.deepEqual(nativeOnly.options.map(o => o.token), ["CENT"]);
   assert.equal(limited.token_pricing_available, true);
+
+  pricingDown = false; poolDown = false; nativeBalanceDown = true; usdcBalanceDown = true;
+  const address = "0x0000000000000000000000000000000000000001";
+  const partial = await call({ address });
+  assert.equal(partial.native_pricing_available, true);
+  assert.deepEqual(partial.options.map(o => [o.token, o.balance_available]), [["CENT", false], ["USDC", false], ["WCENT", true]]);
+  assert.equal(partial.options[2].sufficient, false);
+  assert.deepEqual(partial.temporarily_unavailable, []);
+
+  feeDown = true; usdcBalanceDown = false;
+  const tokensOnly = await call({ address });
+  assert.equal(tokensOnly.native_pricing_available, false);
+  assert.equal(tokensOnly.token_pricing_available, true);
+  assert.deepEqual(tokensOnly.options.map(o => [o.token, o.balance_available]), [["USDC", true], ["WCENT", true]]);
+  assert.equal(tokensOnly.options[0].sufficient, true);
 });
 
 test("resolved token units come from chain and survive explorer refreshes, including zero decimals", async t => {
