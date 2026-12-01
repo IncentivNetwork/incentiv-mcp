@@ -210,12 +210,18 @@ test("a reorg holds a signed replacement until the earlier main nonce settles", 
   const [review] = (await f.service.review(later)).records;
   await f.service.approve(later, password, digest(review));
   assert.equal((await f.service.send("transfer", laterArgs)).status, "submitted");
+  nonce = 0n;
+  canonical = `0x${"33".repeat(32)}`;
+  await assert.rejects(f.service.resolve(later, password), { code: "operation_pending", message: new RegExp(earlier) });
+  assert.equal(f.submissions.length, 2);
+
+  nonce = 1n;
   const [replacement] = (await f.service.reviewReplacement(later)).records;
   assert.equal((await f.service.replace(later, password, digest(replacement))).status, "superseding");
   assert.equal(f.submissions.length, 3);
 
   nonce = 0n;
-  canonical = `0x${"33".repeat(32)}`;
+  canonical = `0x${"44".repeat(32)}`;
   await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "operation_pending", message: new RegExp(earlier) });
   await assert.rejects(f.service.resolve(later, password), { code: "operation_pending", message: new RegExp(earlier) });
   assert.equal(f.submissions.length, 3);

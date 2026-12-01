@@ -82,7 +82,8 @@ export class WalletService {
   private async revalidate(s: WalletSession, journal: Journal, r: OperationRecord): Promise<void> {
     await this.canSubmit(s, r);
     const limits = await this.enabled(s), state = await this.chain.state(s.envelope);
-    if (!r.operation || !r.userOpHash || state.nonce !== BigInt(r.nonce!)) throw new WalletError("operation_pending", "Operation nonce changed; reconcile before retrying");
+    if (!r.operation || !r.userOpHash) throw new WalletError("wallet_recovery_required", "Signed operation is missing");
+    assertCurrentNonce(journal, r, state, "retry this request");
     const validated = validateOperation(this.ctx.config, s.envelope, r.intent, { ...r.operation, signature: "0x" }, { nonce: state.nonce, deployed: state.deployed, hash: r.userOpHash, deadline: r.deadline });
     if (digest(validated.spend) !== digest(r.reservation)) throw new WalletError("wallet_recovery_required", "Operation reservation does not match the signed spend");
     const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state), used = journal.used();
@@ -1187,7 +1188,7 @@ export class WalletService {
       if (r.priorReplacement && !nativeGas) throw new WalletError("operation_pending", `Request ${id} already has a signed token-paid replacement, so only a native one can follow it: run wallet operation resolve ${id} --replace --native-gas`);
       // For an x402 payment this cancels it: any operation on its nonce lane makes the payment unusable (SPEC 6).
       const state = await this.chain.stateFor(s.envelope, r).catch((error: unknown) => { throw rpcOutage(error); });
-      assertReplacementNonce(journal, r, state);
+      assertCurrentNonce(journal, r, state, "retry this replacement");
       // Native gas clears the nonce when the token balance or paymaster cannot.
       const gasToken = nativeGas ? "native" : r.intent.gasToken;
       const built = await this.replacementStep(r.requestId, gasToken, () => this.chain.buildReplacement(s.envelope, r, state, gasToken));
@@ -1223,7 +1224,7 @@ export class WalletService {
       const r = journal.data.records.find(r => r.requestId === id);
       if (!r || !ownsNonce(r.status) || !r.replacement || r.replacement.signed || r.replacement.expiresAt <= Date.now() || digest(r) !== reviewedDigest) throw new WalletError("approval_required", "Replacement changed or expired; review it again");
       const state = await this.chain.stateFor(s.envelope, r).catch((error: unknown) => { throw rpcOutage(error); });
-      assertReplacementNonce(journal, r, state);
+      assertCurrentNonce(journal, r, state, "retry this replacement");
       const replacement = r.replacement;
       const validated = validateOperation(this.ctx.config, s.envelope, this.replacementIntent(s, replacement.gasToken ?? "native"), replacement.operation, { nonce: state.nonce, deployed: state.deployed, hash: replacement.userOpHash });
       if (validated.gasCost.toString() !== replacement.maxGasCost) throw new WalletError("validation_failed", "Replacement gas ceiling changed");
@@ -1262,7 +1263,7 @@ export class WalletService {
           // A used nonce means the original or a replacement already landed and paid its gas, so the balance
           // no longer shows it. Relaying again does nothing; reconciliation finds which one won.
           if (state.nonce > BigInt(r.nonce!)) { landed = true; throw new Error("Nonce already used"); }
-          assertReplacementNonce(journal, r, state);
+          assertCurrentNonce(journal, r, state, "retry this replacement");
           await this.checkReplacementBalance(journal, r, signed.gasToken ?? "native", signed.gasCharge ?? signed.maxGasCost, state);
           await this.canSubmit(s);
         } catch (error) {
@@ -1516,13 +1517,13 @@ function earliestMainNonce(journal: Journal): OperationRecord | undefined {
   return earliest;
 }
 
-function assertReplacementNonce(journal: Journal, record: OperationRecord, state: ChainState): void {
+function assertCurrentNonce(journal: Journal, record: OperationRecord, state: ChainState, next: string): void {
   const nonce = BigInt(record.nonce!);
   if (state.nonce === nonce) return;
-  if (state.nonce > nonce) throw new WalletError("operation_pending", "Original nonce has already moved; reconcile before replacing");
+  if (state.nonce > nonce) throw new WalletError("operation_pending", "The operation nonce has already moved; reconcile before retrying");
   const earlier = record.intent.kind === "x402_payment" ? undefined : earliestMainNonce(journal);
-  if (earlier && BigInt(earlier.nonce!) < nonce) throw mainNoncePending(earlier, "retry this replacement");
-  throw new WalletError("operation_pending", "An earlier nonce is still unused; wait for it to settle before retrying this replacement");
+  if (earlier && BigInt(earlier.nonce!) < nonce) throw mainNoncePending(earlier, next);
+  throw new WalletError("operation_pending", "An earlier nonce is still unused; wait for it to settle before retrying");
 }
 
 /** Why a new request cannot start while `holder` owns the account nonce, with the step that frees it. */
