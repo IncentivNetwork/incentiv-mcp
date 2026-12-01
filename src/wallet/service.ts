@@ -13,7 +13,7 @@ import { publicWallet, unlockWallet, WalletError } from "./keystore.js";
 import { RpcDisagreementError } from "./errors.js";
 import { rpcOutage } from "./outage.js";
 import { localWalletStore, type WalletSession, type WalletStore } from "./store.js";
-import { archivedSchema, Journal, digest, holdsMainNonce, intentSchema, ownsNonce, signedReplacements, terminal, unsignedReviewLapsed, type Intent, type OperationRecord } from "./journal.js";
+import { archivedSchema, Journal, digest, holdsMainNonce, intentSchema, ownsNonce, pendingReservation, signedReplacements, terminal, unsignedReviewLapsed, type Intent, type OperationRecord } from "./journal.js";
 import { addSpend, authorize, limitsSchema, newAdministration, policyViolations, registryParentAllowed, x402QuoteViolations, x402Violations, type Limits, type Spend } from "./policy.js";
 import { MIN_SWAP_REMAINING_SECONDS, REORG_MARGIN_BLOCKS, SWAP_DEADLINE_SECONDS, WalletChain, isTransportFailure, type ChainState } from "./chain.js";
 import { validateOperation } from "./validate.js";
@@ -87,7 +87,7 @@ export class WalletService {
     if (digest(validated.spend) !== digest(r.reservation)) throw new WalletError("wallet_recovery_required", "Operation reservation does not match the signed spend");
     const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state), used = journal.used();
     assertDeploysOnce(state.deployed, journal, r);
-    if (ownsNonce(r.status)) for (const [token, amount] of Object.entries(r.reservation)) addSpend(used, token, -BigInt(amount));
+    if (ownsNonce(r.status)) for (const [token, amount] of Object.entries(pendingReservation(r))) addSpend(used, token, -BigInt(amount));
     const policyInput = { ...this.registryPolicy(r.intent), token: r.intent.token, tokenOut: r.intent.tokenOut, amount: r.intent.amount, to: r.intent.to, swap: r.intent.kind === "swap", slippage: r.intent.slippageBps, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: r.intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls };
     const permitted = () => {
       const violations = policyViolations(limits, policyInput);
@@ -818,7 +818,7 @@ export class WalletService {
     const validated = validateOperation(this.ctx.config, s.envelope, r.intent, { ...r.operation!, signature: "0x" }, { nonce: state.nonce, deployed: state.deployed, hash: r.userOpHash! });
     if (digest(validated.spend) !== digest(r.reservation)) throw new WalletError("wallet_recovery_required", "Operation reservation does not match the signed spend");
     const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state).catch(rethrowSendCheckError), used = journal.used();
-    for (const [token, amount] of Object.entries(r.reservation)) addSpend(used, token, -BigInt(amount));
+    for (const [token, amount] of Object.entries(pendingReservation(r))) addSpend(used, token, -BigInt(amount));
     const violations = policyViolations(limits, { token: r.intent.token, amount: r.intent.amount, swap: false, slippage: 0, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: r.intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls, x402: { origin: r.intent.x402!.origin, payTo: r.intent.to! } });
     if (violations.length) throw new WalletError("policy_denied", `Local wallet policy no longer allows this payment: ${violations.join(", ")}; ${consequence}`);
     if (!covers(balances, journal, validated.spend, r)) throw new WalletError("policy_denied", `Balance no longer covers this payment beside other pending operations; ${consequence}`);
@@ -984,7 +984,7 @@ export class WalletService {
       const state = await this.chain.state(s.envelope).catch((error: unknown) => { throw rpcOutage(error); }), policy = s.envelope.policy;
       const balances = await this.chain.balances(s.envelope, policy.configured ? this.balanceTokens(policy.limits) : ["native"]).catch((error: unknown) => { throw rpcOutage(error); });
       const reserved: Spend = {};
-      for (const r of journal.data.records.filter(r => ownsNonce(r.status))) for (const [token, amount] of Object.entries(r.reservation)) addSpend(reserved, token, BigInt(amount));
+      for (const r of journal.data.records.filter(r => ownsNonce(r.status))) for (const [token, amount] of Object.entries(pendingReservation(r))) addSpend(reserved, token, BigInt(amount));
       const spendable = Object.fromEntries(Object.entries(balances).map(([token, amount]) => [token, (BigInt(amount) > BigInt(reserved[token] ?? "0") ? BigInt(amount) - BigInt(reserved[token] ?? "0") : 0n).toString()]));
       const gasDeposit = await this.chain.gasDeposit(s.envelope);
       // The CLI writes the marker without the wallet lock, including while these reads are in flight.
@@ -1047,7 +1047,7 @@ export class WalletService {
       if (liveTest) {
         const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state), used = journal.used();
         // An exact retry already owns this reservation; do not count it twice.
-        if (ownsNonce(r.status)) for (const [token, amount] of Object.entries(r.reservation)) addSpend(used, token, -BigInt(amount));
+        if (ownsNonce(r.status)) for (const [token, amount] of Object.entries(pendingReservation(r))) addSpend(used, token, -BigInt(amount));
         const violations = policyViolations(limits, { ...this.registryPolicy(r.intent), token: r.intent.token, amount: r.intent.amount, to: r.intent.to, swap: false, slippage: 0, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: r.intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
         if (violations.length || Object.entries(validated.spend).some(([token, amount]) => BigInt(balances[token] ?? "0") < BigInt(amount))) throw new WalletError("policy_denied", "A funded test must satisfy every policy and balance limit; it cannot approve exceptions");
         if (state.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", "Reviewed gas fee no longer covers the current base fee");
@@ -1427,7 +1427,7 @@ async function compactX402(journal: Journal, now = Date.now()) {
  */
 function covers(balances: Spend, journal: Journal, spend: Spend, except?: OperationRecord): boolean {
   const reserved: Spend = {};
-  for (const o of journal.data.records) if (o !== except && ownsNonce(o.status)) for (const [token, amount] of Object.entries(o.reservation)) addSpend(reserved, token, BigInt(amount));
+  for (const o of journal.data.records) if (o !== except && ownsNonce(o.status)) for (const [token, amount] of Object.entries(pendingReservation(o))) addSpend(reserved, token, BigInt(amount));
   return Object.entries(spend).every(([token, amount]) => BigInt(balances[token] ?? "0") - BigInt(reserved[token] ?? "0") >= BigInt(amount));
 }
 

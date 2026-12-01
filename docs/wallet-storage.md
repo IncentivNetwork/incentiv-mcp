@@ -281,6 +281,8 @@ move, since the bundler then refuses the same bytes. Use `--native-gas` to revie
 a replacement. If a signed native replacement also becomes unrelayable, review
 another native fee bump at the same nonce. Every signed candidate may still win,
 so the wallet checks each hash and keeps the reservations until a verified receipt.
+Native replacement candidates on the same nonce share one reservation for the
+largest of their gas ceilings.
 Use a version that supports native fee-bump history to open a journal after it
 stores that history.
 

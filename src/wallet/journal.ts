@@ -79,6 +79,22 @@ const recordSchema = z.strictObject({
 /** Every signed replacement of an operation; any of them, or the original, may take its nonce. */
 export const signedReplacements = (r: OperationRecord) => [...(r.replacement?.signed ? [r.replacement] : []), ...(r.priorNativeReplacements ?? []), ...(r.priorReplacement ? [r.priorReplacement] : [])];
 export type OperationRecord = z.infer<typeof recordSchema>;
+/** Native replacements share a nonce, so hold their largest gas charge once. The persisted sum stays
+ * unchanged for older journal records and for calculating the original operation's spend. */
+export function pendingReservation(record: OperationRecord): Spend {
+  if (!record.priorNativeReplacements?.length) return record.reservation;
+  const prior = record.priorNativeReplacements;
+  const native = record.replacement?.signed && record.replacement.gasToken === undefined ? [record.replacement, ...prior] : prior;
+  let total = 0n, maximum = 0n;
+  for (const candidate of native) {
+    const gas = BigInt(candidate.maxGasCost);
+    total += gas;
+    if (gas > maximum) maximum = gas;
+  }
+  const reservation = { ...record.reservation };
+  addSpend(reservation, "native", maximum - total);
+  return reservation;
+}
 /**
  * x402 only: an unpaid POST, journaled under its request ID before it is sent. The digest binds any seller-side
  * Idempotency-Key to the original request. A valid 402 allows the binding to change if no prior POST may have run.
@@ -249,7 +265,7 @@ export class Journal {
   used(now = Date.now()): Spend {
     const used: Spend = {};
     for (const r of this.data.records) {
-      const spend = ownsNonce(r.status) ? r.reservation : r.consumedAt !== undefined && r.consumedAt > now - 86_400_000 ? r.consumed : undefined;
+      const spend = ownsNonce(r.status) ? pendingReservation(r) : r.consumedAt !== undefined && r.consumedAt > now - 86_400_000 ? r.consumed : undefined;
       for (const [token, amount] of Object.entries(spend ?? {})) addSpend(used, token, BigInt(amount));
     }
     return used;

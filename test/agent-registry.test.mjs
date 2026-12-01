@@ -1571,6 +1571,9 @@ test("a native replacement can be fee-bumped without losing earlier signed candi
   const [reviewed] = (await f.service.review(id)).records;
   await f.service.replace(id, password, digest(reviewed));
   assert.deepEqual(attempts.map(BigInt), [2n, 2n, 3n]);
+  const maximum = second.replacement.maxGasCost;
+  assert.equal((await f.service.get()).pending_reservations.native, maximum);
+  await f.store.session(async s => assert.equal((await Journal.open(s)).used().native, maximum));
 
   // An earlier candidate can still win even after a later fee bump was sent.
   f.chain.receipt = async r => r.userOpHash === first.replacement.userOpHash
