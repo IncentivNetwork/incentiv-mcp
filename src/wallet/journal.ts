@@ -20,15 +20,14 @@ export const x402IntentSchema = z.strictObject({
   accepted: z.string().max(8192), resource: z.string().max(8192).optional(),
   paymentId: hash, validUntil: z.number().int().positive(),
 });
-const intentFields = z.strictObject({
+export const intentSchema = z.strictObject({
   intentSchemaVersion: z.literal(1), kind: z.enum(["transfer", "swap", "link_agent", "unlink_agent", "x402_payment"]),
   token: tokenId, amount: uint, gasToken: tokenId, to: address.optional(),
   tokenOut: tokenId.optional(), minimumOut: uint.optional(), slippageBps: z.number().int().min(0).max(1000),
   feeTier: z.number().int().min(1).max(1_000_000),
   registryParent: address.optional(), registryApproval: registryApprovalSchema.optional(),
   x402: x402IntentSchema.optional(),
-});
-export const intentSchema = intentFields.superRefine((intent, ctx) => {
+}).superRefine((intent, ctx) => {
   if (intent.kind === "x402_payment" ? (!intent.x402 || !intent.to || intent.token === "native" || intent.tokenOut !== undefined || intent.minimumOut !== undefined || BigInt(intent.amount) > BigInt(intent.x402.maxAmount)) : intent.x402 !== undefined) {
     ctx.addIssue({ code: "custom", message: "Invalid x402 intent" });
   }
@@ -92,11 +91,10 @@ export const archivedSchema = z.strictObject({
   userOpHash: hash.optional(), replacementUserOpHash: hash.optional(), priorReplacementUserOpHash: hash.optional(),
   transactionHash: hash.optional(), at: z.number().int(),
 });
+const { registryApproval: _approval, x402: _x402, kind, ...archivedIntentFields } = intentSchema.shape;
 const mainArchiveSchema = z.strictObject({
   requestId: z.string().uuid(), intentHash: hash,
-  intent: intentFields.omit({ registryApproval: true, x402: true }).extend({
-    kind: z.enum(["transfer", "swap", "link_agent", "unlink_agent"]),
-  }),
+  intent: z.strictObject({ ...archivedIntentFields, kind: kind.exclude(["x402_payment"]) }),
   status: z.enum(["confirmed", "reverted", "superseded"]),
   userOpHash: hash, transactionHash: hash, externalUserOpHash: hash.optional(),
   replacementHashes: z.array(hash).optional(), registryApprovalHash: hash.optional(), attempts: z.number().int().nonnegative(),
@@ -131,12 +129,12 @@ function archiveMainOperation(record: OperationRecord, now: number): ArchivedMai
 export const journalSchema = z.strictObject({
   schemaVersion: z.literal(1), walletId: z.string().uuid(), networkId: hash, manifestId: hash,
   approvedManifestIds: z.array(hash).optional(),
+  mainArchive: z.array(mainArchiveSchema).optional(),
   approvedNetworkIds: z.array(hash).optional(),
   implementationUpgrade: z.strictObject({ previousManifestId: hash, manifestId: hash }).optional(),
   sequence: z.number().int().nonnegative(), records: z.array(recordSchema),
   probes: z.array(probeSchema).optional(),
   archived: z.array(archivedSchema).optional(),
-  mainArchive: z.array(mainArchiveSchema).optional(),
 });
 export type JournalData = z.infer<typeof journalSchema>;
 export const journalApprovesManifest = (data: JournalData, id: string) => data.manifestId === id || !!data.approvedManifestIds?.includes(id);

@@ -692,7 +692,6 @@ export class WalletService {
     const cfg = this.ctx.config, xcfg = x402Config(cfg);
     const limits = await this.enabled(s);
     const journal = await Journal.open(s); await this.reconcile(journal, true);
-    if (journal.archivedMainOperation(requestId)) throw new WalletError("idempotency_conflict", "This request ID is permanently bound to a wallet operation");
     const archived = journal.data.archived?.find(a => a.requestId === requestId);
     if (archived) {
       if (archived.request !== request) throw new WalletError("idempotency_conflict", "This request ID is permanently bound to a different request");
@@ -727,6 +726,7 @@ export class WalletService {
       if (existing.status === "superseding") return { ...x402Result(existing), next_action: `A cancellation of this payment is pending, and the payment itself may still settle instead. Check get_agent_operation and wait until it shows superseded (cancelled, nothing paid), reverted (the payment failed on chain, so the seller was not paid) or confirmed (paid; ${answerAdvice(req)}). Buying again with a new request ID before then may pay twice.` };
       return { ...x402Result(existing), next_action: "Use a new request ID to try again." };
     }
+    if (journal.archivedMainOperation(requestId)) throw new WalletError("idempotency_conflict", "This request ID is permanently bound to a wallet operation");
     if (!limits.x402) throw new WalletError("policy_denied", "x402 payments are off in local wallet policy; the user can enable them with incentiv-mcp setup");
     const early = x402Violations(limits, req.origin, "0x0000000000000000000000000000000000000000", "0").filter(r => r !== "x402_pay_to_not_allowed");
     if (early.length) throw new WalletError("policy_denied", `Local wallet policy refuses this resource: ${early.join(", ")}`);
