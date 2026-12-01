@@ -18,6 +18,9 @@ export interface HttpRequest {
   /** Bytes kept from the response body; the rest is dropped and `truncated` is set. */
   maxBytes: number;
   timeoutMs?: number;
+  /** Check authorization after TLS and before writing any request bytes. */
+  beforeWrite?: () => Promise<void>;
+  signal?: AbortSignal;
 }
 export interface HttpResponse {
   status: number;
@@ -31,10 +34,13 @@ export interface HttpResponse {
 export type HttpTransport = (request: HttpRequest) => Promise<HttpResponse>;
 
 /**
- * Marks a failure that happened before the TLS session was established, so no request bytes reached the server.
+ * Marks a failure that happened before any request bytes reached the server.
  * Errors such as ENETUNREACH can also end an established connection, so only the connection state says this.
  */
 export const NOT_SENT = Symbol("x402.notSent");
+export class X402RequestCancelled extends WalletError {
+  constructor() { super("x402_request_failed", "The caller cancelled before the request was sent"); }
+}
 export const sentNothing = (error: unknown) => typeof error === "object" && error !== null && (error as { [NOT_SENT]?: boolean })[NOT_SENT] === true;
 
 const v4 = new BlockList();
@@ -150,17 +156,37 @@ export const httpsTransport: HttpTransport = (req) => new Promise((resolve, reje
     res.on("close", () => finish(!truncated && !res.complete));
     res.on("error", finishInterrupted);
   });
-  // Request bytes are written only once the TLS session is up; a failure before that sent nothing.
-  let connected = false;
-  call.on("socket", socket => socket.once("secureConnect", () => { connected = true; }));
+  let connected = false, writing = false;
+  const cancel = () => { if (!writing) call.destroy(new X402RequestCancelled()); };
+  const begin = async () => {
+    if (call.destroyed) return;
+    try {
+      await req.beforeWrite?.();
+      if (req.signal?.aborted) throw new X402RequestCancelled();
+      if (call.destroyed) return;
+      // Let the response complete after transmission so settlement evidence can still be recorded.
+      writing = true;
+      req.signal?.removeEventListener("abort", cancel);
+      call.end(body);
+    } catch (error) {
+      call.destroy(error instanceof Error ? error : new Error("Request authorization failed"));
+    }
+  };
+  call.on("socket", socket => {
+    const ready = () => { connected = true; if (req.beforeWrite || req.signal) void begin(); };
+    if (call.reusedSocket) ready();
+    else socket.once("secureConnect", ready);
+  });
   const deadline = setTimeout(() => call.destroy(new Error("The resource did not answer in time")), timeout);
-  call.on("close", () => clearTimeout(deadline));
+  call.on("close", () => { clearTimeout(deadline); req.signal?.removeEventListener("abort", cancel); });
   call.on("timeout", () => call.destroy(new Error("The resource did not answer in time")));
   call.on("error", error => {
     if (finishInterrupted) return finishInterrupted();
     if ((error as { code?: string }).code === "EX402PRIVATE") return reject(new WalletError("validation_failed", error.message));
-    if (!connected) Object.defineProperty(error, NOT_SENT, { value: true });
+    if (!connected || !writing) Object.defineProperty(error, NOT_SENT, { value: true });
     reject(error);
   });
-  call.end(body);
+  if (req.signal?.aborted) cancel();
+  else if (req.signal || req.beforeWrite) req.signal?.addEventListener("abort", cancel, { once: true });
+  else { writing = true; call.end(body); }
 });

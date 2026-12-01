@@ -225,6 +225,47 @@ test("refuses a price above max_amount or outside policy before signing, and che
   await assert.rejects(down.service.payX402({ url: URL_, max_amount: "1", request_id: randomUUID() }), e => e.code === "x402_request_failed" && /nothing was paid/.test(e.message));
 });
 
+test("x402 stops before writing a signed payment if disabled or cancelled during connection setup", async t => {
+  const { Duplex } = await import("node:stream");
+  const { directAgent, httpsTransport } = await import("../src/x402/http.ts");
+  const connect = directAgent.createConnection;
+  t.after(() => { directAgent.createConnection = connect; });
+  for (const stop of ["disable", "cancel"]) {
+    const f = await x402Fixture(t), controller = new AbortController();
+    const args = { url: URL_, max_amount: "0.05", request_id: randomUUID() };
+    const mock = f.service.http;
+    let announceSocket;
+    const socketAssigned = new Promise(resolve => { announceSocket = resolve; });
+    let writes = 0;
+    directAgent.createConnection = () => {
+      const socket = new Duplex({
+        read() {},
+        write(_chunk, _encoding, callback) { writes++; callback(); },
+      });
+      socket.setTimeout = () => socket;
+      setImmediate(() => announceSocket(socket));
+      return socket;
+    };
+    f.service.http = req => req.headers?.["payment-signature"] ? httpsTransport(req) : mock(req);
+    const payment = f.service.payX402(args, controller.signal);
+    const outcome = assert.rejects(payment, stop === "disable" ? /disabled/ : /caller cancelled/);
+    const socket = await socketAssigned;
+    if (stop === "disable") await f.store.disable();
+    else controller.abort();
+    socket.emit("secureConnect");
+    await outcome;
+    assert.equal(writes, 0);
+    const [record] = await f.records();
+    assert.equal(record.status, "signed");
+    assert.equal(record.attempts, 0);
+    if (stop === "cancel") {
+      f.service.http = mock;
+      assert.equal((await f.service.payX402(args)).status, "submitted");
+      assert.equal(f.seen.payments.length, 1);
+    }
+  }
+});
+
 test("an interrupted paid HTTP body preserves settlement evidence without marking the answer delivered", async t => {
   const { Duplex } = await import("node:stream");
   const { directAgent, httpsTransport } = await import("../src/x402/http.ts");
