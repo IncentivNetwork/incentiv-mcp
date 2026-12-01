@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, readFile, realpath, rm, writeFile, mkdir, readdir } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile, mkdir, readdir, chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { encodeFunctionData, toFunctionSelector } from "viem";
@@ -129,6 +129,54 @@ test("app connection cancellation, repeat runs, malformed files and missing Code
     assert.ok(messages.some(value => value.includes("[mcp_servers.incentiv-wallet]")));
     assert.ok(!messages.join("\n").includes("UNRELATED_SECRET_CANARY"));
   } finally { for (const key of keys) { if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key]; } }
+});
+
+test("manual app setup replaces endpoint URLs with placeholders", async () => {
+  const secret = "https://rpc.example.test/endpoint-canary?key=secret";
+  const connection = connectionFor("default", { INCENTIV_RPC_URL: secret });
+  const messages = [];
+  assert.equal(await connectClient("manual", "default", connection, async () => assert.fail("Unexpected prompt"), message => messages.push(message)), false);
+  assert.match(messages.join("\n"), /<YOUR_INCENTIV_RPC_URL>/);
+  assert.ok(!messages.join("\n").includes(secret));
+});
+
+test("automatic Codex setup writes endpoint overrides without putting them in argv", { skip: process.platform === "win32" }, async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "incentiv-codex-config-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const previous = { CODEX_HOME: process.env.CODEX_HOME, PATH: process.env.PATH };
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  });
+  const argv = join(root, "argv.json"), config = join(root, "config.toml"), executable = join(root, "codex");
+  process.env.CODEX_HOME = root;
+  process.env.PATH = root;
+  const original = '[mcp_servers.unrelated]\ncommand = "keep-me"\n';
+  await writeFile(config, original);
+  await writeFile(executable, `#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+if (args[1] === "list") console.log("[]");
+else {
+  fs.writeFileSync(${JSON.stringify(argv)}, JSON.stringify(args));
+  fs.appendFileSync(path.join(process.env.CODEX_HOME, "config.toml"), '\\n[mcp_servers.incentiv-wallet]\\ncommand = "node"\\n');
+}
+`);
+  await chmod(executable, 0o700);
+
+  const secret = "https://rpc.example.test/credential-canary?key=secret";
+  const connection = connectionFor("default", { INCENTIV_RPC_URL: secret });
+  const messages = [];
+  assert.equal(await connectClient("codex", "default", connection, async () => "y", message => messages.push(message)), true);
+  assert.ok(!messages.join("\n").includes(secret));
+  assert.ok(!JSON.parse(await readFile(argv, "utf8")).some(value => value.includes(secret)));
+  const saved = await readFile(config, "utf8");
+  assert.ok(saved.startsWith(original));
+  assert.ok(saved.includes(`"INCENTIV_RPC_URL" = ${JSON.stringify(secret)}`));
+  const backup = (await readdir(root)).find(file => file.endsWith(".bak"));
+  assert.equal(await readFile(join(root, backup), "utf8"), original);
 });
 
 test("fresh setup verifies a backup before activation, does not send, and repeat setup preserves the account", async t => {
