@@ -269,7 +269,15 @@ test("x402 stops before writing a signed payment if disabled or cancelled during
 test("an unpaid POST quote checks wallet disable before transmission", async t => {
   const f = await x402Fixture(t);
   const mock = f.service.http;
+  const released = Promise.withResolvers();
+  const session = f.store.session.bind(f.store);
+  f.store.session = async (...args) => {
+    const result = await session(...args);
+    released.resolve();
+    return result;
+  };
   f.service.http = async req => {
+    await released.promise;
     await f.store.disable();
     await req.beforeWrite();
     return mock(req);

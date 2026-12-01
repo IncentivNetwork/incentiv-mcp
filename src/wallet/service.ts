@@ -568,7 +568,7 @@ export class WalletService {
     assertX402Active(signal);
     const req = x402Request(args);
     // The request goes out from this computer and the endpoint may act on it, so x402 must be on and the site allowed.
-    const checkPolicy = () => this.store.session(async s => {
+    const checkPolicy = async (s: WalletSession) => {
       await s.assertOwned();
       const policy = s.envelope.policy;
       if (!policy.configured) throw new WalletError("policy_not_configured", "Run incentiv-mcp setup in your local terminal; nothing was sent");
@@ -577,13 +577,23 @@ export class WalletService {
       if (!policy.limits.x402) throw new WalletError("policy_denied", "x402 payments are off in local wallet policy, so this wallet sends no x402 requests; the user can enable them with incentiv-mcp setup");
       if (x402Violations(policy.limits, req.origin, ZERO_ADDRESS, "0").includes("x402_origin_not_allowed")) throw new WalletError("policy_denied", "Local wallet policy does not allow this site for x402, so nothing was sent");
       return siteListed(policy.limits);
+    };
+    let listed = false;
+    // Start connecting under the initial policy. Release that session before taking the short write-time lock.
+    const authorized = this.store.session(async s => {
+      listed = await checkPolicy(s);
+      assertX402Active(signal);
+      const beforeWrite = async () => {
+        await authorized;
+        assertX402Active(signal);
+        listed = await this.store.session(checkPolicy);
+      };
+      const pending = this.http({ ...req, signal, beforeWrite, maxBytes: MAX_RESPONSE_BYTES, timeoutMs: UNPAID_REQUEST_TIMEOUT_MS })
+        .then(response => ({ response }), (error: unknown) => ({ error }));
+      return { pending };
     });
-    let listed = await checkPolicy();
-    assertX402Active(signal);
-    // Recheck after TLS, without holding a wallet session while waiting on the seller.
-    const beforeWrite = async () => { listed = await checkPolicy(); };
-    const result = await this.http({ ...req, signal, beforeWrite, maxBytes: MAX_RESPONSE_BYTES, timeoutMs: UNPAID_REQUEST_TIMEOUT_MS })
-      .then(response => ({ response }), (error: unknown) => ({ error }));
+    const { pending } = await authorized;
+    const result = await pending;
     if ("error" in result) {
       if (listed || result.error instanceof WalletError) throw result.error;
       throw new WalletError("x402_request_failed", `The resource could not be reached, so nothing was paid${transportDiagnostic(result.error, false)}.`);
