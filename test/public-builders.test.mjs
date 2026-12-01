@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { decodeFunctionData, formatUnits, HttpRequestError } from "viem";
+import { decodeFunctionData, formatUnits } from "viem";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { MAINNET } from "../src/config.ts";
@@ -58,6 +58,7 @@ function data(response) {
 }
 
 test("gas options survive explorer errors and bound optional token discovery", async t => {
+  const { HttpRequestError } = await import("viem");
   const ctx = new Ctx(structuredClone(MAINNET));
   const wcent = ctx.config.manifest.contracts.wcent.address;
   const optional = Array.from({ length: 100 }, (_, i) => ({ contract: `0x${(1000 + i).toString(16).padStart(40, "0")}` }));
