@@ -1036,6 +1036,18 @@ test("a release with candidate signing disabled refuses to sign link consent bef
   assert.equal(prepared.link_blocked, "wallet_release_unreviewed"); assert.equal(prepared.portal_url, undefined);
 });
 
+test("sign_agent_link withholds a consent if policy expires during signature verification", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const expiresAt = now + 60 * 60 * 1000;
+  const f = await signedLinkFixture(t, true, {}, { expiresAt });
+  f.chain.verifyAgentLinkSignature = async () => { now = expiresAt; };
+  const result = await f.service.signAgentLink(parent);
+  assert.equal(result.link_blocked, "policy_expired");
+  assert.equal(result.portal_url, undefined);
+  assert.equal(result.agent_signed, undefined);
+});
+
 test("sign_agent_link signs nothing for a parent that local policy or the registry refuses", async t => {
   const denied = await signedLinkFixture(t, false);
   const refused = await denied.service.signAgentLink(parent);

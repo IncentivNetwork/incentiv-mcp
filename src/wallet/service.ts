@@ -561,11 +561,18 @@ export class WalletService {
       if (blocked) return linkRefusal(status, blocked);
       // The registry checks a signature through the agent account's ERC-1271, so an undeployed agent cannot consent this way.
       if (!consent) return { ...status, link_blocked: "registry_agent_not_deployed", next_action: "This agent is not deployed yet, so it cannot sign link consent. Call prepare_agent_link and use the Portal approval flow with link_agent instead." };
-      await this.canSubmit(s);
-      const signature = await this.signRaw(s, consent.digest);
-      await this.chain.verifyAgentLinkSignature(s.envelope, consent.digest, signature, consent.block);
-      // As for operations, the wallet must still be enabled and owned once the signature exists.
-      await this.canSubmit(s);
+      let signature: Hex;
+      try {
+        await this.canSubmit(s);
+        assertSpendPolicyLive(limits);
+        signature = await this.signRaw(s, consent.digest);
+        await this.chain.verifyAgentLinkSignature(s.envelope, consent.digest, signature, consent.block);
+        await this.canSubmit(s);
+        assertSpendPolicyLive(limits);
+      } catch (error) {
+        if (error instanceof SpendPolicyExpiredError) return linkRefusal(status, [error.code, error.detail]);
+        throw error;
+      }
       url.searchParams.set("parent", requested);
       url.searchParams.set("agent_nonce", consent.nonce.toString());
       url.searchParams.set("agent_deadline", consent.deadline.toString());
