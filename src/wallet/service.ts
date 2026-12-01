@@ -142,6 +142,7 @@ export class WalletService {
     try {
       const snapshot = spend?.state ?? await read(this.chain.state(wallet));
       const { block } = snapshot;
+      const mainNonce = snapshot.mainNonce ?? snapshot.nonce;
       // Each settlement's lane nonce, and each settlement block's hash once, read through one bounded pool, so
       // the recheck before every spend stays quick without exceeding X402_SETTLEMENT_CONCURRENCY reads per provider.
       const height = (r: OperationRecord) => r.settledBlock === undefined ? undefined : BigInt(r.settledBlock);
@@ -149,7 +150,7 @@ export class WalletService {
       const hashes = new Map<bigint, Hex>(), nonces = new Map<OperationRecord, bigint>();
       await pooled([
         ...heights.map(n => async () => { hashes.set(n, await read(this.chain.canonicalBlockHash(n))); }),
-        ...settled.map(r => async () => { nonces.set(r, r.intent.kind === "x402_payment" ? await read(this.chain.laneNonce(wallet, BigInt(r.nonce!) >> 64n, block)) : snapshot.nonce); }),
+        ...settled.map(r => async () => { nonces.set(r, r.intent.kind === "x402_payment" ? await read(this.chain.laneNonce(wallet, BigInt(r.nonce!) >> 64n, block)) : mainNonce); }),
       ], X402_SETTLEMENT_CONCURRENCY);
       const checks = settled.map(r => {
         const settledBlock = height(r), nonce = BigInt(r.nonce!);

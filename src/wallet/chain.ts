@@ -34,7 +34,7 @@ export const REORG_MARGIN_BLOCKS = 128n;
 export const MAX_RETRY_LOGS = 16;
 type RetryLog = NonNullable<OperationRecord["retryLogs"]>[number];
 export const MIN_SWAP_REMAINING_SECONDS = 10;
-export interface ChainState { nonce: bigint; deployed: boolean; block: bigint; blockHash: Hex; timestamp: number; fees: { baseFeePerGas: bigint; maxFeePerGas: bigint; maxPriorityFeePerGas: bigint } }
+export interface ChainState { nonce: bigint; mainNonce?: bigint; deployed: boolean; block: bigint; blockHash: Hex; timestamp: number; fees: { baseFeePerGas: bigint; maxFeePerGas: bigint; maxPriorityFeePerGas: bigint } }
 export interface ChainReceipt { success: boolean; actualGasCost: bigint; transactionHash: Hex; registryError?: string; blockNumber?: bigint; blockHash?: Hex; externalUserOpHash?: Hex }
 
 /**
@@ -98,7 +98,9 @@ export class WalletChain {
    */
   async stateFor(wallet: WalletEnvelope, record: OperationRecord): Promise<ChainState> {
     const state = await this.state(wallet);
-    return record.intent.kind === "x402_payment" ? { ...state, nonce: await this.laneNonce(wallet, BigInt(record.nonce!) >> 64n, state.block) } : state;
+    return record.intent.kind === "x402_payment"
+      ? { ...state, mainNonce: state.nonce, nonce: await this.laneNonce(wallet, BigInt(record.nonce!) >> 64n, state.block) }
+      : state;
   }
   async token(ref: string): Promise<TokenInfo> {
     const cfg = this.ctx.config, name = ref.trim();
