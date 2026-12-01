@@ -357,7 +357,8 @@ export class WalletService {
       }
       if (!existing && isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent);
       if (r?.status === "approval_required") {
-        if (TEMPORARY_ERRORS.includes(r.lastError ?? "")) delete r.lastError;
+        if (r.lastError === "policy_expired" || TEMPORARY_ERRORS.includes(r.lastError ?? "")) delete r.lastError;
+        if (r.approval && r.approval.policyDigest !== digest(s.envelope.policy)) delete r.approval;
         if (r.approval && r.approval.expiresAt <= Date.now()) { await journal.transition(r, "expired"); return result(r); }
         await journal.transition(r, "preparing");
       }
@@ -425,8 +426,9 @@ export class WalletService {
         await this.canSubmit(s, r);
         if (r.approval && r.approval.expiresAt <= Date.now()) throw new WalletError("approval_required", "Exact-operation approval expired before signing");
         if (r.deadline && r.deadline <= Math.floor(Date.now() / 1000) + MIN_SWAP_REMAINING_SECONDS) throw new WalletError("validation_failed", "Operation deadline is too close");
-        r.operation!.signature = await this.signRaw(s, validated.hash);
+        const signature = await this.signRaw(s, validated.hash);
         await this.canSubmit(s, r);
+        r.operation!.signature = signature;
         // The receipt search starts here if the bundler cannot report this operation.
         r.fromBlock = fresh.block.toString();
         await journal.transition(r, "signed"); // fsync completes before any submission.
@@ -436,6 +438,11 @@ export class WalletService {
         // Without an approval the operation may have been rebuilt, so earlier reasons may not describe it; a retry evaluates it again.
         // A draft is dropped: a retry of its request ID is evaluated afresh.
         if (!journal.saved(r)) { /* nothing journaled */ }
+        else if (r.status === "preparing" && failure?.code === "policy_expired") {
+          delete r.approval;
+          r.lastError = failure.code;
+          await journal.transition(r, "approval_required");
+        }
         else if (r.status === "preparing" && TEMPORARY_ERRORS.includes(failure?.code ?? "")) { r.lastError = failure!.code; if (!r.approval) delete r.reasons; await journal.transition(r, "approval_required"); }
         else if (r.status === "preparing") { r.lastError = failure?.code ?? "validation_failed"; await journal.transition(r, "failed"); }
         if (failure) throw failure;

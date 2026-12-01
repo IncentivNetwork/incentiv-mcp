@@ -264,8 +264,10 @@ operation/hash, gas/payment limits, and swap minimum/deadline for at most five
 minutes. Wallet policy expiry ends any remaining approval window. After expiry,
 the wallet refuses new approvals, signatures, and relay of original operations.
 Previously transmitted signatures can still settle. Status checks and locally
-reviewed same-nonce cancellation remain available. Retrying the same request ID
-consumes that exact approval. The journal
+reviewed same-nonce cancellation remain available. While an approval is valid,
+retrying the same request ID consumes it. After policy renewal, retry a pending
+unsigned request with the same ID to have it evaluated under the renewed policy.
+The journal
 keeps every signed request for the wallet's lifetime, except archived x402 payments
 you clear. Transfers and swaps are recorded only once they await review or are
 signed. New review requests are refused while 32 unsigned ones await review or were
