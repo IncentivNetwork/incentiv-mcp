@@ -200,7 +200,7 @@ test("public confirmation times out during receipt verification", { timeout: 2_0
   pending.resolve({ transactionHash, blockHash, blockNumber: 8n, status: "success", logs: [] });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(ctx.client.getBlockNumber.mock.callCount(), 0);
-  assert.equal(ctx.indexer.getUserOperation.mock.callCount(), 0);
+  assert.equal(ctx.indexer.getUserOperation.mock.callCount(), 1);
 });
 
 test("public polling ignores a different operation and uses the verified EntryPoint outcome", async t => {
@@ -208,7 +208,13 @@ test("public polling ignores a different operation and uses the verified EntryPo
   const expected = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);
   const bundled = hash("11"), indexed = hash("22"), blockHash = hash("33");
   const ctx = new Ctx(MAINNET);
+  let stalledBundler;
+  let stall = false;
   t.mock.method(globalThis, "fetch", async (_url, options) => {
+    if (stall) {
+      stalledBundler = options.signal;
+      return new Promise((_, reject) => options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true }));
+    }
     assert.equal(JSON.parse(options.body).method, "eth_getUserOperationReceipt");
     return Response.json({ result: { success: true, receipt: { transactionHash: bundled } } });
   });
@@ -236,4 +242,9 @@ test("public polling ignores a different operation and uses the verified EntryPo
   const receipt = await waitForUserOp(ctx, signedUserOp, expected, 500);
   assert.equal(receipt?.transactionHash, indexed);
   assert.equal(receipt.success, false);
+
+  stall = true;
+  const explorerReceipt = await waitForUserOp(ctx, signedUserOp, expected, 500);
+  assert.equal(explorerReceipt?.transactionHash, indexed);
+  assert.equal(stalledBundler.aborted, true);
 });
