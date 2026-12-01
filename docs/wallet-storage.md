@@ -276,6 +276,13 @@ either original or replacement may win. Both reservations remain until a verifie
 receipt resolves the nonce. When the bundler no longer reports a receipt, the
 wallet searches the EntryPoint's events from the block the operation was signed at
 once its nonce has been used. Disabling prevents either from being rebroadcast by this wallet; an x402 payment the seller holds can still be submitted by its facilitator until it is cancelled or expires.
+For new settlements the wallet rechecks the receipt block and nonce until the
+settlement is 128 blocks deep. A reorg can reopen the request and restore its
+reservations. If a different canonical EntryPoint operation consumed the
+account's exact main nonce, the request becomes superseded and reports that
+operation's hash. Its original reservation counts against the daily budget for
+24 hours because the wallet cannot account for what an outside signer authorized.
+
 A signed token-paid replacement can become unsendable when the paymaster's terms
 move, since the bundler then refuses the same bytes. It can be replaced once more
 with `--native-gas`. The token-paid one is kept and may still win, so its hash is

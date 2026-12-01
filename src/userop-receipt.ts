@@ -3,10 +3,11 @@ import { decodeEventLog, parseAbiItem, zeroAddress, type Address, type Hex, type
 export const operationEvent = parseAbiItem("event UserOperationEvent(bytes32 indexed userOpHash, address indexed sender, address indexed paymaster, uint256 nonce, bool success, uint256 actualGasCost, uint256 actualGasUsed)");
 
 interface OperationIdentity {
-  userOpHash: string;
+  userOpHash?: string;
+  excludedHashes?: ReadonlySet<string>;
   sender: string;
   nonce: bigint;
-  paymaster?: string;
+  paymaster?: string | null;
 }
 
 /** Verify the operation's own EntryPoint event in a canonical bundle on every configured RPC. */
@@ -27,15 +28,16 @@ export async function verifiedUserOperationReceipt(clients: readonly PublicClien
     if (log.address.toLowerCase() !== entryPoint.toLowerCase()) return [];
     try {
       const { args } = decodeEventLog({ abi: [operationEvent], ...log });
-      if (args.userOpHash.toLowerCase() !== expected.userOpHash.toLowerCase() ||
+      if ((expected.userOpHash && args.userOpHash.toLowerCase() !== expected.userOpHash.toLowerCase()) ||
+        expected.excludedHashes?.has(args.userOpHash.toLowerCase()) ||
         args.sender.toLowerCase() !== expected.sender.toLowerCase() ||
         args.nonce !== expected.nonce ||
-        args.paymaster.toLowerCase() !== (expected.paymaster ?? zeroAddress).toLowerCase()) return [];
-      return [{ success: args.success, actualGasCost: args.actualGasCost }];
+        (expected.paymaster !== null && args.paymaster.toLowerCase() !== (expected.paymaster ?? zeroAddress).toLowerCase())) return [];
+      return [{ userOpHash: args.userOpHash, success: args.success, actualGasCost: args.actualGasCost }];
     } catch { return []; }
   }));
   const [event] = matches[0];
-  if (!event || matches.some(events => events.length !== 1 || events[0].success !== event.success || events[0].actualGasCost !== event.actualGasCost)) {
+  if (!event || matches.some(events => events.length !== 1 || events[0].userOpHash !== event.userOpHash || events[0].success !== event.success || events[0].actualGasCost !== event.actualGasCost)) {
     throw new Error("Receipt event mismatch");
   }
   return { ...event, transactionHash: first.transactionHash, blockNumber: first.blockNumber, blockHash: first.blockHash, receipts };

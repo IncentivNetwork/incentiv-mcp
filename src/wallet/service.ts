@@ -116,14 +116,16 @@ export class WalletService {
     permitted();
   }
   private spendingBalances(journal: Journal, tokens: string[], state?: ChainState): Promise<Spend> {
-    return this.reconcileX402Settlements(journal, true, { tokens, state });
+    return this.reconcileSettlements(journal, true, { tokens, state });
   }
 
-  private async reconcileX402Settlements(journal: Journal, forSpending: boolean, spend?: { tokens: string[]; state?: ChainState }): Promise<Spend> {
+  private async reconcileSettlements(journal: Journal, forSpending: boolean, spend?: { tokens: string[]; state?: ChainState }, mainOnly = false): Promise<Spend> {
     const recent = Date.now() - X402_RECONFIRM_MS;
     // A settlement past the reorg margin is marked final once, so it no longer needs the RPC on every wallet call.
-    const settled = journal.data.records.filter(r => r.intent.kind === "x402_payment" && !r.settlementFinal
-      && (r.settledBlock !== undefined || (r.consumedAt ?? 0) > recent)
+    const settled = journal.data.records.filter(r => !r.settlementFinal
+      && (r.intent.kind === "x402_payment"
+        ? !mainOnly && (r.settledBlock !== undefined || (r.consumedAt ?? 0) > recent)
+        : r.settledBlock !== undefined && r.settledBlockHash !== undefined)
       && r.nonce !== undefined && (r.status === "confirmed" || r.status === "reverted" || r.status === "superseded"));
     if (!settled.length && !spend) return {};
     const wallet = journal.session.envelope;
@@ -133,7 +135,7 @@ export class WalletService {
     const read = <T>(value: Promise<T>) => value.catch((error: unknown): never => {
       if (!forSpending && rpcFault(error) && settled.every(r => (r.consumedAt ?? 0) <= recent)) throw outage;
       // Every spend reads its balances here, so an x402 message only fits when x402 settlements were rechecked.
-      if (settled.length) rethrowX402RecheckError(error);
+      if (settled.some(r => r.intent.kind === "x402_payment")) rethrowX402RecheckError(error);
       rethrowSnapshotError(error);
     });
     try {
@@ -146,7 +148,7 @@ export class WalletService {
       const hashes = new Map<bigint, Hex>(), nonces = new Map<OperationRecord, bigint>();
       await pooled([
         ...heights.map(n => async () => { hashes.set(n, await read(this.chain.canonicalBlockHash(n))); }),
-        ...settled.map(r => async () => { nonces.set(r, await read(this.chain.laneNonce(wallet, BigInt(r.nonce!) >> 64n, block))); }),
+        ...settled.map(r => async () => { nonces.set(r, r.intent.kind === "x402_payment" ? await read(this.chain.laneNonce(wallet, BigInt(r.nonce!) >> 64n, block)) : snapshot.nonce); }),
       ], X402_SETTLEMENT_CONCURRENCY);
       const checks = settled.map(r => {
         const settledBlock = height(r), nonce = BigInt(r.nonce!);
@@ -154,7 +156,7 @@ export class WalletService {
         const hash = !behind && settledBlock !== undefined && r.settledBlockHash ? hashes.get(settledBlock) : undefined;
         const orphaned = behind || (hash !== undefined && hash.toLowerCase() !== r.settledBlockHash);
         // A lagging RPC also shows the lane unused, or a head below the settlement; the payment is held either way.
-        return { r, reopen: nonces.get(r) === nonce || orphaned, final: settledBlock !== undefined && block >= settledBlock + REORG_MARGIN_BLOCKS };
+        return { r, reopen: nonces.get(r)! <= nonce || orphaned, final: settledBlock !== undefined && block >= settledBlock + REORG_MARGIN_BLOCKS };
       });
       // Use the same height for balances and nonce reads. Discard the whole read if its block changed,
       // before changing any reservation or marking a settlement final.
@@ -163,7 +165,7 @@ export class WalletService {
         .finally(() => read(this.chain.assertCanonicalSnapshot(snapshot)));
       let finalized = false;
       for (const { r, reopen, final } of checks) {
-        if (reopen) await this.reopenX402Settlement(journal, r);
+        if (reopen) await this.reopenSettlement(journal, r);
         // A reorg may have occurred while the wallet was idle. The settlement was verified above before its checks retire.
         else if (final) { r.settlementFinal = true; r.sequence = ++journal.data.sequence; finalized = true; }
       }
@@ -175,7 +177,7 @@ export class WalletService {
     }
   }
 
-  private async reopenX402Settlement(journal: Journal, r: OperationRecord): Promise<void> {
+  private async reopenSettlement(journal: Journal, r: OperationRecord): Promise<void> {
     // consumedAt and settledBlockHash are kept: while the record is open they count for nothing, and if a lagging
     // RPC caused the reopen, the payment confirms again in the same block and keeps its original spend time.
     delete r.consumed;
@@ -185,15 +187,18 @@ export class WalletService {
     delete r.searchedBlock;
     delete r.discoveredBlock;
     delete r.retryLogs;
+    delete r.externalSearch;
+    delete r.externalUserOpHash;
     for (const replacement of [r.replacement, r.priorReplacement]) if (replacement) { delete replacement.searchedBlock; delete replacement.discoveredBlock; delete replacement.retryLogs; }
     const confirmed = r.status === "confirmed";
-    r.lastError = confirmed ? "x402_confirmation_rolled_back" : "x402_settlement_rolled_back";
-    const status = signedReplacements(r).length ? "superseding" : confirmed ? "submitted" : "submission_unknown";
+    const payment = r.intent.kind === "x402_payment";
+    r.lastError = payment ? (confirmed ? "x402_confirmation_rolled_back" : "x402_settlement_rolled_back") : "main_settlement_rolled_back";
+    const status = signedReplacements(r).length ? "superseding" : payment && confirmed ? "submitted" : "submission_unknown";
     await journal.transition(r, status);
   }
 
   private async reconcile(journal: Journal, forSpending = false): Promise<void> {
-    await this.reconcileX402Settlements(journal, forSpending);
+    await this.reconcileSettlements(journal, forSpending);
     // Connections are permanent: an unlink an earlier build left awaiting approval can never be approved, so it is cancelled.
     for (const r of journal.data.records) if (r.intent.kind === "unlink_agent" && (r.status === "preparing" || r.status === "approval_required")) {
       delete r.approval; r.lastError = "registry_unlink_unsupported"; await journal.transition(r, "cancelled");
@@ -206,7 +211,13 @@ export class WalletService {
     const state = () => shared ??= this.chain.state(journal.session.envelope);
     for (const r of journal.data.records.filter(r => ownsNonce(r.status))) {
       if (r.status === "signed" && r.intent.kind === "x402_payment") await this.reconcileSignedX402(journal, r, state);
-      if (r.status === "signed" || !ownsNonce(r.status)) continue;
+      if (!ownsNonce(r.status)) continue;
+      if (r.status === "signed") {
+        if (r.intent.kind === "x402_payment") continue;
+        const current = await state().catch(() => undefined);
+        if (!current || current.nonce <= BigInt(r.nonce!)) continue;
+        await journal.transition(r, "submission_unknown");
+      }
       if (r.status === "submitting") await journal.transition(r, "submission_unknown");
       try {
         const searched = searchProgress(r);
@@ -243,6 +254,7 @@ export class WalletService {
           await journal.transition(r, "superseded"); superseded = true; break;
         }
         if (superseded) continue;
+        if (!receipt && r.intent.kind !== "x402_payment" && await this.reconcileExternalNonce(journal, r, state)) continue;
         if (lookupFailure) throw lookupFailure.error;
         // For an x402 payment, submitted means the seller reported its settlement; keep that until the receipt shows.
         const settledBySeller = r.intent.kind === "x402_payment" && r.status === "submitted";
@@ -259,6 +271,7 @@ export class WalletService {
         if (gas < 0n) throw new WalletError("wallet_recovery_required", "Invalid persisted gas reservation");
         addSpend(spend, r.intent.gasToken, gas);
         if (receipt.registryError) r.lastError = receipt.registryError;
+        else if (r.lastError === "main_settlement_rolled_back") delete r.lastError;
         const blockHash = receipt.blockHash?.toLowerCase() as Hex | undefined;
         r.consumed = spend; r.consumedAt = sameSettlement(r, blockHash) ? r.consumedAt : Date.now(); r.transactionHash = receipt.transactionHash;
         if (receipt.blockNumber !== undefined) r.settledBlock = receipt.blockNumber.toString();
@@ -270,6 +283,28 @@ export class WalletService {
       }
     }
     await compactX402(journal);
+  }
+  /** Only a canonical event for this account and full nonce can settle a request using a different hash. */
+  private async reconcileExternalNonce(journal: Journal, r: OperationRecord, state: () => Promise<ChainState>): Promise<boolean> {
+    const current = await state().catch(() => undefined);
+    if (!current || current.nonce <= BigInt(r.nonce!)) return false;
+    const progress = digest(r.externalSearch ?? {});
+    const receipt = await this.chain.externalReceipt(r).catch(() => undefined);
+    if (!receipt?.externalUserOpHash || receipt.blockNumber === undefined || !receipt.blockHash) {
+      if (digest(r.externalSearch ?? {}) !== progress) { r.sequence = ++journal.data.sequence; await journal.save(); }
+      return false;
+    }
+    const blockHash = receipt.blockHash.toLowerCase() as Hex;
+    r.transactionHash = receipt.transactionHash;
+    r.settledBlock = receipt.blockNumber.toString();
+    r.consumedAt = sameSettlement(r, blockHash) ? r.consumedAt : Date.now();
+    r.settledBlockHash = blockHash;
+    r.externalUserOpHash = receipt.externalUserOpHash;
+    // The other operation's authorization is unknown. Keep this request's full reservation in the daily budget.
+    r.consumed = { ...r.reservation };
+    delete r.lastError;
+    await journal.transition(r, "superseded");
+    return true;
   }
   /**
    * Connections are permanent: an unlink an earlier build signed is never sent, whatever the current policy says.
@@ -325,8 +360,11 @@ export class WalletService {
       const transferOrSwap = kind === "transfer" || kind === "swap";
       if (transferOrSwap && r && unsignedReviewLapsed(r, now)) r = undefined;
       if ((r && r.intentHash !== digest(intent)) || (!r && (journal.data.probes?.some(p => p.requestId === requestId) || journal.data.archived?.some(a => a.requestId === requestId)))) throw new WalletError("idempotency_conflict", "This request ID is bound to a different intent");
-      // A finished request is returned as it is; only work that can still spend needs the strict settlement recheck.
-      if (r && terminal(r.status)) return result(r);
+      // Recheck recorded main-lane settlements without depending on unrelated x402 lanes.
+      if (r && terminal(r.status)) {
+        if (r.settledBlockHash !== undefined && !r.settlementFinal) await this.reconcileSettlements(journal, false, undefined, true);
+        if (terminal(r.status)) return result(r);
+      }
       await this.reconcile(journal, true);
       // Reconciliation may have just settled it, so it is returned rather than prepared again.
       if (r && terminal(r.status)) return result(r);
@@ -376,6 +414,8 @@ export class WalletService {
         if (existing && isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent);
         const state = await this.chain.state(s.envelope);
         const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state);
+        const previous = journal.data.records.find(holdsMainNonce);
+        if (previous) throw mainNoncePending(previous, "retry this request");
         assertDeploysOnce(state.deployed, journal);
         const used = journal.used();
         // First policy evaluation precedes building; violations may build an unsigned review candidate.
@@ -408,6 +448,8 @@ export class WalletService {
         if (isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent, fresh);
         if (kind === "swap") await this.chain.verifySwap(s.envelope, intent, limits, fresh);
         const freshBalances = await this.spendingBalances(journal, this.balanceTokens(limits), fresh);
+        const reopened = journal.data.records.find(holdsMainNonce);
+        if (reopened) throw mainNoncePending(reopened, "retry this request");
         assertDeploysOnce(fresh.deployed, journal);
         const finalViolations = policyViolations(limits, { ...this.registryPolicy(intent), token: intent.token, tokenOut: intent.tokenOut, amount: intent.amount, to: intent.to, swap: kind === "swap", slippage: intent.slippageBps, spend: validated.spend, used: journal.used(), balances: freshBalances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
         if (finalViolations.includes("exposure_limit") || (finalViolations.length && (!r.approval || r.approval.liveTest))) {
@@ -849,7 +891,7 @@ export class WalletService {
       if (r.status === "confirmed" && r.settlementFinal) throw new WalletError("rpc_unavailable", "The RPC shows this settled payment's nonce as unused, so it is behind; retry this request ID later. Nothing more was paid");
       if (r.status === "confirmed") {
         await this.chain.assertCanonicalSnapshot(state).catch(rethrowSnapshotError);
-        await this.reopenX402Settlement(journal, r);
+        await this.reopenSettlement(journal, r);
       }
       return { ...x402Result(r), content_delivered: false, next_action: `${r.lastError === "x402_confirmation_rolled_back" ? "The RPC no longer shows this payment's settlement: the chain reorganized, or the RPC is behind" : "The seller reported settling this payment, but it is not on chain yet"}, so this wallet does not send it again. Check get_agent_operation before buying again; once it shows confirmed, ${answerAdvice(req)}. Nothing more was paid. ${X402_UNKNOWN_ACTION(r.requestId)}` };
     }
@@ -998,7 +1040,7 @@ export class WalletService {
     return this.store.session(async s => {
       const journal = await Journal.open(s); await this.reconcile(journal);
       const key = id.toLowerCase();
-      const r = journal.data.records.find(r => r.requestId === key || r.userOpHash === key ||
+      const r = journal.data.records.find(r => r.requestId === key || r.userOpHash === key || r.externalUserOpHash === key ||
         r.replacement?.userOpHash === key || r.priorReplacement?.userOpHash === key);
       const archived = r ? undefined : journal.data.archived?.find(a => a.requestId === key || a.userOpHash === key ||
         a.replacementUserOpHash === key || a.priorReplacementUserOpHash === key);
@@ -1543,5 +1585,5 @@ function result(r: OperationRecord) {
   return { request_id: r.requestId, intent, registry_error: registryError, ...(lapsed ? { next_action: LAPSED_REVIEW_ACTION } : eventMissing ? { next_action: "The operation succeeded on-chain but its registry event was not found. Check get_agent_registry_status before relying on this change." } : registryError ? { next_action: registryNextAction(r.intent.kind, registryError) } : interrupted ? { next_action: `${r.lastError === "registry_factory_not_allowed" ? "The Agent Registry does not currently allow this account's factory. Retry with the same request ID once it does, while the Portal approval is still valid" : r.lastError === "registry_parent_not_eligible" ? "The Agent Registry does not currently accept this Portal account as a parent. Retry with the same request ID once it does, while the Portal approval is still valid"
       : r.lastError === "registry_limit_reached" ? "This Portal account has reached its agent limit. Retry with the same request ID if the limit changes, while the Portal approval is still valid"
       : r.lastError === "operation_pending" ? "Check the pending operation with get_agent_operation and retry with the same request ID once it settles"
-      : r.lastError === "registry_approval_outlasts_policy" ? "The Portal approval lasts past the local wallet policy's expiry. Once the user renews the policy with incentiv-mcp setup, retry with the same request ID while the Portal approval is still valid" : "A temporary RPC failure interrupted this request. Retry with the same request ID"}${r.reasons?.length ? "." : "; terminal approval is not needed."}` } : {}), status: r.status, user_op_hash: r.userOpHash, replacement_user_op_hash: r.replacement?.userOpHash, prior_replacement_user_op_hash: r.priorReplacement?.userOpHash, transaction_hash: r.transactionHash, actual_native_gas_cost_wei: nativeGas, reasons: r.status === "approval_required" ? r.reasons : undefined, attempts: r.attempts, last_error: ["confirmed", "reverted", "superseded"].includes(r.status) ? undefined : r.lastError };
+      : r.lastError === "registry_approval_outlasts_policy" ? "The Portal approval lasts past the local wallet policy's expiry. Once the user renews the policy with incentiv-mcp setup, retry with the same request ID while the Portal approval is still valid" : "A temporary RPC failure interrupted this request. Retry with the same request ID"}${r.reasons?.length ? "." : "; terminal approval is not needed."}` } : {}), status: r.status, user_op_hash: r.userOpHash, ...(r.externalUserOpHash ? { external_user_op_hash: r.externalUserOpHash } : {}), replacement_user_op_hash: r.replacement?.userOpHash, prior_replacement_user_op_hash: r.priorReplacement?.userOpHash, transaction_hash: r.transactionHash, actual_native_gas_cost_wei: nativeGas, reasons: r.status === "approval_required" ? r.reasons : undefined, attempts: r.attempts, last_error: ["confirmed", "reverted", "superseded"].includes(r.status) ? undefined : r.lastError };
 }

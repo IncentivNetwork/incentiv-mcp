@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
-import { encodeAbiParameters, encodeEventTopics, keccak256, parseAbiItem } from "viem";
+import { encodeAbiParameters, encodeEventTopics, keccak256, parseAbiItem, zeroAddress } from "viem";
 import { MAINNET } from "../src/config.ts";
 import { Ctx } from "../src/context.ts";
+import { operationEvent } from "../src/userop-receipt.ts";
 import { computeUserOpHash, encodeExecuteBatch } from "../src/userop.ts";
 import { buildSwapCalls, planRoute } from "../src/swap.ts";
 import { WalletChain } from "../src/wallet/chain.ts";
@@ -71,6 +72,66 @@ test("the final relay callback prevents a policy change during connection from b
   assert.equal(record.status, "signed"); assert.equal(record.attempts, 0); assert.equal(record.lastError, undefined);
   assert.notEqual(record.operation.signature, "0x");
   assert.deepEqual(record.reservation, { native: "1300" });
+});
+
+test("a reorg reopens a main-lane settlement before a new transfer can sign", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`, tx = `0x${"22".repeat(32)}`;
+  let nonce = 0n, canonical = blockHash;
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n });
+  f.chain.canonicalBlockHash = async () => canonical;
+
+  await f.service.send("transfer", args(id));
+  nonce = 1n;
+  f.setReceipt({ transactionHash: tx, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash });
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  nonce = 0n;
+  canonical = `0x${"33".repeat(32)}`;
+  f.setReceipt(undefined);
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "operation_pending" });
+  assert.equal(f.submissions.length, 1);
+  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { native: "1300" }));
+});
+
+test("a different canonical operation at the same nonce releases a main-lane request with conservative spend", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state;
+  const userOpHash = `0x${"44".repeat(32)}`, blockHash = `0x${"55".repeat(32)}`, tx = `0x${"66".repeat(32)}`;
+  const relay = f.chain.relay;
+  let nonce = 0n;
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n });
+  f.chain.canonicalBlockHash = async () => blockHash;
+  f.chain.relay = async () => { throw new Error("Submission outcome unknown"); };
+  assert.equal((await f.service.send("transfer", args(id))).status, "submission_unknown");
+  const [saved] = (await f.service.review(id)).records;
+  const sender = saved.operation.sender;
+  let eventNonce = 1n;
+  const log = () => ({
+    address: MAINNET.identity.entryPoint.address,
+    transactionHash: tx,
+    blockNumber: 10n,
+    blockHash,
+    args: { userOpHash, nonce: eventNonce, sender },
+    topics: encodeEventTopics({ abi: [operationEvent], eventName: "UserOperationEvent", args: { userOpHash, sender, paymaster: zeroAddress } }),
+    data: encodeAbiParameters([{ type: "uint256" }, { type: "bool" }, { type: "uint256" }, { type: "uint256" }], [eventNonce, true, 30n, 5n]),
+  });
+  f.chain.clients.splice(0, f.chain.clients.length, {
+    getBlockNumber: async () => 12n,
+    getBlock: async () => ({ hash: blockHash }),
+    readContract: async () => 1n,
+    getLogs: async ({ args }) => { assert.equal(args.sender, sender); return [log()]; },
+    getTransactionReceipt: async () => ({ status: "success", transactionHash: tx, blockHash, blockNumber: 10n, logs: [log()] }),
+  });
+  nonce = 1n;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+  eventNonce = 0n;
+  const result = await f.service.operation(id);
+  assert.equal(result.status, "superseded");
+  assert.equal(result.external_user_op_hash, userOpHash);
+  assert.equal(result.transaction_hash, tx);
+  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { native: "1300" }));
+  f.chain.relay = relay;
+  assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
 });
 
 test("a gas token the paymaster cannot take reaches the agent with its reason, not a generic failure", async t => {
