@@ -84,7 +84,7 @@ export function selectRequirements(required: PaymentRequired, cfg: Config, allow
     const partialHeader = paymentHeader(option, required.resource, {}, ZERO_HASH, ZERO_HASH, 9_999_999_999);
     return paymentHeadersFit(headers, Buffer.byteLength(partialHeader) + PAYMENT_OPERATION_HEADER_ROOM);
   });
-  if (supported.length && !options.length) throw new WalletError("x402_unsupported", "The payment terms and request headers are too large to send");
+  if (supported.length && !options.length) throw new WalletError("x402_invalid_response", "The payment terms and request headers are too large to send");
   const usable = options.find(allowed) ?? options[0];
   if (!usable) {
     const short = required.accepts.find(r => r && r.scheme === X402_SCHEME && r.network === X402_NETWORK && Number.isInteger(r.maxTimeoutSeconds) && r.maxTimeoutSeconds < X402_MIN_TIMEOUT_SECONDS);

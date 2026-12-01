@@ -279,7 +279,7 @@ test("x402 quotes and payments reject oversized terms and still select a fitting
   const quote = await f.service.x402Requirements({ url: URL_ });
   assert.equal(quote.payable, false);
   assert.match(quote.unsupported, /too large/);
-  await assert.rejects(f.service.payX402(purchase), { code: "x402_unsupported" });
+  await assert.rejects(f.service.payX402(purchase), { code: "x402_invalid_response" });
   assert.deepEqual(await f.records(), []);
 
   accepts = [large, requirements];
