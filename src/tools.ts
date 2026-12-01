@@ -600,13 +600,13 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         getPaymasterConfig(ctx).then(async pmCfg => ({ pmCfg, requiredUsdc: await requiredPaymentUsdc(ctx, pmCfg, sample) }))
           .catch(error => { if (!isTransportFailure(error)) throw error; return undefined; }),
         getFees(ctx).catch(error => { if (!isTransportFailure(error)) throw error; return undefined; }),
-        ctx.indexer.listAssetSample(maxAdditionalTokens).catch(() => undefined),
+        ctx.indexer.sampleAssetAddresses(maxAdditionalTokens).catch(() => undefined),
       ]);
       const addresses = new Map<string, Address>();
       for (const address of [
         pricing?.pmCfg.usdcToken, cfg.manifest.contracts.wcent.address,
         ...Object.values(cfg.manifest.canonicalTokens).map(pin => pin.address),
-        ...(discovery?.items ?? []).slice(0, maxAdditionalTokens).map(asset => asset.contract ?? asset.assetId),
+        ...(discovery ?? []),
       ]) {
         if (typeof address === "string" && isAddress(address) && !/^0x0{40}$/i.test(address)) addresses.set(address.toLowerCase(), address);
         if (addresses.size >= maxAdditionalTokens + 2) break;

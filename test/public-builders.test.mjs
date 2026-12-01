@@ -78,7 +78,10 @@ test("gas options survive explorer errors and bound optional token discovery", a
       cancel() { cancelled = true; },
     }));
     const items = [{ contract: usdc.toLowerCase() }, ...optional].map(({ contract }) => ({ address_hash: contract }));
-    return Response.json({ items, next_page_params: { page: 2 } });
+    return Response.json({
+      items: [null, {}, ...Array(24).fill({ address_hash: usdc.toLowerCase() }), ...items],
+      next_page_params: { page: 2 },
+    });
   });
   ctx.client = {
     getBlock: async () => {
@@ -126,6 +129,7 @@ test("gas options survive explorer errors and bound optional token discovery", a
   assert.equal(explorerRequests, 2);
   assert.deepEqual(limited.options.map(o => o.token), ["CENT", "USDC"]);
   assert.deepEqual(limited.temporarily_unavailable, [wcent]);
+  assert.ok(checked.includes(optional[0].contract));
   assert.ok(checked.length <= 24);
 
   pricingDown = true;

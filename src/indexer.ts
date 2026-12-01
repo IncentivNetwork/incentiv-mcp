@@ -1,3 +1,4 @@
+import { isAddress, zeroAddress, type Address } from "viem";
 import type { Config } from "./config.js";
 
 type Rec = Record<string, unknown>;
@@ -95,11 +96,19 @@ export class IndexerClient {
     return { total: undefined as number | undefined, items: raw.map(mapToken) };
   }
 
-  /** Optional gas-token discovery reads just the first ERC-20 page and bounds the decoded response. */
-  async listAssetSample(max: number) {
+  /** Discover distinct token addresses from one ERC-20 page with a bounded decoded body. */
+  async sampleAssetAddresses(max: number): Promise<Address[]> {
     const page = await this.get("/tokens", { type: "ERC-20" }, 256 * 1024);
     if (!Array.isArray(page?.items)) throw new Error("Explorer response has no token list");
-    return { items: (page.items as Rec[]).slice(0, max).map(mapToken) };
+    const addresses = new Set<Address>();
+    for (const item of page.items) {
+      if (addresses.size >= max) break;
+      const address: unknown = item?.address_hash;
+      if (typeof address === "string" && isAddress(address) && address !== zeroAddress) {
+        addresses.add(address.toLowerCase() as Address);
+      }
+    }
+    return [...addresses];
   }
 
   async getAsset(assetId: string) {
