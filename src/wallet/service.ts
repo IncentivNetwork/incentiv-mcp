@@ -823,8 +823,10 @@ export class WalletService {
       assertPolicyLive(limits, "it expired while the payment was prepared; nothing was paid");
       await this.canSubmit(s, r);
       assertX402Active(signal);
-      r.operation.signature = await this.signRaw(s, validated.hash);
+      const signature = await this.signRaw(s, validated.hash);
       await this.canSubmit(s, r);
+      assertX402Active(signal);
+      r.operation.signature = signature;
       await journal.transition(r, "signed"); // fsync completes before the payment leaves this computer.
     } catch (error) {
       if (error instanceof X402RequestCancelled && r.status === "preparing") {

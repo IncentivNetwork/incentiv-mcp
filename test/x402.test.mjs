@@ -304,6 +304,25 @@ test("cancelling during x402 simulation preserves a POST challenge for the same 
   assert.equal(f.seen.payments.length, 1);
 });
 
+test("cancelling during x402 signing leaves only the retryable POST challenge", async t => {
+  const f = await x402Fixture(t);
+  const controller = new AbortController();
+  const purchase = { url: URL_, method: "POST", body: "{}", max_amount: "0.05", request_id: randomUUID() };
+  const sign = f.service.signRaw.bind(f.service);
+  f.service.signRaw = async (...args) => {
+    const signature = await sign(...args);
+    controller.abort();
+    return signature;
+  };
+  await assert.rejects(f.service.payX402(purchase, controller.signal), /caller cancelled/);
+  assert.deepEqual(await f.records(), []);
+  await f.store.session(async s => assert.equal((await Journal.open(s)).data.probes[0].outcome, "payment_required"));
+  assert.equal(f.seen.payments.length, 0);
+
+  f.service.signRaw = sign;
+  assert.equal((await f.service.payX402(purchase)).status, "submitted");
+});
+
 test("the paid request budget includes the full request target", async () => {
   const required = { x402Version: 2, accepts: [requirements] };
   const request = { url: URL_ + "?value=" + "x".repeat(15 * 1024), headers: {} };
