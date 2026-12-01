@@ -1526,7 +1526,8 @@ function assertSpendPolicyLive(limits: Limits, record?: OperationRecord, now = D
   const recovery = record && ownsNonce(record.status)
     ? ` A signed operation still holds its nonce. Check its status or review a replacement with wallet operation resolve ${record.requestId} --replace.`
     : "";
-  throw new WalletError("policy_expired", `Local wallet policy has expired. Renew it with incentiv-mcp setup in your local terminal.${recovery}`);
+  const code = record && isRegistryIntent(record.intent) ? "policy_denied" : "policy_expired";
+  throw new WalletError(code, `Local wallet policy has expired. Renew it with incentiv-mcp setup in your local terminal.${recovery}`);
 }
 
 /** Policy expiry is checked again at the last moment before a payment is signed or first leaves this computer. */
