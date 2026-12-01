@@ -311,7 +311,7 @@ ${cfg.manifest.bridge.enabled ? `<section>
 ${cfg.manifest.bridge.enabled ? `<section>
   <p class="kicker">Bridge</p>
   <h2>What moves, and where</h2>
-  <p class="intro">The official Incentiv Bridge, over Hyperlane warp routes, connecting ${esc(chainNames.join(", "))}. Interchain fees are quoted live by <code>get_bridge_routes</code>.</p>
+  <p class="intro">The official Incentiv Bridge, over Hyperlane warp routes, connecting ${esc(chainNames.join(", "))}. Use <code>get_bridge_routes</code> with <code>include_gas: true</code> for live interchain fees.</p>
   <div class="tscroll"><table>
     <thead><tr><th>Token</th><th>Chains</th><th class="mono">Approval to bridge in?</th><th>Notes</th></tr></thead>
     <tbody>${routeRows}

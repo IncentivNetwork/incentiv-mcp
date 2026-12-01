@@ -210,8 +210,11 @@ test("bridge tools and remote broadcast verify remote pins on use while local to
     const address = "0x0000000000000000000000000000000000000001";
     const local = await client.callTool({ name: "get_account", arguments: { address } });
     assert.ok(!local.isError); assert.equal(calls.length, 0);
+    const listing = await client.callTool({ name: "get_bridge_routes", arguments: {} });
+    assert.ok(!listing.isError);
+    assert.ok(JSON.parse(listing.content[0].text).routes.length > 0);
+    assert.equal(calls.length, 0);
     for (const [name, input] of [
-      ["get_bridge_routes", {}],
       ["build_bridge_transfer", { token: "USDC", from_chain: "ethereum", amount: "1", sender: address }],
       ["build_bridge_transfer_out", { token: "USDC", to_chain: "ethereum", amount: "1", account: address, recipient: address }],
       ["get_bridge_status", { message_id: `0x${"00".repeat(32)}`, destination: "ethereum" }],
@@ -223,6 +226,17 @@ test("bridge tools and remote broadcast verify remote pins on use while local to
     }
     assert.ok(calls.some(c => c.url === cfg.endpoints.remoteChains.ethereum.rpcUrls[0]));
     assert.ok(calls.every(c => c.method !== "eth_sendRawTransaction"));
+
+    // The broken Ethereum RPC does not prevent building a Base route.
+    calls.length = 0;
+    t.mock.method(remoteClient(cfg, "base"), "readContract", async () => 1_000_000n);
+    const healthy = await client.callTool({
+      name: "build_bridge_transfer",
+      arguments: { token: "USDC", from_chain: "base", amount: "1", sender: address },
+    });
+    assert.ok(!healthy.isError, healthy.content[0].text);
+    assert.ok(calls.some(c => c.url === cfg.endpoints.remoteChains.base.rpcUrls[0]));
+    assert.ok(calls.every(c => c.url !== cfg.endpoints.remoteChains.ethereum.rpcUrls[0]));
   } finally { await client.close(); await bundle.server.close(); }
 });
 
@@ -342,6 +356,25 @@ test("bridge builders use manifest domains and the configured remote endpoint", 
   assert.equal(outbound.to, route.localRouter);
   assert.deepEqual(reads.filter((r) => r.functionName === "quoteGasPayment").map((r) => r.args[0]), [77, 88]);
   assert.equal(getBridgeConfig(cfg).remoteChains.base.chainId, 8453);
+});
+
+test("Ethereum USDT resets a positive allowance only when an increase is needed", async t => {
+  const cfg = structuredClone(MAINNET);
+  cfg.endpoints.remoteChains.ethereum.rpcUrls = ["https://usdt-allowance.example.test"];
+  const route = findRoute(cfg, "USDT", "ethereum");
+  let allowance = 1n;
+  t.mock.method(remoteClient(cfg, "ethereum"), "readContract", async ({ functionName }) => functionName === "allowance" ? allowance : 100n);
+  const account = "0x0000000000000000000000000000000000000001";
+  const abi = parseAbi(["function approve(address spender, uint256 amount) returns (bool)"]);
+  const { steps } = await buildInboundBridge(cfg, route, account, account, 2n);
+  assert.deepEqual(steps.map(step => step.step), ["reset_allowance", "approve", "transferRemote"]);
+  assert.deepEqual(steps.slice(0, 2).map(step => decodeFunctionData({ abi, data: step.data }).args), [
+    [route.remoteRouter, 0n], [route.remoteRouter, 2n],
+  ]);
+  allowance = 0n;
+  assert.deepEqual((await buildInboundBridge(cfg, route, account, account, 2n)).steps.map(step => step.step), ["approve", "transferRemote"]);
+  allowance = 2n;
+  assert.deepEqual((await buildInboundBridge(cfg, route, account, account, 2n)).steps.map(step => step.step), ["transferRemote"]);
 });
 
 test("bridge tools require an outbound destination and encode exact amounts in both directions", async t => {

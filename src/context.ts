@@ -102,14 +102,14 @@ export class Ctx {
   }
 
   /** Resolve a symbol, address, or the native symbol to a token. */
-  async resolveToken(ref: string): Promise<TokenInfo> {
+  async resolveToken(ref: string, { loadExplorer = true } = {}): Promise<TokenInfo> {
     const trimmed = ref.trim();
     if (trimmed.toUpperCase() === this.config.identity.nativeSymbol || trimmed.toLowerCase() === "native") {
       return this.nativeToken();
     }
     if (isAddress(trimmed)) {
       const key = trimmed.toLowerCase();
-      if (!this.tokenCache.has(key)) await this.loadTokenList();
+      if (loadExplorer && !this.tokenCache.has(key)) await this.loadTokenList();
       const listed = this.tokenCache.get(key);
       const address = getAddress(trimmed);
       const [symbol, name, decimals] = await Promise.all([

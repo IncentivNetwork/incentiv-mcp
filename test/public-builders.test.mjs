@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { decodeFunctionData, formatUnits } from "viem";
+import { decodeFunctionData, formatUnits, HttpRequestError } from "viem";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { MAINNET } from "../src/config.ts";
@@ -56,6 +56,51 @@ function data(response) {
   assert.ok(!response.isError, JSON.stringify(response));
   return JSON.parse(response.content[0].text);
 }
+
+test("gas options survive explorer errors and bound optional token discovery", async t => {
+  const ctx = new Ctx(structuredClone(MAINNET));
+  const wcent = ctx.config.manifest.contracts.wcent.address;
+  const optional = Array.from({ length: 100 }, (_, i) => ({ contract: `0x${(1000 + i).toString(16).padStart(40, "0")}` }));
+  const checked = [];
+  let explorerDown = true, poolDown = false;
+  ctx.indexer.listAssets = async ({ max }) => {
+    assert.equal(max, 24);
+    if (explorerDown) throw new Error("Explorer unavailable");
+    return { items: [{ contract: usdc.toLowerCase() }, ...optional] };
+  };
+  ctx.client = {
+    getBlock: async () => ({ baseFeePerGas: 1n }),
+    readContract: async ({ address, functionName, args }) => {
+      switch (functionName) {
+        case "usdcToken": return usdc;
+        case "usdcPoolFee": return 3000;
+        case "overheadGas": return 50000n;
+        case "maxVerificationGas": return 1000000n;
+        case "requiredPaymentUsdc": return 50000n;
+        case "name":
+        case "symbol": return address.toLowerCase() === usdc.toLowerCase() ? "USDC" : address.toLowerCase() === wcent.toLowerCase() ? "WCENT" : "OTHER";
+        case "decimals": return 6;
+        case "allowedPaymentToken": checked.push(args[0]); return false;
+        case "quoteExactInputSingle":
+          if (poolDown) throw new HttpRequestError({ url: "https://rpc.example.test", status: 503 });
+          return [1000000n];
+        default: assert.fail(functionName);
+      }
+    },
+  };
+  const client = await connect(t, ctx);
+  const call = async () => data(await client.callTool({ name: "get_gas_payment_options", arguments: {} }));
+  const fallback = await call();
+  assert.equal(fallback.discovery_available, false);
+  assert.deepEqual(fallback.options.map(o => o.token), ["CENT", "USDC", "WCENT"]);
+
+  explorerDown = false; poolDown = true; checked.length = 0;
+  const limited = await call();
+  assert.equal(limited.discovery_available, true);
+  assert.deepEqual(limited.options.map(o => o.token), ["CENT", "USDC"]);
+  assert.deepEqual(limited.temporarily_unavailable, [wcent]);
+  assert.ok(checked.length <= 24);
+});
 
 test("resolved token units come from chain and survive explorer refreshes, including zero decimals", async t => {
   const { ctx, reads } = context();

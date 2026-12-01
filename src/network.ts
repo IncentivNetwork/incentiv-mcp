@@ -96,9 +96,9 @@ async function verifyPins(url: string, pins: ContractPin[], block: Hex, request:
   }));
 }
 
-export type NetworkScope = "local" | "all" | "capability";
+export type NetworkScope = "local" | "all" | "capability" | { remoteChain: string; includeLocal: boolean };
 
-/** Always verify all local pins; bridge use also verifies remotes; capability approval also verifies the registry. */
+/** Verify the selected networks and their pins. Capability approval also checks the registry. */
 export async function verifyNetwork(cfg: Config, request: RpcRequest = rpcRequest, scope: NetworkScope = "all"): Promise<void> {
   parseConfig(cfg);
   const checkRegistry = scope === "capability" && !!cfg.manifest.agentRegistry;
@@ -141,10 +141,16 @@ export async function verifyNetwork(cfg: Config, request: RpcRequest = rpcReques
       throw new NetworkError("wallet_network_mismatch", `${label}: ${reason}`);
     }
   };
+  const selected = typeof scope === "object" ? scope : undefined;
+  const remoteNames = scope === "local" || !cfg.manifest.bridge.enabled ? []
+    : selected ? [selected.remoteChain] : Object.keys(cfg.manifest.bridge.remoteChains);
+  if (selected && (!remoteNames.length || !Object.hasOwn(cfg.manifest.bridge.remoteChains, selected.remoteChain))) {
+    throw new NetworkError("wallet_network_mismatch", "Unknown bridge network");
+  }
   await Promise.all([
-    ...cfg.endpoints.rpcUrls.map((url, index) => verifyChain(url, cfg.identity.chainId, [...localContractPins(cfg), ...(checkRegistry ? registryContractPins(cfg) : [])], true, `local RPC ${index + 1}`)),
-    ...(scope !== "local" && cfg.manifest.bridge.enabled ? Object.entries(cfg.manifest.bridge.remoteChains).flatMap(([name, chain]) =>
-      cfg.endpoints.remoteChains[name].rpcUrls.map((url, index) => verifyChain(url, chain.chainId, remoteContractPins(cfg, name), false, `${name} RPC ${index + 1}`))) : []),
+    ...(selected?.includeLocal === false ? [] : cfg.endpoints.rpcUrls.map((url, index) => verifyChain(url, cfg.identity.chainId, [...localContractPins(cfg), ...(checkRegistry ? registryContractPins(cfg) : [])], true, `local RPC ${index + 1}`))),
+    ...remoteNames.flatMap(name => cfg.endpoints.remoteChains[name].rpcUrls.map((url, index) =>
+      verifyChain(url, cfg.manifest.bridge.remoteChains[name].chainId, remoteContractPins(cfg, name), false, `${name} RPC ${index + 1}`))),
   ]);
 }
 

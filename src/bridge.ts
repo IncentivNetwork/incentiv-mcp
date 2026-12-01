@@ -103,7 +103,9 @@ export interface UnsignedStep {
   note?: string;
 }
 
-/** Bridge into Incentiv. Returns up to two transactions to send in order. */
+const ETHEREUM_USDT = "0xdac17f958d2ee523a2206206994597c13d831ec7";
+
+/** Bridge into Incentiv. Returns the allowance and transfer transactions in order. */
 export async function buildInboundBridge(
   cfg: Config,
   route: BridgeRoute,
@@ -129,15 +131,19 @@ export async function buildInboundBridge(
   const steps: UnsignedStep[] = [];
   // Only a collateral route needs an allowance.
   if (needsApproval && allowance < amount) {
-    steps.push({
-      step: "approve",
+    const approval = (step: string, value: bigint, note: string): UnsignedStep => ({
+      step,
       chain: route.chain,
       chainId: chain.chainId,
       to: route.remoteToken,
       value: "0x0",
-      data: encodeFunctionData({ abi: erc20, functionName: "approve", args: [route.remoteRouter, amount] }),
-      note: `Lets the bridge escrow ${route.token}. Current allowance is below the amount.`,
+      data: encodeFunctionData({ abi: erc20, functionName: "approve", args: [route.remoteRouter, value] }),
+      note,
     });
+    if (allowance > 0n && chain.chainId === 1 && route.remoteToken.toLowerCase() === ETHEREUM_USDT) {
+      steps.push(approval("reset_allowance", 0n, "Ethereum USDT requires resetting the existing allowance before increasing it."));
+    }
+    steps.push(approval("approve", amount, `Lets the bridge escrow ${route.token}. Current allowance is below the amount.`));
   }
   steps.push({
     step: "transferRemote",
