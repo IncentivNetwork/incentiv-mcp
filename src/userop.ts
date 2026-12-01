@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import {
   concatHex,
   createPublicClient,
@@ -172,15 +173,16 @@ const reportsRejection = (error: { code: number; message: string; data?: unknown
   || /revert|\bAA\d\d\b/i.test(error.message) || (typeof error.data === "string" && /^0x[0-9a-f]{8,}$/i.test(error.data));
 const wellFormedRpcError = (error: unknown) => !!error && typeof error === "object" && "code" in error && Number.isInteger(error.code) && "message" in error && typeof error.message === "string";
 
-export async function bundlerRpc(ctx: Ctx, method: string, params: unknown[]): Promise<unknown> {
+export async function bundlerRpc(ctx: Ctx, method: string, params: unknown[], signal?: AbortSignal): Promise<unknown> {
   let res: Response;
   try {
+    const timeout = AbortSignal.timeout(30_000);
     res = await fetch(ctx.config.endpoints.bundlerUrl, {
       method: "POST",
       redirect: "error",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-      signal: AbortSignal.timeout(30_000),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
   } catch (error) { throw new BundlerUnavailableError(`Bundler unreachable: ${(error as Error).message}`); }
   // Busy, or not a usable endpoint at all (a wrong URL or an expired key): neither says anything about the operation.
@@ -576,27 +578,40 @@ export async function broadcastUserOp(ctx: Ctx, op: UserOp): Promise<Hex> {
 
 /** Use provider data only to locate a bundle. Its outcome comes from the canonical EntryPoint event. */
 export async function waitForUserOp(ctx: Ctx, op: UserOp, userOpHash: Hex, timeoutMs = 90_000) {
-  const deadline = Date.now() + timeoutMs;
+  if (timeoutMs <= 0) return;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<undefined>(resolve => {
+    timer = setTimeout(() => { controller.abort(); resolve(undefined); }, timeoutMs);
+  });
+  try {
+    return await Promise.race([pollUserOp(ctx, op, userOpHash, controller.signal), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function pollUserOp(ctx: Ctx, op: UserOp, userOpHash: Hex, signal: AbortSignal) {
   const clients = [ctx.client, ...ctx.config.endpoints.rpcUrls.slice(1).map(url =>
     createPublicClient({ transport: http(url, { fetchOptions: { redirect: "error" }, timeout: 20_000, retryCount: 0 }) }),
   )];
   const entryPoint = ctx.config.identity.entryPoint.address;
-  while (Date.now() < deadline) {
+  while (!signal.aborted) {
     const tried = new Set<string>();
     const verify = (hash: unknown) => {
-      if (typeof hash !== "string" || !/^0x[0-9a-f]{64}$/i.test(hash) || tried.has(hash.toLowerCase())) return;
+      if (signal.aborted || typeof hash !== "string" || !/^0x[0-9a-f]{64}$/i.test(hash) || tried.has(hash.toLowerCase())) return;
       tried.add(hash.toLowerCase());
-      return verifiedUserOperationReceipt(clients, entryPoint, hash as Hex, { ...op, userOpHash }).catch(() => undefined);
+      return verifiedUserOperationReceipt(clients, entryPoint, hash as Hex, { ...op, userOpHash }, signal).catch(() => undefined);
     };
-    const hint = await bundlerRpc(ctx, "eth_getUserOperationReceipt", [userOpHash]).catch(() => undefined) as
+    const hint = await bundlerRpc(ctx, "eth_getUserOperationReceipt", [userOpHash], signal).catch(() => undefined) as
       { receipt?: { transactionHash?: unknown }; transactionHash?: unknown } | null | undefined;
     const bundled = await verify(hint?.receipt?.transactionHash ?? hint?.transactionHash);
     if (bundled) return bundled;
+    if (signal.aborted) return;
 
-    const indexed = await ctx.indexer.getUserOperation(userOpHash).catch(() => undefined);
+    const indexed = await ctx.indexer.getUserOperation(userOpHash, signal).catch(() => undefined);
     const receipt = await verify(indexed?.transactionHash);
     if (receipt) return receipt;
-    const remaining = deadline - Date.now();
-    if (remaining > 0) await new Promise(resolve => setTimeout(resolve, Math.min(3_000, remaining)));
+    await delay(3_000, undefined, { signal }).catch(() => undefined);
   }
 }

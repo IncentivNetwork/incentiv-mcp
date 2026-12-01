@@ -23,6 +23,7 @@ import {
 } from "./abi.js";
 import {
   broadcastUserOp,
+  BundlerUnavailableError,
   buildUserOpUnsigned,
   computeGasTokenAmount,
   computeUserOpHash,
@@ -1007,6 +1008,9 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       try {
         returnedHash = await broadcastUserOp(ctx, op);
       } catch (e) {
+        if (e instanceof BundlerUnavailableError) {
+          return err(`The bundler did not confirm submission. The operation may already have been submitted. Check ${userOpHash} before retrying.`);
+        }
         return err(`Bundler rejected the operation: ${describeEstimationError(e)}`);
       }
       if (typeof returnedHash !== "string" || returnedHash.toLowerCase() !== userOpHash.toLowerCase()) {
