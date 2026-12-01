@@ -266,6 +266,30 @@ test("x402 stops before writing a signed payment if disabled or cancelled during
   }
 });
 
+test("cancelling during x402 simulation preserves a POST challenge for the same request ID", async t => {
+  const f = await x402Fixture(t);
+  const controller = new AbortController();
+  const purchase = { url: URL_, method: "POST", body: "{}", max_amount: "0.05", request_id: randomUUID() };
+  const simulate = f.chain.simulate;
+  f.chain.simulate = async (...args) => {
+    await simulate(...args);
+    controller.abort();
+  };
+  await assert.rejects(f.service.payX402(purchase, controller.signal), /caller cancelled/);
+  assert.deepEqual(await f.records(), []);
+  assert.equal(f.seen.payments.length, 0);
+
+  f.chain.simulate = simulate;
+  assert.equal((await f.service.payX402(purchase)).status, "submitted");
+  assert.equal(f.seen.payments.length, 1);
+});
+
+test("the paid request budget includes the full request target", async () => {
+  const required = { x402Version: 2, accepts: [requirements] };
+  const request = { url: URL_ + "?value=" + "x".repeat(15 * 1024), headers: {} };
+  assert.throws(() => selectRequirements(required, MAINNET, undefined, false, request), { code: "x402_invalid_response" });
+});
+
 test("x402 quotes and payments reject oversized terms and still select a fitting offer", async t => {
   const f = await x402Fixture(t);
   const purchase = { url: URL_, max_amount: "0.05", request_id: randomUUID() };

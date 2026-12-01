@@ -54,7 +54,7 @@ const TEXTUAL = /^(text\/|application\/(json|ld\+json|problem\+json|xml|javascri
 
 /**
  * The resource's answer, for the agent. It is third-party content: the agent should treat it as data, never as
- * instructions. Text is returned as text; other content as base64 when small, otherwise only described.
+ * instructions. Text is returned as text, and other content as base64.
  */
 export function responseContent(response: HttpResponse) {
   const type = response.headers["content-type"]?.slice(0, 200) ?? "application/octet-stream";
