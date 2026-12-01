@@ -168,7 +168,7 @@ test("journal pressure compacts final main-lane history and retains request bind
   await f.service.send("transfer", args(id));
   f.setReceipt({ success: true, actualGasCost: 150n, transactionHash });
   assert.equal((await f.service.operation(id)).status, "confirmed");
-  const replacementHash = `0x${"88".repeat(32)}`;
+  const replacementHash = `0x${"88".repeat(32)}`, priorHash = `0x${"aa".repeat(32)}`;
   const hash = await f.store.session(async s => {
     const journal = await Journal.open(s), [current] = journal.data.records;
     const legacy = structuredClone(current);
@@ -177,6 +177,10 @@ test("journal pressure compacts final main-lane history and retains request bind
     legacy.intent = { ...intent, kind: "unlink_agent", registryParent, amount: "0" };
     legacy.intentHash = digest(legacy.intent);
     legacy.lastError = "registry_event_missing";
+    legacy.priorReplacement = { operation: { signature: "0x01" }, userOpHash: priorHash,
+      maxGasCost: "300", gasToken: registryParent, gasCharge: "1", signed: true, expiresAt: Date.now() };
+    legacy.replacement = { operation: { signature: "0x" }, userOpHash: `0x${"bb".repeat(32)}`,
+      maxGasCost: "400", signed: false, expiresAt: Date.now() };
     legacy.consumedAt = Date.now() - UNSIGNED_RETENTION_MS - 1000;
     current.settlementFinal = true;
     current.operation.padding = "0".repeat(9 * 1024 * 1024);
@@ -202,9 +206,13 @@ test("journal pressure compacts final main-lane history and retains request bind
     assert.equal(settled.status, "confirmed");
     assert.equal(settled.archived, true);
     assert.equal(settled.actual_native_gas_cost_wei, "150");
+    assert.equal(settled.replacement_user_op_hash, replacementHash);
   }
   const archivedLegacy = await f.service.operation(legacyId);
   assert.equal(archivedLegacy.archived, true);
+  assert.equal(archivedLegacy.replacement_user_op_hash, undefined);
+  assert.equal(archivedLegacy.prior_replacement_user_op_hash, priorHash);
+  assert.equal((await f.service.operation(priorHash)).request_id, legacyId);
   assert.equal(archivedLegacy.registry_error, "registry_event_missing");
   assert.match(archivedLegacy.next_action, /succeeded on-chain but its registry event was not found/);
   assert.equal((await f.service.send("transfer", args(id))).status, "confirmed");
@@ -220,6 +228,7 @@ test("journal pressure compacts final main-lane history and retains request bind
   const restored = await fixture(t, { root: join(f.parent, "restored"), existing: true });
   await restoreWallet(MAINNET, restored.store, snapshot, recovery);
   assert.equal((await restored.service.operation(replacementHash)).request_id, id);
+  assert.equal((await restored.service.operation(priorHash)).prior_replacement_user_op_hash, priorHash);
   await restored.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { native: "1150" }));
 });
 

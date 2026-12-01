@@ -1621,8 +1621,8 @@ function archivedMainResult(record: ArchivedMainOperation) {
     request_id: record.requestId, intent, status, archived: true, attempts: record.attempts,
     user_op_hash: record.userOpHash, transaction_hash: record.transactionHash,
     external_user_op_hash: record.externalUserOpHash,
-    replacement_user_op_hash: record.replacementHashes?.[0],
-    prior_replacement_user_op_hash: record.replacementHashes?.[1],
+    replacement_user_op_hash: record.replacementUserOpHash ?? record.replacementHashes?.[0],
+    prior_replacement_user_op_hash: record.priorReplacementUserOpHash ?? record.replacementHashes?.[1],
     actual_native_gas_cost_wei: nativeGas, registry_error: registryError,
     next_action: registryError === "registry_event_missing" ? REGISTRY_EVENT_MISSING_ACTION : registryError ? registryNextAction(intent.kind, registryError) : undefined,
   };

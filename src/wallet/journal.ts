@@ -97,7 +97,8 @@ const mainArchiveSchema = z.strictObject({
   intent: z.strictObject({ ...archivedIntentFields, kind: kind.exclude(["x402_payment"]) }),
   status: z.enum(["confirmed", "reverted", "superseded"]),
   userOpHash: hash, transactionHash: hash, externalUserOpHash: hash.optional(),
-  replacementHashes: z.array(hash).optional(), registryApprovalHash: hash.optional(), attempts: z.number().int().nonnegative(),
+  replacementHashes: z.array(hash).optional(), replacementUserOpHash: hash.optional(), priorReplacementUserOpHash: hash.optional(),
+  registryApprovalHash: hash.optional(), attempts: z.number().int().nonnegative(),
   consumed: z.record(tokenId, uint).optional(), consumedAt: z.number().int().optional(),
   lastError: z.string().optional(),
 });
@@ -114,11 +115,11 @@ function archiveMainOperation(record: OperationRecord, now: number): ArchivedMai
   // Older releases did not record block identity. Keep their already-settled verdicts for at least the full spend window.
   const legacy = record.settledBlockHash === undefined && record.consumedAt !== undefined && record.consumedAt <= now - SPEND_WINDOW_MS;
   if (!record.settlementFinal && !legacy) return;
-  const replacementHashes = signedReplacements(record).map(candidate => candidate.userOpHash);
   return {
     requestId: record.requestId, intentHash: record.intentHash, intent: { ...intent, kind: intent.kind }, status,
     userOpHash, transactionHash, attempts: record.attempts,
-    ...(replacementHashes.length ? { replacementHashes } : {}),
+    ...(record.replacement?.signed ? { replacementUserOpHash: record.replacement.userOpHash } : {}),
+    ...(record.priorReplacement ? { priorReplacementUserOpHash: record.priorReplacement.userOpHash } : {}),
     ...(registryApproval ? { registryApprovalHash: digest(registryApproval) } : {}),
     ...(record.externalUserOpHash ? { externalUserOpHash: record.externalUserOpHash } : {}),
     ...(record.consumed ? { consumed: record.consumed } : {}),
@@ -264,7 +265,8 @@ export class Journal {
   }
   archivedMainOperation(id: string): ArchivedMainOperation | undefined {
     return this.data.mainArchive?.find(record => record.requestId === id || record.userOpHash === id ||
-      record.externalUserOpHash === id || record.replacementHashes?.includes(id));
+      record.externalUserOpHash === id || record.replacementUserOpHash === id || record.priorReplacementUserOpHash === id ||
+      record.replacementHashes?.includes(id));
   }
   async transition(record: OperationRecord, status: OperationRecord["status"]): Promise<void> {
     if (!transitions[record.status].includes(status) || (record.intent.kind !== "x402_payment" && X402_ONLY_TRANSITIONS.includes(`${record.status}>${status}`))) throw new WalletError("wallet_recovery_required", "Invalid operation transition");
