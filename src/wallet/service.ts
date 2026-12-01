@@ -13,7 +13,7 @@ import { publicWallet, unlockWallet, WalletError } from "./keystore.js";
 import { RpcDisagreementError } from "./errors.js";
 import { rpcOutage } from "./outage.js";
 import { localWalletStore, type WalletSession, type WalletStore } from "./store.js";
-import { archivedSchema, Journal, digest, holdsMainNonce, intentSchema, ownsNonce, signedReplacements, terminal, unsignedReviewLapsed, type Intent, type OperationRecord } from "./journal.js";
+import { archivedSchema, Journal, digest, holdsMainNonce, intentSchema, ownsNonce, signedReplacements, terminal, unsignedReviewLapsed, type ArchivedMainOperation, type Intent, type OperationRecord } from "./journal.js";
 import { addSpend, authorize, limitsSchema, newAdministration, policyViolations, registryParentAllowed, x402QuoteViolations, x402Violations, type Limits, type Spend } from "./policy.js";
 import { MIN_SWAP_REMAINING_SECONDS, REORG_MARGIN_BLOCKS, SWAP_DEADLINE_SECONDS, WalletChain, isTransportFailure, type ChainState } from "./chain.js";
 import { validateOperation } from "./validate.js";
@@ -359,6 +359,11 @@ export class WalletService {
       const journal = await Journal.open(s);
       const intent = intentSchema.parse(await this.chain.normalize(kind, args).catch((error: unknown) => { throw rpcOutage(error); }));
       const now = Date.now();
+      const archived = journal.archivedMainOperation(requestId);
+      if (archived) {
+        if (archived.intentHash !== digest(intent)) throw new WalletError("idempotency_conflict", "This request ID is bound to a different intent");
+        return archivedMainResult(archived);
+      }
       let r = journal.data.records.find(r => r.requestId === requestId);
       const transferOrSwap = kind === "transfer" || kind === "swap";
       if (transferOrSwap && r && unsignedReviewLapsed(r, now)) r = undefined;
@@ -391,7 +396,8 @@ export class WalletService {
         const attempts = journal.data.records.filter(o => o.intent.kind === "link_agent" && digest(o.intent.registryApproval) === approval);
         const open = attempts.find(o => !terminal(o.status));
         if (open) throw new WalletError("operation_pending", `Request ${open.requestId} already holds this Portal approval; retry with that request ID`);
-        if (attempts.length >= MAX_LINK_ATTEMPTS) throw new WalletError("policy_denied", "This Portal approval has been tried too many times; obtain a fresh approval");
+        const archivedAttempts = journal.data.mainArchive?.filter(r => r.registryApprovalHash === approval).length ?? 0;
+        if (attempts.length + archivedAttempts >= MAX_LINK_ATTEMPTS) throw new WalletError("policy_denied", "This Portal approval has been tried too many times; obtain a fresh approval");
       }
       if (!existing && isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent);
       if (r?.status === "approval_required") {
@@ -401,7 +407,7 @@ export class WalletService {
       }
       // Transfers and swaps are journaled only once they await review or are signed: refusals take no capacity.
       const draft = !r && transferOrSwap;
-      if (draft) journal.pruneUnsigned(now);
+      if (draft) { await journal.reserveNewOperation(); journal.pruneUnsigned(now); }
       r ??= draft ? journal.draft(requestId, intent) : await journal.create(requestId, intent);
       // A new review request is refused, unjournaled, once too many already await review.
       const review = async (record: OperationRecord) => {
@@ -686,6 +692,7 @@ export class WalletService {
     const cfg = this.ctx.config, xcfg = x402Config(cfg);
     const limits = await this.enabled(s);
     const journal = await Journal.open(s); await this.reconcile(journal, true);
+    if (journal.archivedMainOperation(requestId)) throw new WalletError("idempotency_conflict", "This request ID is permanently bound to a wallet operation");
     const archived = journal.data.archived?.find(a => a.requestId === requestId);
     if (archived) {
       if (archived.request !== request) throw new WalletError("idempotency_conflict", "This request ID is permanently bound to a different request");
@@ -1048,6 +1055,8 @@ export class WalletService {
       const archived = r ? undefined : journal.data.archived?.find(a => a.requestId === key || a.userOpHash === key ||
         a.replacementUserOpHash === key || a.priorReplacementUserOpHash === key);
       if (archived) return archivedResult(archived);
+      const main = r ? undefined : journal.archivedMainOperation(key);
+      if (main) return archivedMainResult(main);
       if (!r) throw new WalletError("operation_not_found", "No journaled operation matches this ID or hash");
       // An x402 payment is shown as pay_x402_resource shows it, in USDC rather than atomic units.
       return operationResult(r);
@@ -1112,6 +1121,8 @@ export class WalletService {
       // Reconciliation archives a payment that ended without reaching a seller, possibly in this same pass.
       const archived = r ? undefined : journal.data.archived?.find(a => a.requestId === id);
       if (archived) return archivedResult(archived);
+      const main = r ? undefined : journal.archivedMainOperation(id);
+      if (main) return archivedMainResult(main);
       if (!r) throw new WalletError("operation_not_found", "Unknown request ID");
       if (r.status === "superseding") await this.submitReplacement(s, journal, r);
       // Only the seller submits an x402 payment; this wallet never relays it, and cancels it only by replacement.
@@ -1180,7 +1191,7 @@ export class WalletService {
       // A signed token-paid replacement can become unsendable: the bundler refuses the same bytes once the paymaster's
       // terms move. It may still land, so it is kept, but a native replacement may be reviewed over it, once.
       const overToken = !!r?.replacement?.signed && r.replacement.gasToken !== undefined && !r.priorReplacement;
-      const archived = r ? undefined : journal.data.archived?.find(a => a.requestId === id);
+      const archived = r ? undefined : journal.data.archived?.find(a => a.requestId === id) ?? journal.archivedMainOperation(id);
       if (archived) throw new WalletError("operation_pending", `Request ${id} already ended as ${archived.status} and is archived; it holds no nonce, so there is nothing to replace`);
       if (!r || !ownsNonce(r.status) || (r.replacement?.signed && !(overToken && nativeGas))) throw new WalletError("operation_pending", `Replacement requires an unresolved original operation without a signed replacement${overToken ? `; a signed replacement that pays gas in a token can be replaced once more with wallet operation resolve ${id} --replace --native-gas` : ""}`);
       if (r.priorReplacement && !nativeGas) throw new WalletError("operation_pending", `Request ${id} already has a signed token-paid replacement, so only a native one can follow it: run wallet operation resolve ${id} --replace --native-gas`);
@@ -1572,6 +1583,23 @@ const operationResult = (r: OperationRecord) => r.intent.kind === "x402_payment"
 function x402Result(r: OperationRecord) {
   const { accepted, resource, request, ...x402 } = r.intent.x402!;
   return { ...result(r), intent: { kind: r.intent.kind, amount: formatUnits(BigInt(r.intent.amount), USDC_DECIMALS), asset: "USDC", pay_to: r.intent.to, gas_token: r.intent.gasToken, scheme: X402_SCHEME, ...x402, maxAmount: formatUnits(BigInt(x402.maxAmount), USDC_DECIMALS) } };
+}
+
+function archivedMainResult(record: ArchivedMainOperation) {
+  const { intent, status, lastError } = record;
+  const registryError = lastError?.startsWith("registry_") ? lastError : undefined;
+  const consumedNative = record.consumed?.native;
+  const nativeGas = intent.gasToken === "native" && status !== "superseded" && consumedNative !== undefined
+    ? (BigInt(consumedNative) - (status === "confirmed" && intent.token === "native" ? BigInt(intent.amount) : 0n)).toString() : undefined;
+  return {
+    request_id: record.requestId, intent, status, archived: true, attempts: record.attempts,
+    user_op_hash: record.userOpHash, transaction_hash: record.transactionHash,
+    external_user_op_hash: record.externalUserOpHash,
+    replacement_user_op_hash: record.replacementHashes?.[0],
+    prior_replacement_user_op_hash: record.replacementHashes?.[1],
+    actual_native_gas_cost_wei: nativeGas, registry_error: registryError,
+    next_action: registryError ? registryNextAction(intent.kind, registryError) : undefined,
+  };
 }
 
 function result(r: OperationRecord) {

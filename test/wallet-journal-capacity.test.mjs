@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { MAINNET } from "../src/config.ts";
+import { backupWallet, restoreWallet } from "../src/wallet/backup.ts";
 import { fixture, args, password } from "../scripts/wallet-pipeline-fixture.mjs";
 import { Journal, REFUSED_RETENTION_MS, UNSIGNED_RETENTION_MS, digest } from "../src/wallet/journal.ts";
 import { assertNeedsApproval } from "../src/wallet/service.ts";
@@ -157,4 +160,76 @@ test("an interrupted retry and a cancelled review lapse a day after they were fi
   assert.equal((await f.service.send("transfer", overLimit(randomUUID()))).status, "approval_required");
   const ids = (await journalOf(f)).records.map(r => r.requestId);
   assert.ok(!ids.includes(interrupted) && !ids.includes(cancelled));
+});
+
+test("journal pressure compacts final main-lane history and retains request bindings and spend", async t => {
+  const f = await fixture(t), id = randomUUID(), legacyId = randomUUID();
+  const transactionHash = `0x${"77".repeat(32)}`;
+  await f.service.send("transfer", args(id));
+  f.setReceipt({ success: true, actualGasCost: 150n, transactionHash });
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  const replacementHash = `0x${"88".repeat(32)}`;
+  const hash = await f.store.session(async s => {
+    const journal = await Journal.open(s), [current] = journal.data.records;
+    const legacy = structuredClone(current);
+    legacy.requestId = legacyId;
+    legacy.consumedAt = Date.now() - UNSIGNED_RETENTION_MS - 1000;
+    current.settlementFinal = true;
+    current.operation.padding = "0".repeat(9 * 1024 * 1024);
+    current.replacement = { operation: { signature: "0x01" }, userOpHash: replacementHash, maxGasCost: "300", signed: true, expiresAt: Date.now() };
+    journal.data.records.push(legacy);
+    assert.deepEqual(journal.used(), { native: "1150" });
+    await journal.save();
+    return current.userOpHash;
+  });
+
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    assert.ok(journal.bytes > 8 * 1024 * 1024);
+    await journal.save();
+    assert.ok(journal.bytes < 16 * 1024);
+    assert.equal(journal.data.records.length, 0);
+    assert.equal(journal.data.mainArchive.length, 2);
+    assert.deepEqual(journal.used(), { native: "1150" });
+  });
+
+  for (const key of [id, hash, replacementHash]) {
+    const settled = await f.service.operation(key);
+    assert.equal(settled.status, "confirmed");
+    assert.equal(settled.archived, true);
+    assert.equal(settled.actual_native_gas_cost_wei, "150");
+  }
+  assert.equal((await f.service.operation(legacyId)).archived, true);
+  assert.equal((await f.service.send("transfer", args(id))).status, "confirmed");
+  await assert.rejects(f.service.send("transfer", overLimit(id)), { code: "idempotency_conflict" });
+  await assert.rejects(
+    f.service.payX402({ url: "https://seller.example.test/weather", request_id: id, max_amount: "0.05" }),
+    { code: "idempotency_conflict" },
+  );
+  assert.equal(f.submissions.length, 1);
+
+  const snapshot = join(f.parent, "compacted-backup.json"), recovery = Buffer.from("PUBLIC_COMPACTION_RECOVERY_CANARY");
+  await backupWallet(MAINNET, f.store, snapshot, password, recovery);
+  const restored = await fixture(t, { root: join(f.parent, "restored"), existing: true });
+  await restoreWallet(MAINNET, restored.store, snapshot, recovery);
+  assert.equal((await restored.service.operation(replacementHash)).request_id, id);
+  await restored.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { native: "1150" }));
+});
+
+test("journal admission preserves room for a pending receipt when no completed records can be compacted", async t => {
+  const f = await fixture(t), id = randomUUID(), next = randomUUID();
+  await f.service.send("transfer", args(id));
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    journal.data.records[0].operation.padding = "0".repeat(13 * 1024 * 1024);
+    await journal.save();
+  });
+  f.setReceipt({ success: true, actualGasCost: 150n, transactionHash: `0x${"99".repeat(32)}` });
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  await assert.rejects(f.service.send("transfer", args(next)), /nearly full/);
+  const after = await journalOf(f);
+  assert.equal(after.records.length, 1);
+  assert.equal(after.records[0].requestId, id);
+  assert.equal(after.records[0].status, "confirmed");
+  assert.equal(f.submissions.length, 1);
 });

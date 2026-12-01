@@ -262,8 +262,14 @@ passphrase. Saving the authenticated policy also requires network verification.
 Exception approval displays and binds the canonical intent, exact unsigned
 operation/hash, gas/payment limits, and swap minimum/deadline for at most five
 minutes. Retrying the same request ID consumes that exact approval. The journal
-keeps every signed request for the wallet's lifetime, except archived x402 payments
-you clear. Transfers and swaps are recorded only once they await review or are
+keeps every signed request ID for the wallet's lifetime, except archived x402
+payments you clear. When the journal grows, it compacts final main-lane operations
+into authenticated summaries with their hashes and daily spend. Records from
+older releases without a receipt block are eligible once outside the 24-hour
+spend window. Compacted records still bind their request IDs, and status can be
+looked up by operation hash. New operations pause at 12 MiB so pending settlement
+and recovery can still write within the 16 MiB journal limit. Older builds cannot
+open a journal or backup once it contains compacted main-lane history. Transfers and swaps are recorded only once they await review or are
 signed. New review requests are refused while 32 unsigned ones await review or were
 refused after it. A review nobody approves is removed a day after it was first
 recorded (retries do not extend this), one refused after review ten minutes after it
