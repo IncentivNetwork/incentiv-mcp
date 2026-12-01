@@ -95,13 +95,13 @@ export const archivedSchema = z.strictObject({
 });
 export const journalSchema = z.strictObject({
   schemaVersion: z.literal(1), walletId: z.string().uuid(), networkId: hash, manifestId: hash,
+  agentConsents: z.array(z.strictObject({ registry: address, parent: address, nonce: uint, deadline: uint, digest: hash })).max(256).optional(),
   approvedManifestIds: z.array(hash).optional(),
   approvedNetworkIds: z.array(hash).optional(),
   implementationUpgrade: z.strictObject({ previousManifestId: hash, manifestId: hash }).optional(),
   sequence: z.number().int().nonnegative(), records: z.array(recordSchema),
   probes: z.array(probeSchema).optional(),
   archived: z.array(archivedSchema).optional(),
-  agentConsents: z.array(z.strictObject({ registry: address, parent: address, nonce: uint, deadline: uint, digest: hash })).max(256).optional(),
 });
 export type JournalData = z.infer<typeof journalSchema>;
 export const journalApprovesManifest = (data: JournalData, id: string) => data.manifestId === id || !!data.approvedManifestIds?.includes(id);
