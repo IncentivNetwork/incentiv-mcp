@@ -25,6 +25,7 @@ import {
   broadcastUserOp,
   buildUserOpUnsigned,
   computeGasTokenAmount,
+  computeUserOpHash,
   getFees,
   getPaymasterConfig,
   requiredPaymentUsdc,
@@ -1001,25 +1002,24 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const raw = { ...args.user_operation };
       if (args.signature) raw.signature = args.signature;
       const op = userOpFromJson(raw);
-      let userOpHash;
+      const userOpHash = computeUserOpHash(op, cfg.identity.entryPoint.address, cfg.identity.chainId);
+      let returnedHash;
       try {
-        userOpHash = await broadcastUserOp(ctx, op);
+        returnedHash = await broadcastUserOp(ctx, op);
       } catch (e) {
         return err(`Bundler rejected the operation: ${describeEstimationError(e)}`);
       }
-      const receipt = args.wait === false ? undefined : await waitForUserOp(ctx, userOpHash);
-      const report = screening.report();
-      return ok(report.output({
+      if (typeof returnedHash !== "string" || returnedHash.toLowerCase() !== userOpHash.toLowerCase()) {
+        return err(`The bundler returned an unexpected operation hash. It may still have submitted the operation. Check ${userOpHash} before retrying.`);
+      }
+      const receipt = args.wait === false ? undefined : await waitForUserOp(ctx, op, userOpHash);
+      return ok({
         action: "USER OPERATION BROADCAST",
         user_op_hash: userOpHash,
-        status: receipt
-          ? receipt.success
-            ? "confirmed"
-            : `failed${receipt.reason ? `: ${report.text(publicErrorMessage(receipt.reason), "status")}` : ""}`
-          : "submitted (confirmation pending — check the explorer)",
+        status: receipt ? (receipt.success ? "confirmed" : "failed") : "submitted (confirmation pending — check the explorer)",
         transaction_hash: receipt?.transactionHash,
         explorer: ctx.explorerOp(userOpHash),
-      }));
+      });
     }),
   );
 

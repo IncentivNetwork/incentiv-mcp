@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { decodeFunctionData, formatUnits } from "viem";
+import { decodeFunctionData, encodeAbiParameters, encodeEventTopics, formatUnits, zeroAddress } from "viem";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { MAINNET } from "../src/config.ts";
 import { Ctx } from "../src/context.ts";
 import { accountAbi, erc20Abi, swapRouterAbi } from "../src/abi.ts";
+import { computeUserOpHash, userOpToJson, waitForUserOp } from "../src/userop.ts";
+import { operationEvent } from "../src/userop-receipt.ts";
 import { makeServer } from "../src/server.ts";
 
 const account = "0x0000000000000000000000000000000000000001";
@@ -140,4 +142,66 @@ test("plain transactions preserve zero and exact values but reject rounding and 
   assert.equal(rejected.isError, true);
   assert.match(rejected.content[0].text, /execution reverted/);
   assert.doesNotMatch(rejected.content[0].text, /CANARY/);
+});
+
+const hash = byte => `0x${byte.repeat(32)}`;
+const signedUserOp = {
+  sender: account,
+  nonce: 3n,
+  callData: "0x",
+  callGasLimit: 100n,
+  verificationGasLimit: 100n,
+  preVerificationGas: 100n,
+  maxFeePerGas: 10n,
+  maxPriorityFeePerGas: 1n,
+  signature: "0x01",
+};
+
+test("public broadcast rejects an unexpected bundler hash before polling", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(url, MAINNET.endpoints.bundlerUrl);
+    assert.equal(JSON.parse(options.body).method, "eth_sendUserOperation");
+    return Response.json({ result: hash("77") });
+  });
+  const response = await client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: userOpToJson(signedUserOp) } });
+  assert.equal(response.isError, true);
+  const expected = computeUserOpHash(signedUserOp, MAINNET.identity.entryPoint.address, MAINNET.identity.chainId);
+  assert.match(response.content[0].text, /unexpected operation hash/);
+  assert.ok(response.content[0].text.includes(expected));
+});
+
+test("public polling ignores a different operation and uses the verified EntryPoint outcome", async t => {
+  const entryPoint = MAINNET.identity.entryPoint.address;
+  const expected = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);
+  const bundled = hash("11"), indexed = hash("22"), blockHash = hash("33");
+  const ctx = new Ctx(MAINNET);
+  t.mock.method(globalThis, "fetch", async (_url, options) => {
+    assert.equal(JSON.parse(options.body).method, "eth_getUserOperationReceipt");
+    return Response.json({ result: { success: true, receipt: { transactionHash: bundled } } });
+  });
+  let verifiedHint = false;
+  ctx.indexer.getUserOperation = async () => verifiedHint ? { transactionHash: indexed, success: true } : { transactionHash: bundled, success: true };
+  ctx.client = {
+    getBlockNumber: async () => 10n,
+    getBlock: async () => ({ hash: blockHash }),
+    getTransactionReceipt: async ({ hash: transactionHash }) => ({
+      transactionHash,
+      status: "success",
+      blockHash,
+      blockNumber: 8n,
+      logs: [{
+        address: entryPoint,
+        topics: encodeEventTopics({ abi: [operationEvent], eventName: "UserOperationEvent", args: {
+          userOpHash: transactionHash === indexed ? expected : hash("44"), sender: account, paymaster: zeroAddress,
+        } }),
+        data: encodeAbiParameters([{ type: "uint256" }, { type: "bool" }, { type: "uint256" }, { type: "uint256" }], [3n, false, 123n, 30n]),
+      }],
+    }),
+  };
+  assert.equal(await waitForUserOp(ctx, signedUserOp, expected, 40), undefined);
+  verifiedHint = true;
+  const receipt = await waitForUserOp(ctx, signedUserOp, expected, 500);
+  assert.equal(receipt?.transactionHash, indexed);
+  assert.equal(receipt.success, false);
 });

@@ -1,5 +1,7 @@
 import {
   concatHex,
+  createPublicClient,
+  http,
   encodeAbiParameters,
   encodeFunctionData,
   keccak256,
@@ -14,6 +16,7 @@ import type { Ctx, TokenInfo } from "./context.js";
 import { NATIVE, ZERO32 } from "./context.js";
 import { isTransportFailure } from "./agent-registry.js";
 import { WalletError } from "./wallet/errors.js";
+import { verifiedUserOperationReceipt } from "./userop-receipt.js";
 import {
   accountAbi,
   accountFactoryAbi,
@@ -571,53 +574,29 @@ export async function broadcastUserOp(ctx: Ctx, op: UserOp): Promise<Hex> {
   return result as Hex;
 }
 
-export interface OpReceipt {
-  userOpHash: Hex;
-  success?: boolean;
-  transactionHash?: Hex;
-  blockNumber?: string;
-  actualGasCost?: string;
-  reason?: string;
-  raw?: unknown;
-}
-
-/** Poll for the operation receipt until it lands or times out. */
-export async function waitForUserOp(ctx: Ctx, userOpHash: Hex, timeoutMs = 90_000): Promise<OpReceipt | undefined> {
+/** Use provider data only to locate a bundle. Its outcome comes from the canonical EntryPoint event. */
+export async function waitForUserOp(ctx: Ctx, op: UserOp, userOpHash: Hex, timeoutMs = 90_000) {
   const deadline = Date.now() + timeoutMs;
+  const clients = [ctx.client, ...ctx.config.endpoints.rpcUrls.slice(1).map(url =>
+    createPublicClient({ transport: http(url, { fetchOptions: { redirect: "error" }, timeout: 20_000, retryCount: 0 }) }),
+  )];
+  const entryPoint = ctx.config.identity.entryPoint.address;
   while (Date.now() < deadline) {
-    try {
-      const r = (await bundlerRpc(ctx, "eth_getUserOperationReceipt", [userOpHash])) as Record<string, unknown> | null;
-      if (r) {
-        const receipt = (r.receipt ?? {}) as Record<string, unknown>;
-        return {
-          userOpHash,
-          success: r.success === true || r.success === "0x1" || r.success === "true",
-          transactionHash: (receipt.transactionHash ?? r.transactionHash) as Hex | undefined,
-          blockNumber: String(receipt.blockNumber ?? r.blockNumber ?? ""),
-          actualGasCost: r.actualGasCost !== undefined ? String(asBigInt(r.actualGasCost)) : undefined,
-          reason: typeof r.reason === "string" ? r.reason : undefined,
-        };
-      }
-    } catch {
-      // Bundler may not support receipt lookups; the explorer covers it.
-    }
-    try {
-      const uo = (await ctx.indexer.getUserOperation(userOpHash)) as Record<string, unknown> | null;
-      if (uo && (uo.hash || uo.blockNumber)) {
-        return {
-          userOpHash,
-          success: uo.success === true || uo.status === "success",
-          transactionHash: uo.transactionHash as Hex | undefined,
-          blockNumber: uo.blockNumber !== undefined ? String(uo.blockNumber) : undefined,
-          actualGasCost: uo.fee !== undefined ? String(uo.fee) : undefined,
-          reason: typeof uo.revertReason === "string" && uo.revertReason ? uo.revertReason : undefined,
-          raw: uo,
-        };
-      }
-    } catch {
-      /* not indexed yet */
-    }
-    await new Promise((r) => setTimeout(r, 3000));
+    const tried = new Set<string>();
+    const verify = (hash: unknown) => {
+      if (typeof hash !== "string" || !/^0x[0-9a-f]{64}$/i.test(hash) || tried.has(hash.toLowerCase())) return;
+      tried.add(hash.toLowerCase());
+      return verifiedUserOperationReceipt(clients, entryPoint, hash as Hex, { ...op, userOpHash }).catch(() => undefined);
+    };
+    const hint = await bundlerRpc(ctx, "eth_getUserOperationReceipt", [userOpHash]).catch(() => undefined) as
+      { receipt?: { transactionHash?: unknown }; transactionHash?: unknown } | null | undefined;
+    const bundled = await verify(hint?.receipt?.transactionHash ?? hint?.transactionHash);
+    if (bundled) return bundled;
+
+    const indexed = await ctx.indexer.getUserOperation(userOpHash).catch(() => undefined);
+    const receipt = await verify(indexed?.transactionHash);
+    if (receipt) return receipt;
+    const remaining = deadline - Date.now();
+    if (remaining > 0) await new Promise(resolve => setTimeout(resolve, Math.min(3_000, remaining)));
   }
-  return undefined;
 }
