@@ -171,12 +171,70 @@ test("public broadcast rejects an unexpected bundler hash before polling", async
   assert.ok(response.content[0].text.includes(expected));
 });
 
+test("public broadcast returns the local hash when submission is uncertain", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  t.mock.method(globalThis, "fetch", async () => { throw new Error("Connection closed"); });
+  const response = await client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: userOpToJson(signedUserOp) } });
+  const expected = computeUserOpHash(signedUserOp, MAINNET.identity.entryPoint.address, MAINNET.identity.chainId);
+  assert.equal(response.isError, true);
+  assert.match(response.content[0].text, /may already have been submitted/);
+  assert.ok(response.content[0].text.includes(expected));
+});
+
+test("public broadcast treats uncorrelated and non-RPC errors as uncertain", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  const rejection = { code: -32500, message: "AA24 signature error" };
+  const replies = [
+    new Response("proxy failed", { status: 400 }),
+    Response.json({ id: 2, error: rejection }, { status: 400 }),
+    Response.json({ id: 1, error: rejection }, { status: 400 }),
+  ];
+  t.mock.method(globalThis, "fetch", async () => replies.shift());
+  const expected = computeUserOpHash(signedUserOp, MAINNET.identity.entryPoint.address, MAINNET.identity.chainId);
+  const call = () => client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: userOpToJson(signedUserOp) } });
+  for (let i = 0; i < 2; i++) {
+    const response = await call();
+    assert.equal(response.isError, true);
+    assert.match(response.content[0].text, /may already have been submitted/);
+    assert.ok(response.content[0].text.includes(expected));
+  }
+  assert.match((await call()).content[0].text, /Bundler rejected the operation/);
+});
+
+test("public confirmation times out during receipt verification", { timeout: 2_000 }, async t => {
+  const ctx = new Ctx(MAINNET);
+  const entryPoint = MAINNET.identity.entryPoint.address;
+  const expected = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);
+  const transactionHash = hash("11"), blockHash = hash("22");
+  t.mock.method(globalThis, "fetch", async () => Response.json({ result: { transactionHash } }));
+  const pending = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  ctx.client = {
+    getTransactionReceipt: () => { started.resolve(); return pending.promise; },
+    getBlockNumber: t.mock.fn(async () => 10n),
+  };
+  ctx.indexer.getUserOperation = t.mock.fn(async () => undefined);
+  const confirmation = waitForUserOp(ctx, signedUserOp, expected, 25);
+  await started.promise;
+  assert.equal(await confirmation, undefined);
+  pending.resolve({ transactionHash, blockHash, blockNumber: 8n, status: "success", logs: [] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ctx.client.getBlockNumber.mock.callCount(), 0);
+  assert.equal(ctx.indexer.getUserOperation.mock.callCount(), 1);
+});
+
 test("public polling ignores a different operation and uses the verified EntryPoint outcome", async t => {
   const entryPoint = MAINNET.identity.entryPoint.address;
   const expected = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);
   const bundled = hash("11"), indexed = hash("22"), blockHash = hash("33");
   const ctx = new Ctx(MAINNET);
+  let stalledBundler;
+  let stall = false;
   t.mock.method(globalThis, "fetch", async (_url, options) => {
+    if (stall) {
+      stalledBundler = options.signal;
+      return new Promise((_, reject) => options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true }));
+    }
     assert.equal(JSON.parse(options.body).method, "eth_getUserOperationReceipt");
     return Response.json({ result: { success: true, receipt: { transactionHash: bundled } } });
   });
@@ -204,4 +262,9 @@ test("public polling ignores a different operation and uses the verified EntryPo
   const receipt = await waitForUserOp(ctx, signedUserOp, expected, 500);
   assert.equal(receipt?.transactionHash, indexed);
   assert.equal(receipt.success, false);
+
+  stall = true;
+  const explorerReceipt = await waitForUserOp(ctx, signedUserOp, expected, 500);
+  assert.equal(explorerReceipt?.transactionHash, indexed);
+  assert.equal(stalledBundler.aborted, true);
 });

@@ -189,6 +189,49 @@ test("a reorg reopens a main-lane settlement before a new transfer can sign", as
   await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { native: "1300" }));
 });
 
+test("a reorg holds a signed replacement until the earlier main nonce settles", async t => {
+  const f = await fixture(t), earlier = randomUUID(), later = randomUUID();
+  const originalState = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`, tx = `0x${"22".repeat(32)}`;
+  let nonce = 0n, canonical = blockHash;
+  f.chain.state = async () => ({ ...await originalState(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+
+  // Save the later request's unsigned review first so journal order differs from nonce order.
+  const laterArgs = { ...args(later), to: "0x0000000000000000000000000000000000000003" };
+  assert.equal((await f.service.send("transfer", laterArgs)).status, "approval_required");
+  await f.service.send("transfer", args(earlier));
+  nonce = 1n;
+  f.chain.receipt = async record => record.requestId === earlier && nonce > 0n
+    ? { transactionHash: tx, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash: canonical }
+    : undefined;
+  assert.equal((await f.service.operation(earlier)).status, "confirmed");
+  assert.equal((await f.service.send("transfer", laterArgs)).status, "approval_required");
+  const [review] = (await f.service.review(later)).records;
+  await f.service.approve(later, password, digest(review));
+  assert.equal((await f.service.send("transfer", laterArgs)).status, "submitted");
+  nonce = 0n;
+  canonical = `0x${"33".repeat(32)}`;
+  await assert.rejects(f.service.resolve(later, password), { code: "operation_pending", message: new RegExp(earlier) });
+  assert.equal(f.submissions.length, 2);
+
+  nonce = 1n;
+  const [replacement] = (await f.service.reviewReplacement(later)).records;
+  assert.equal((await f.service.replace(later, password, digest(replacement))).status, "superseding");
+  assert.equal(f.submissions.length, 3);
+
+  nonce = 0n;
+  canonical = `0x${"44".repeat(32)}`;
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "operation_pending", message: new RegExp(earlier) });
+  await assert.rejects(f.service.resolve(later, password), { code: "operation_pending", message: new RegExp(earlier) });
+  assert.equal(f.submissions.length, 3);
+  assert.equal((await f.service.operation(later)).attempts, 2);
+
+  nonce = 1n;
+  assert.equal((await f.service.resolve(later, password)).status, "superseding");
+  assert.equal(f.submissions.length, 4);
+});
+
 test("a different canonical operation at the same nonce releases a main-lane request with conservative spend", async t => {
   const f = await fixture(t), id = randomUUID(), state = f.chain.state;
   const userOpHash = `0x${"44".repeat(32)}`, blockHash = `0x${"55".repeat(32)}`, tx = `0x${"66".repeat(32)}`;

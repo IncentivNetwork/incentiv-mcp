@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import {
   concatHex,
   createPublicClient,
@@ -172,15 +173,16 @@ const reportsRejection = (error: { code: number; message: string; data?: unknown
   || /revert|\bAA\d\d\b/i.test(error.message) || (typeof error.data === "string" && /^0x[0-9a-f]{8,}$/i.test(error.data));
 const wellFormedRpcError = (error: unknown) => !!error && typeof error === "object" && "code" in error && Number.isInteger(error.code) && "message" in error && typeof error.message === "string";
 
-export async function bundlerRpc(ctx: Ctx, method: string, params: unknown[]): Promise<unknown> {
+export async function bundlerRpc(ctx: Ctx, method: string, params: unknown[], signal?: AbortSignal): Promise<unknown> {
   let res: Response;
   try {
+    const timeout = AbortSignal.timeout(30_000);
     res = await fetch(ctx.config.endpoints.bundlerUrl, {
       method: "POST",
       redirect: "error",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-      signal: AbortSignal.timeout(30_000),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
   } catch (error) { throw new BundlerUnavailableError(`Bundler unreachable: ${(error as Error).message}`); }
   // Busy, or not a usable endpoint at all (a wrong URL or an expired key): neither says anything about the operation.
@@ -189,10 +191,17 @@ export async function bundlerRpc(ctx: Ctx, method: string, params: unknown[]): P
   if (unusable) throw new BundlerUnavailableError(`Bundler HTTP ${res.status}`);
   // Another error status is about the request; its body, if it is an RPC error, says why.
   const refused = !busy && !res.ok;
-  const unreadable = (detail: string) => busy ? new BundlerUnavailableError(`Bundler HTTP ${res.status}`) : refused ? new Error(`Bundler HTTP ${res.status}`) : new BundlerUnavailableError(detail);
+  const unreadable = (detail: string) => {
+    if (!res.ok) {
+      const message = `Bundler HTTP ${res.status}`;
+      return busy || method === "eth_sendUserOperation" ? new BundlerUnavailableError(message) : new Error(message);
+    }
+    return new BundlerUnavailableError(detail);
+  };
   let body: unknown;
   try { body = await res.json(); } catch { throw unreadable("Bundler answer is not valid JSON"); }
   if (!body || typeof body !== "object" || Array.isArray(body)) throw unreadable("Bundler answer is not an RPC response");
+  if ("id" in body && body.id !== 1) throw new BundlerUnavailableError("Bundler answer has a mismatched RPC ID");
   // A success may carry "error": null, and an error may carry "result": null.
   const errorOnly = "error" in body && body.error != null && wellFormedRpcError(body.error) && (!("result" in body) || body.result === null);
   // Some bundlers send a rejected operation's RPC error with HTTP 500. Any other busy answer, a rate limiter's own
@@ -576,27 +585,48 @@ export async function broadcastUserOp(ctx: Ctx, op: UserOp): Promise<Hex> {
 
 /** Use provider data only to locate a bundle. Its outcome comes from the canonical EntryPoint event. */
 export async function waitForUserOp(ctx: Ctx, op: UserOp, userOpHash: Hex, timeoutMs = 90_000) {
-  const deadline = Date.now() + timeoutMs;
+  if (timeoutMs <= 0) return;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<undefined>(resolve => {
+    timer = setTimeout(() => { controller.abort(); resolve(undefined); }, timeoutMs);
+  });
+  try {
+    return await Promise.race([pollUserOp(ctx, op, userOpHash, controller.signal), deadline]);
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+
+async function pollUserOp(ctx: Ctx, op: UserOp, userOpHash: Hex, signal: AbortSignal) {
   const clients = [ctx.client, ...ctx.config.endpoints.rpcUrls.slice(1).map(url =>
     createPublicClient({ transport: http(url, { fetchOptions: { redirect: "error" }, timeout: 20_000, retryCount: 0 }) }),
   )];
   const entryPoint = ctx.config.identity.entryPoint.address;
-  while (Date.now() < deadline) {
-    const tried = new Set<string>();
-    const verify = (hash: unknown) => {
-      if (typeof hash !== "string" || !/^0x[0-9a-f]{64}$/i.test(hash) || tried.has(hash.toLowerCase())) return;
-      tried.add(hash.toLowerCase());
-      return verifiedUserOperationReceipt(clients, entryPoint, hash as Hex, { ...op, userOpHash }).catch(() => undefined);
+  while (!signal.aborted) {
+    const checked = new Map<string, ReturnType<typeof verifiedUserOperationReceipt>>();
+    const verify = async (hint: unknown) => {
+      signal.throwIfAborted();
+      if (typeof hint !== "string" || !/^0x[0-9a-f]{64}$/i.test(hint)) throw new Error("No bundle hint");
+      const hash = hint.toLowerCase() as Hex;
+      let pending = checked.get(hash);
+      if (!pending) {
+        pending = verifiedUserOperationReceipt(clients, entryPoint, hash, { ...op, userOpHash }, signal);
+        checked.set(hash, pending);
+      }
+      const receipt = await pending;
+      if (!receipt) throw new Error("Bundle confirmation pending");
+      return receipt;
     };
-    const hint = await bundlerRpc(ctx, "eth_getUserOperationReceipt", [userOpHash]).catch(() => undefined) as
-      { receipt?: { transactionHash?: unknown }; transactionHash?: unknown } | null | undefined;
-    const bundled = await verify(hint?.receipt?.transactionHash ?? hint?.transactionHash);
-    if (bundled) return bundled;
-
-    const indexed = await ctx.indexer.getUserOperation(userOpHash).catch(() => undefined);
-    const receipt = await verify(indexed?.transactionHash);
+    const bundled = bundlerRpc(ctx, "eth_getUserOperationReceipt", [userOpHash], signal).then(result => {
+      const hint = result as { receipt?: { transactionHash?: unknown }; transactionHash?: unknown } | null | undefined;
+      return verify(hint?.receipt?.transactionHash ?? hint?.transactionHash);
+    });
+    const indexed = ctx.indexer.getUserOperation(userOpHash, signal).then(result => verify(result?.transactionHash));
+    // Either locator can produce a verified receipt while the other is slow or unavailable.
+    const receipt = await Promise.any([bundled, indexed]).catch(() => undefined);
     if (receipt) return receipt;
-    const remaining = deadline - Date.now();
-    if (remaining > 0) await new Promise(resolve => setTimeout(resolve, Math.min(3_000, remaining)));
+    await delay(3_000, undefined, { signal }).catch(() => undefined);
   }
 }
