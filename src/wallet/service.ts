@@ -583,12 +583,16 @@ export class WalletService {
     const authorized = this.store.session(async s => {
       listed = await checkPolicy(s);
       assertX402Active(signal);
-      const beforeWrite = async () => {
+      const authorizeWrite = async (write: () => void) => {
         await authorized;
         assertX402Active(signal);
-        listed = await this.store.session(checkPolicy);
+        await this.store.session(async current => {
+          listed = await checkPolicy(current);
+          await current.assertOwned();
+          write();
+        });
       };
-      const pending = this.http({ ...req, signal, beforeWrite, maxBytes: MAX_RESPONSE_BYTES, timeoutMs: UNPAID_REQUEST_TIMEOUT_MS })
+      const pending = this.http({ ...req, signal, authorizeWrite, maxBytes: MAX_RESPONSE_BYTES, timeoutMs: UNPAID_REQUEST_TIMEOUT_MS })
         .then(response => ({ response }), (error: unknown) => ({ error }));
       return { pending };
     });

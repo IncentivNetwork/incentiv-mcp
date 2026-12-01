@@ -279,7 +279,7 @@ test("an unpaid POST quote checks wallet disable before transmission", async t =
   f.service.http = async req => {
     await released.promise;
     await f.store.disable();
-    await req.beforeWrite();
+    await req.authorizeWrite(() => assert.fail("A disabled wallet must not transmit"));
     return mock(req);
   };
   await assert.rejects(f.service.x402Requirements({ url: URL_, method: "POST", body: "{}" }), { code: "wallet_locked" });
@@ -1371,8 +1371,11 @@ test("a quote starts before releasing the authorized wallet session and does not
     try { return await work(session); }
     finally { events.push("session released"); }
   } };
-  const http = () => {
+  const written = Promise.withResolvers();
+  const http = async req => {
     events.push("request started");
+    await req.authorizeWrite(() => events.push("request written"));
+    written.resolve();
     return httpResponse.promise;
   };
   const service = new WalletService(new Ctx(MAINNET), store, undefined, undefined, http);
@@ -1381,9 +1384,8 @@ test("a quote starts before releasing the authorized wallet session and does not
     return result;
   });
   try {
-    // The stubs do no I/O. Let the session and request start run while holding the response back.
-    await Promise.race([quote, new Promise(resolve => setImmediate(resolve))]);
-    assert.deepEqual(events, ["session opened", "request started", "session released"]);
+    await Promise.race([quote, written.promise]);
+    assert.deepEqual(events, ["session opened", "request started", "session released", "session opened", "request written", "session released"]);
   } finally {
     httpResponse.resolve({ status: 200, headers: {}, body: Buffer.from("{}"), truncated: false });
   }

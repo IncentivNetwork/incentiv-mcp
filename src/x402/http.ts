@@ -20,6 +20,8 @@ export interface HttpRequest {
   timeoutMs?: number;
   /** Check authorization after TLS and before writing any request bytes. */
   beforeWrite?: () => Promise<void>;
+  /** Keep authorization active through the synchronous request write. */
+  authorizeWrite?: (write: () => void) => Promise<void>;
   signal?: AbortSignal;
 }
 export interface HttpResponse {
@@ -160,20 +162,24 @@ export const httpsTransport: HttpTransport = (req) => new Promise((resolve, reje
   const cancel = () => { if (!writing) call.destroy(new X402RequestCancelled()); };
   const begin = async () => {
     if (call.destroyed) return;
-    try {
-      await req.beforeWrite?.();
+    const write = () => {
       if (req.signal?.aborted) throw new X402RequestCancelled();
       if (call.destroyed) return;
       // Let the response complete after transmission so settlement evidence can still be recorded.
       writing = true;
       req.signal?.removeEventListener("abort", cancel);
       call.end(body);
+    };
+    try {
+      if (req.authorizeWrite) await req.authorizeWrite(write);
+      else { await req.beforeWrite?.(); write(); }
     } catch (error) {
-      call.destroy(error instanceof Error ? error : new Error("Request authorization failed"));
+      if (writing) call.destroy(new Error("The request may have been sent before its wallet session ended"));
+      else call.destroy(error instanceof Error ? error : new Error("Request authorization failed"));
     }
   };
   call.on("socket", socket => {
-    const ready = () => { connected = true; if (req.beforeWrite || req.signal) void begin(); };
+    const ready = () => { connected = true; if (req.authorizeWrite || req.beforeWrite || req.signal) void begin(); };
     if (call.reusedSocket) ready();
     else socket.once("secureConnect", ready);
   });
@@ -187,6 +193,6 @@ export const httpsTransport: HttpTransport = (req) => new Promise((resolve, reje
     reject(error);
   });
   if (req.signal?.aborted) cancel();
-  else if (req.signal || req.beforeWrite) req.signal?.addEventListener("abort", cancel, { once: true });
+  else if (req.signal || req.beforeWrite || req.authorizeWrite) req.signal?.addEventListener("abort", cancel, { once: true });
   else { writing = true; call.end(body); }
 });
