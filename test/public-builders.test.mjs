@@ -63,7 +63,7 @@ test("gas options survive explorer errors and bound optional token discovery", a
   const wcent = ctx.config.manifest.contracts.wcent.address;
   const optional = Array.from({ length: 100 }, (_, i) => ({ contract: `0x${(1000 + i).toString(16).padStart(40, "0")}` }));
   const checked = [];
-  let explorerDown = true, poolDown = false;
+  let explorerDown = true, poolDown = false, pricingDown = false;
   let explorerRequests = 0, cancelled = false;
   t.mock.method(globalThis, "fetch", async url => {
     explorerRequests++;
@@ -86,7 +86,9 @@ test("gas options survive explorer errors and bound optional token discovery", a
         case "usdcPoolFee": return 3000;
         case "overheadGas": return 50000n;
         case "maxVerificationGas": return 1000000n;
-        case "requiredPaymentUsdc": return 50000n;
+        case "requiredPaymentUsdc":
+          if (pricingDown) throw new HttpRequestError({ url: "https://rpc.example.test", status: 503 });
+          return 50000n;
         case "name":
         case "symbol": return address.toLowerCase() === usdc.toLowerCase() ? "USDC" : address.toLowerCase() === wcent.toLowerCase() ? "WCENT" : "OTHER";
         case "decimals": return 6;
@@ -113,6 +115,12 @@ test("gas options survive explorer errors and bound optional token discovery", a
   assert.deepEqual(limited.options.map(o => o.token), ["CENT", "USDC"]);
   assert.deepEqual(limited.temporarily_unavailable, [wcent]);
   assert.ok(checked.length <= 24);
+
+  pricingDown = true;
+  const nativeOnly = await call();
+  assert.equal(nativeOnly.token_pricing_available, false);
+  assert.deepEqual(nativeOnly.options.map(o => o.token), ["CENT"]);
+  assert.equal(limited.token_pricing_available, true);
 });
 
 test("resolved token units come from chain and survive explorer refreshes, including zero decimals", async t => {

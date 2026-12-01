@@ -595,23 +595,22 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     wrap(async (args: { address?: string }) => {
       const account = args.address ? ctx.resolveAccount(args.address) : undefined;
       const maxAdditionalTokens = 24;
-      const [pmCfg, fees, discovery] = await Promise.all([
-        getPaymasterConfig(ctx),
+      const sample = { callGasLimit: 350_000n, verificationGasLimit: 400_000n, preVerificationGas: 60_000n };
+      const [pricing, fees, discovery] = await Promise.all([
+        getPaymasterConfig(ctx).then(async pmCfg => ({ pmCfg, requiredUsdc: await requiredPaymentUsdc(ctx, pmCfg, sample) }))
+          .catch(error => { if (!isTransportFailure(error)) throw error; return undefined; }),
         getFees(ctx),
         ctx.indexer.listAssetSample(maxAdditionalTokens).catch(() => undefined),
       ]);
       const addresses = new Map<string, Address>();
       for (const address of [
-        pmCfg.usdcToken, cfg.manifest.contracts.wcent.address,
+        pricing?.pmCfg.usdcToken, cfg.manifest.contracts.wcent.address,
         ...Object.values(cfg.manifest.canonicalTokens).map(pin => pin.address),
         ...(discovery?.items ?? []).slice(0, maxAdditionalTokens).map(asset => asset.contract ?? asset.assetId),
       ]) {
         if (typeof address === "string" && isAddress(address) && !/^0x0{40}$/i.test(address)) addresses.set(address.toLowerCase(), address);
         if (addresses.size >= maxAdditionalTokens + 2) break;
       }
-      // Representative gas for a sponsored token transfer.
-      const sample = { callGasLimit: 350_000n, verificationGasLimit: 400_000n, preVerificationGas: 60_000n };
-      const requiredUsdc = await requiredPaymentUsdc(ctx, pmCfg, sample);
       const options: Record<string, unknown>[] = [
         {
           token: cfg.identity.nativeSymbol,
@@ -622,11 +621,11 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       ];
       const temporarilyUnavailable: Address[] = [];
       const candidates = [...addresses.values()];
-      for (let start = 0; start < candidates.length; start += 4) {
+      for (let start = 0; pricing && start < candidates.length; start += 4) {
         const batch = await Promise.all(candidates.slice(start, start + 4).map(async address => {
           try {
             const t = await ctx.resolveToken(address, { loadExplorer: false });
-            const amount = await computeGasTokenAmount(ctx, pmCfg, t, requiredUsdc);
+            const amount = await computeGasTokenAmount(ctx, pricing.pmCfg, t, pricing.requiredUsdc);
             const balance = account ? await tokenBalance(ctx, t, account) : undefined;
             const report = screening.report();
             return report.output({
@@ -647,6 +646,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       return ok({
         account,
         discovery_available: discovery !== undefined,
+        token_pricing_available: pricing !== undefined,
         temporarily_unavailable: temporarilyUnavailable,
         note: "Estimates assume a typical single-transfer user operation. Pass gas_token to send_transfer, send_swap or link_agent to use one.",
         options,
