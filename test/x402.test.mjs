@@ -322,7 +322,7 @@ test("the HTTPS write gate distinguishes refusals and timeouts from a reset afte
   const { Duplex } = await import("node:stream");
   const { directAgent, httpsTransport } = await import("../src/x402/http.ts");
   const request = { url: URL_, method: "GET", maxBytes: 1024 };
-  for (const stage of ["refused", "timeout", "reset", "answer after abort"]) {
+  for (const stage of ["refused", "timeout", "session failure after write", "reset", "answer after abort"]) {
     await t.test(stage, async t => {
       const connected = Promise.withResolvers();
       const writing = Promise.withResolvers();
@@ -360,6 +360,11 @@ test("the HTTPS write gate distinguishes refusals and timeouts from a reset afte
         release.resolve();
         await outcome;
         assert.equal(writes, 0);
+      } else if (stage === "session failure after write") {
+        // The caller's error must not reach it: a WalletError would read as a refusal before anything was sent.
+        const failure = new WalletError("wrapping_key_missing", "Wallet session ended");
+        await assert.rejects(httpsTransport({ ...request, authorizeWrite: async write => { write(); throw failure; } }),
+          error => !(error instanceof WalletError) && /may have been sent/.test(error.message) && error[NOT_SENT] === undefined);
       } else {
         const authorized = Promise.withResolvers(), allow = Promise.withResolvers();
         const pending = httpsTransport({ ...request, signal: controller.signal,
