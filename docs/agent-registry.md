@@ -15,7 +15,7 @@ This flow needs a deployed agent account.
 
 The consent lasts 24 hours, never past the local policy's expiry, and ends earlier if this agent's registry nonce changes. A policy that expires within 15 minutes signs nothing. The consent names one parent, and the registry accepts it only in a `link` sent by that parent or signed by it, so the URL gives nobody else a way to link this agent. A parent missing from local policy, an expired policy or a disabled wallet signs nothing.
 
-A signed consent cannot be withdrawn from MCP. Removing the parent from policy, disabling the wallet or renewing the policy stops new signatures but leaves an issued URL usable until its `agent_deadline`. Treat the URL like an approval and share it only with that parent's owner. A connection that goes through cannot be undone.
+Removing the parent from policy, disabling the wallet or renewing the policy does not invalidate an already issued URL. It remains usable until its `agent_deadline` or an on-chain registry nonce change. See the terminal revocation command below. Treat the URL like an approval and share it only with that parent's owner. A connection that goes through cannot be undone.
 
 Any `link` changes this agent's registry nonce and voids its outstanding consents. So `sign_agent_link` refuses with `operation_pending` while a `link_agent` request (or an `unlink_agent` request recorded by an earlier build) may still land, and names the request. A request that is signed but was never sent is cleared by retrying it with the same `request_id`, or with `wallet operation resolve <request_id> --replace` once its deadline has passed. A request that has not been sent yet, such as one awaiting local approval, does not block signing, but the result names it in `warning`. An expired local policy is refused before any registry read.
 
@@ -25,7 +25,7 @@ For an agent that is not deployed yet, `sign_agent_link` signs nothing and retur
 
 1. Run setup and fund your agent account for gas (native CENT, or an approved token through the paymaster).
 2. Call `prepare_agent_link`. It refuses with `policy_expired` when local policy expires within 30 minutes, leaving too little time to sign an approval and use it. Open the returned first-party Portal `/agents` URL. Never send a parent signature through a URL.
-3. Check both full smart-account addresses. Portal reads the digest itself and signs its bytes using the EOA or passkey wrapper. Approvals last 15 minutes. This wallet refuses an approval that lasts more than 24 hours or past the local policy's expiry, since a signed link can land until the approval's deadline.
+3. Check both full smart-account addresses. Portal reads the digest itself and signs its bytes using the EOA or passkey wrapper. Approvals last 15 minutes. This wallet refuses an approval that lasts more than 24 hours or past the local policy's expiry, since a signed link can land until the approval's deadline. If a pending unsigned request reports `registry_approval_outlasts_policy`, renew the wallet policy and retry the same request ID while the Portal approval is still valid.
 4. Copy the approval JSON into `link_agent` with a new `request_id` UUID, optional `gas_token` and `wait_for_confirmation`. This still requires authenticated local policy.
 5. Reuse the same UUID only for identical retries. `get_agent_operation` reconciles the request; `get_agent_registry_status` reads the current relationship. Historical completion and the current relationship can differ if the link was removed outside MCP and Portal.
 
@@ -46,6 +46,8 @@ Setup can authorize selected Portal parent smart-account addresses. The same par
 
 ## Existing wallets
 
+Encrypted backups preserve the metadata of issued consents, including the parent, nonce and deadline, without the signature. When a policy change removes a parent with outstanding tracked consent, setup and `wallet policy configure` warn that the consent can still be used. See [expiry and cancellation](#expiry-and-cancellation) to revoke it.
+
 After updating, run:
 
 ```sh
@@ -65,23 +67,12 @@ The manifest pins the proxy and implementation bytecode, implementation slot and
 
 Registry consent nonces are separate from EntryPoint nonces. Every link increments both participants' registry nonces, including a parent's other-agent changes. Obtain approvals one at a time. A stale or invalid parent approval requires signing again in Portal. If consent goes bad while a request awaits local approval, the next `link_agent` retry returns the error and closes that request as `failed`; `wallet approve` returns the same error but leaves the request pending. Use a fresh approval with a new request UUID. A temporary RPC failure closes nothing, so the same request can be retried. It may show `approval_required` with `last_error: registry_rpc_unavailable` or `rpc_unavailable`; terminal approval is only needed if `reasons` lists a policy exception. A request ID that already holds an approval must be retried rather than replaced, and one approval allows at most eight request IDs.
 
+To withdraw all agent-signed consents at the current registry nonce, run `incentiv-mcp wallet agent-consent revoke` in your local terminal. Review the tracked parents, registry nonce, and native gas cost, then type `REVOKE` and enter your administration passphrase. Revocation pays gas in native CENT under the usual wallet policy checks, so the policy's token limits must include native CENT with a gas allowance and daily budget that cover it; otherwise the review is refused with `policy_denied`. An enabled wallet can revoke consent after policy expiry, including older consent issued before the wallet tracked it. Use the returned request ID with `get_agent_operation` to check confirmation. A parent can still submit its consent first while revocation is pending. Completed connections remain permanent.
+
 If an operation succeeds on-chain but its registry event can't be found, it settles as `confirmed` with `registry_error: registry_event_missing`; check `get_agent_registry_status` before relying on it. A failed on-chain execution consumes the user-operation nonce and gas but does not consume registry consent. If abandoning the approval, use Portal's **Cancel outstanding approvals**, which sends `invalidateNonce()` from the parent and invalidates all its pending approvals. Clearing JSON or cancelling a local request does not revoke on-chain consent.
 
-An uncertain submission retains signed bytes, nonce ownership and gas reservations. Do not change its approval under the same UUID. Resolve/reconcile the original signed request before submitting a fresh one. An expired signed link can still be mined as a reverting operation, so its reservations cannot simply be discarded. Use the existing same-nonce resolution/replacement workflow when needed. A replacement uses the original gas token, so a token-funded wallet does not need CENT to cancel a stale link. If the bundler keeps refusing a signed token-paid replacement, for example after the paymaster's terms change, one native replacement can follow it with `wallet operation resolve <request_id> --replace --native-gas`. It is priced above every operation already signed at that nonce. The token-paid replacement is kept and still checked for a receipt, so up to three operations can hold gas reservations. All stay held until the winning receipt; settlement releases the losing operations' reservations.
+An uncertain submission retains signed bytes, nonce ownership and gas reservations. Resolve the original request before submitting a fresh one. An expired signed link can still be mined as a reverting operation, so the wallet keeps its reservations. A replacement normally uses the original gas token. If the bundler keeps refusing a replacement, the terminal can review a native-gas replacement or fee bump at the same nonce. The wallet keeps checking every signed candidate for settlement. See [same-nonce recovery](wallet-storage.md#policy-and-recovery-commands).
 
 There is no way to disconnect from MCP or Portal. An unlink request recorded by an earlier build still reconciles if it was already sent, but is never prepared, approved or sent again: a signed one that was never sent must be cleared with `wallet operation resolve <request_id> --replace`.
 
 Confirmation requires a canonical confirmed receipt and its matching EntryPoint event. The expected registry event is then looked for inside that user operation's execution log interval, after `BeforeExecution` or the previous operation event. If it isn't there, the operation still settles and reports `registry_event_missing` rather than blocking the wallet. A different operation in the same bundle cannot supply the event. All writes use `executeBatch`, so TransferGate rejection reverts execution.
-
-## Validation
-
-Offline suites cover approval parsing, EIP-191 bytes, ERC-1271 preflight, identity/domain pins, first-operation eligibility, intent tampering, local authorization, nonce races, retries, gas accounting, migration and event correlation. Public deployment bytecode vectors were read from the proxy and implementation on 2026-11-02.
-
-For a real-contract test without public transactions:
-
-```sh
-anvil --fork-url https://rpc.incentiv.io --chain-id 24101 --port 18545
-node --import tsx scripts/test-agent-registry-fork.mjs
-```
-
-The script verifies loopback and Anvil before sending, and tests through the real EntryPoint on the local fork: deployment/link, after which MCP refuses to unlink and the link stays; a stale parent approval for a second agent after the first link consumed the parent's nonce; `sign_agent_link` consent with the link sent by the parent account, as Portal does, which MCP's status then shows and cannot unlink; a USDC-paid first operation that deploys and links the agent through the real token paymaster, priced at a quarter of mainnet's base fee to show that the paymaster's USDC schedule, not the base fee, sets the charge; and a WCENT-paid first operation that deploys and links another agent through the paymaster's live USDC-to-WCENT quote. On the fork only, it impersonates a USDC holder and the paymaster owner, to fund the agent and trust the test's submitter as a bundler. The stale-consent case bypasses preflight deliberately and checks the canonical failed-operation receipt decoder; unit tests also verify the exposed `registry_error` and fresh-approval guidance. An Anvil fork does not reproduce Incentiv's passkey precompile, so passkey-signed Portal transactions are checked on mainnet.

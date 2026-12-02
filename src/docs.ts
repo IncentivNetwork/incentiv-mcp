@@ -90,18 +90,14 @@ export function renderMarkdown(cfg: Config, tools: ToolDoc[]): string {
     ``,
     `Setup chooses your AI app, sets spending permissions, saves two passwords you enter in your own terminal, and verifies an encrypted backup. Setup never sends funds.`,
     ``,
-    `Connect the app's MCP configuration to the installed command:`,
-    ``,
-    "```json",
-    `{ "mcpServers": { "incentiv": { "command": "incentiv-mcp" } } }`,
-    "```",
+    `For manual setup, use the absolute command, arguments, and profile that setup prints. Fill in any endpoint URL placeholders directly in the app configuration.`,
     ``,
     `Restart your app and ask: "Show the Incentiv network status, then show my Incentiv wallet balance."`,
     ``,
     ...(cfg.manifest.agentRegistry ? [
       `## Agent connections`,
       ``,
-      `For a deployed agent, call \`sign_agent_link\` with \`parent\` set to a Portal account allowed by local wallet policy. The agent signs its consent to that parent, and the user submits the connection in Portal after trusting the agent; do not call \`link_agent\`. Otherwise call \`prepare_agent_link\`, open the first-party Portal URL, and approve the displayed smart-account addresses. Pass Portal's approval JSON to \`link_agent\` with a new request UUID. Parent approvals expire after minutes and become invalid if the parent links another agent or cancels its outstanding approvals. Gas and local wallet policy still apply. Connections are permanent: neither this wallet nor Portal offers a way to disconnect them. Use \`get_agent_registry_status\` for current state.`,
+      `For a deployed agent, call \`sign_agent_link\` with \`parent\` set to a Portal account allowed by local wallet policy. The agent signs its consent to that parent, and the user submits the connection in Portal after trusting the agent; do not call \`link_agent\`. Otherwise call \`prepare_agent_link\`, open the first-party Portal URL, and approve the displayed smart-account addresses. Pass Portal's approval JSON to \`link_agent\` with a new request UUID. Parent approvals expire after minutes and become invalid if the parent links another agent or cancels its outstanding approvals. Gas and local wallet policy still apply. Use \`incentiv-mcp wallet agent-consent revoke\` in your terminal to withdraw outstanding agent-signed consent. The parent can still submit until the revocation confirms. Connections are permanent: neither this wallet nor Portal offers a way to disconnect them. Use \`get_agent_registry_status\` for current state.`,
       ``,
     ] : []),
     `## How writing works`,
@@ -109,15 +105,21 @@ export function renderMarkdown(cfg: Config, tools: ToolDoc[]): string {
     `Configure policy once in your own terminal. Permitted transfers and swaps then execute automatically within those limits. New and restored wallets start disabled. \`wallet disable\` stops new signing and rebroadcast.`,
     `Wallet sends require a stable request UUID. They enforce policy, validate locally, journal before submission, and retry identical signed bytes. Never ask the user for passwords in chat; the administration passphrase never enters MCP.`,
     ``,
-    `Chain tools that do not hold keys work the same way: a \`build_*\` tool returns a complete unsigned operation and \`sign_hash\`, which an external signer may sign before a \`broadcast_*\` tool relays it.`,
+    `For a smart-account UserOperation from \`build_transfer\` or \`build_swap\`, sign the 32 bytes of \`sign_hash\` as an EIP-191 personal message with the account owner key. Submit the operation and signature with \`broadcast_user_operation\`. If the bundler returns an unexpected hash or leaves submission uncertain, check the expected operation hash from the error before retrying. By default the tool waits up to 90 seconds for confirmation against the canonical EntryPoint event across the configured RPCs. Use \`wait: false\` to return after submission.`,
     ``,
-    `Accounts deploy on first use: an Incentiv smart account address exists and can receive funds before it is deployed. Pass \`owner\` to a build tool and the operation creates the account as it runs. Signing is by an ordinary EOA key; passkeys are not used.`,
+    `For \`build_transaction\`, sign the returned EIP-1559 transaction with the source EOA key and send its raw bytes with \`broadcast_transaction\`.`,
+    ``,
+    `A smart-account address can receive funds before deployment. When building the account's first UserOperation, supply the owner so the operation can deploy the account.`,
+    ``,
+    `## x402 payments`,
+    ``,
+    `Enable x402 in setup through **review permissions**. Inspect a resource with \`get_x402_payment_requirements\` before calling \`pay_x402_resource\`. An unpaid POST can still have side effects. Use \`get_agent_operation\` to check settlement before paying again. Cancelling before the request is written stops that attempt. A seller that already received a signed payment can still settle it after cancellation or wallet disable. See the [x402 guide](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/docs/x402.md) for retry and cancellation.`,
     ``,
     ...(cfg.manifest.bridge.enabled ? [
       `## Bridge`,
       ``,
       `Tokens: ${bridgeTokens.join(", ")}. Chains: ${Object.values(REMOTE_CHAINS).map((c) => c.name).join(", ")}.`,
-      `Bridging in costs a small amount of source-chain gas. Bridging out attaches the interchain fee as value in ${cfg.identity.nativeSymbol}, which a paymaster cannot sponsor — the account must hold it.`,
+      `Use \`get_bridge_routes\` for configured routes or set \`include_gas: true\` for live interchain fees. Live estimates share an eight-second deadline. Inspect each direction for an unavailable quote and \`network_unverified\` for chain mismatches. Remote bridge checks run when a tool needs that chain. For inbound bridging, sign and broadcast each EIP-1559 transaction in order on the source chain, waiting for each confirmation before sending the next. An insufficient positive Ethereum USDT allowance can add a reset before approval. Inbound bridging also requires source-chain gas. Bridging out attaches the interchain fee as value in ${cfg.identity.nativeSymbol}, which a paymaster cannot sponsor — the account must hold it.`,
     ] : [`Bridge capability is disabled in this network configuration.`]),
     ``,
     `## Tools (${tools.length})`,
@@ -210,7 +212,7 @@ ${docsStyles}</style>
 <div class="wrap">
 <header class="topbar"><a class="brand" href="https://incentiv.io/" aria-label="Incentiv home">${brandLogo}<span>MCP</span></a><nav aria-label="Main navigation"><a href="#setup">Install</a><a href="#tools">Tools</a><a href="#troubleshooting">Help</a></nav></header>
 <main id="main">
-<div class="hero"><div><p class="eyebrow">Incentiv for AI apps</p><h1>Run Incentiv<br>on <em>your computer.</em></h1></div><p class="lede">A local MCP server connects your AI app to Incentiv's onchain tools. Your wallet keys stay on this computer, and every transaction follows the spending permissions you set.</p></div>
+<div class="hero"><div><p class="eyebrow">Incentiv for AI apps</p><h1>Run Incentiv<br>on <em>your computer.</em></h1></div><p class="lede">A local MCP server connects your AI app to Incentiv's onchain tools. Your local wallet keys stay on this computer. Automatic wallet spending follows the permissions you set.</p></div>
 ${onboardingHtml(chainTools.length + walletNames.size)}
 ${cfg.manifest.bridge.enabled ? `<section>
   <p class="kicker">Cold start</p>
@@ -223,11 +225,11 @@ ${cfg.manifest.bridge.enabled ? `<section>
     </div></div>
     <div class="si"><div class="n">2</div><div>
       <h3>Bridge funds to that address <span class="tag">server</span></h3>
-      <p><span class="tool">build_bridge_transfer</span> constructs the source-chain transactions — an approval where the route escrows collateral, then the transfer. The destination is the address from step 1, even though nothing is deployed there yet.</p>
+      <p><span class="tool">build_bridge_transfer</span> constructs the source-chain transactions in order. It includes approval when required and resets an insufficient positive Ethereum USDT allowance before approval. The destination is the address from step 1, even though nothing is deployed there yet.</p>
     </div></div>
     <div class="si you"><div class="n">3</div><div>
       <h3>Sign and send on the source chain <span class="tag">you</span></h3>
-      <p>The agent signs with its own key and submits each transaction through <span class="tool">broadcast_transaction</span> with that chain named. Delivery is visible through <span class="tool">get_bridge_status</span>.</p>
+      <p>The agent signs with its own key and submits each transaction through <span class="tool">broadcast_transaction</span> with that chain named. Wait for each confirmation before submitting the next transaction. Delivery is visible through <span class="tool">get_bridge_status</span>.</p>
     </div></div>
     <div class="si"><div class="n">4</div><div>
       <h3>Act, deploying the account in the same breath <span class="tag">server</span></h3>
@@ -311,7 +313,7 @@ ${cfg.manifest.bridge.enabled ? `<section>
 ${cfg.manifest.bridge.enabled ? `<section>
   <p class="kicker">Bridge</p>
   <h2>What moves, and where</h2>
-  <p class="intro">The official Incentiv Bridge, over Hyperlane warp routes, connecting ${esc(chainNames.join(", "))}. Interchain fees are quoted live by <code>get_bridge_routes</code>.</p>
+  <p class="intro">The official Incentiv Bridge, over Hyperlane warp routes, connecting ${esc(chainNames.join(", "))}. Use <code>get_bridge_routes</code> with <code>include_gas: true</code> for live interchain fees.</p>
   <div class="tscroll"><table>
     <thead><tr><th>Token</th><th>Chains</th><th class="mono">Approval to bridge in?</th><th>Notes</th></tr></thead>
     <tbody>${routeRows}
@@ -343,7 +345,7 @@ bundler    ${esc(publicServiceUrl(cfg.endpoints.bundlerUrl))}    <span class="c"
 explorer   ${esc(publicServiceUrl(cfg.endpoints.explorerApiUrl))} <span class="c">indexed history and user operations</span></code></pre>
   <h3 style="margin-top:26px">What it deliberately does not do</h3>
   <ul>
-    <li><b>It never signs with your keys.</b> The wallet signs only under its authenticated policy, and only on this computer.</li>
+    <li><b>Chain builders return unsigned transactions.</b> Local wallet signing happens on this computer under the authenticated policy or with explicit terminal authorization.</li>
     <li><b>Building for an undeployed account needs its owner.</b> Pass <code>owner</code> and the operation deploys the account as it runs; without it the tools will not guess who controls an address.</li>
     <li><b>No NFT tools.</b> NFT balances appear as raw amounts; there are no dedicated NFT read or transfer tools.</li>
     ${cfg.manifest.bridge.enabled && cfg.manifest.bridge.note ? `<li>${esc(cfg.manifest.bridge.note)}</li>` : ""}
