@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { decodeFunctionData, formatUnits } from "viem";
+import { decodeFunctionData, encodeAbiParameters, encodeEventTopics, formatUnits, zeroAddress } from "viem";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { MAINNET } from "../src/config.ts";
 import { Ctx } from "../src/context.ts";
 import { accountAbi, erc20Abi, swapRouterAbi } from "../src/abi.ts";
+import { computeUserOpHash, userOpToJson, waitForUserOp } from "../src/userop.ts";
+import { operationEvent } from "../src/userop-receipt.ts";
 import { makeServer } from "../src/server.ts";
 
 const account = "0x0000000000000000000000000000000000000001";
@@ -237,4 +239,142 @@ test("plain transactions preserve zero and exact values but reject rounding and 
   assert.equal(rejected.isError, true);
   assert.match(rejected.content[0].text, /execution reverted/);
   assert.doesNotMatch(rejected.content[0].text, /CANARY/);
+});
+
+const hash = byte => `0x${byte.repeat(32)}`;
+const signedUserOp = {
+  sender: account,
+  nonce: 3n,
+  callData: "0x",
+  callGasLimit: 100n,
+  verificationGasLimit: 100n,
+  preVerificationGas: 100n,
+  maxFeePerGas: 10n,
+  maxPriorityFeePerGas: 1n,
+  signature: "0x01",
+};
+
+test("public broadcast rejects an unexpected bundler hash before polling", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(url, MAINNET.endpoints.bundlerUrl);
+    assert.equal(JSON.parse(options.body).method, "eth_sendUserOperation");
+    return Response.json({ jsonrpc: "2.0", id: 1, result: hash("77") });
+  });
+  const response = await client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: userOpToJson(signedUserOp) } });
+  assert.equal(response.isError, true);
+  const expected = computeUserOpHash(signedUserOp, MAINNET.identity.entryPoint.address, MAINNET.identity.chainId);
+  assert.match(response.content[0].text, /unexpected operation hash/);
+  assert.ok(response.content[0].text.includes(expected));
+});
+
+test("public broadcast returns the local hash when submission is uncertain", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  t.mock.method(globalThis, "fetch", async () => { throw new Error("Connection closed"); });
+  const response = await client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: userOpToJson(signedUserOp) } });
+  const expected = computeUserOpHash(signedUserOp, MAINNET.identity.entryPoint.address, MAINNET.identity.chainId);
+  assert.equal(response.isError, true);
+  assert.match(response.content[0].text, /may already have been submitted/);
+  assert.ok(response.content[0].text.includes(expected));
+});
+
+test("public broadcast treats uncorrelated and ambiguous replies as uncertain", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  const rejection = { code: -32500, message: "AA24 signature error" };
+  const expected = computeUserOpHash(signedUserOp, MAINNET.identity.entryPoint.address, MAINNET.identity.chainId);
+  const ambiguousReplies = [
+    new Response("proxy failed", { status: 400 }),
+    Response.json({ jsonrpc: "2.0", id: 2, error: rejection }, { status: 400 }),
+    Response.json({ jsonrpc: "2.0", error: rejection }, { status: 400 }),
+    Response.json({ jsonrpc: "2.0", result: expected }),
+    Response.json({ jsonrpc: "1.0", id: 1, error: rejection }),
+    Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "already known" } }),
+  ];
+  const replies = [
+    ...ambiguousReplies,
+    Response.json({ jsonrpc: "2.0", id: 1, error: rejection }, { status: 400 }),
+    Response.json({ jsonrpc: "2.0", id: 1, result: expected }),
+  ];
+  t.mock.method(globalThis, "fetch", async () => replies.shift());
+  const call = () => client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: userOpToJson(signedUserOp), wait: false } });
+  for (const _ of ambiguousReplies) {
+    const response = await call();
+    assert.equal(response.isError, true);
+    assert.match(response.content[0].text, /may already have been submitted/);
+    assert.ok(response.content[0].text.includes(expected));
+  }
+  assert.match((await call()).content[0].text, /Bundler rejected the operation/);
+  assert.equal(data(await call()).user_op_hash, expected);
+});
+
+test("public confirmation times out during receipt verification", { timeout: 2_000 }, async t => {
+  const ctx = new Ctx(MAINNET);
+  const entryPoint = MAINNET.identity.entryPoint.address;
+  const expected = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);
+  const transactionHash = hash("11"), blockHash = hash("22");
+  t.mock.method(globalThis, "fetch", async () => Response.json({ result: { transactionHash } }));
+  const pending = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  ctx.client = {
+    getTransactionReceipt: () => { started.resolve(); return pending.promise; },
+    getBlockNumber: t.mock.fn(async () => 10n),
+  };
+  ctx.indexer.getUserOperation = t.mock.fn(async () => undefined);
+  const confirmation = waitForUserOp(ctx, signedUserOp, expected, 25);
+  await started.promise;
+  assert.equal(await confirmation, undefined);
+  pending.resolve({ transactionHash, blockHash, blockNumber: 8n, status: "success", logs: [] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ctx.client.getBlockNumber.mock.callCount(), 0);
+  assert.equal(ctx.indexer.getUserOperation.mock.callCount(), 1);
+});
+
+test("public polling ignores a different operation and uses the verified EntryPoint outcome", async t => {
+  const entryPoint = MAINNET.identity.entryPoint.address;
+  const expected = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);
+  const bundled = hash("11"), indexed = hash("22"), blockHash = hash("33");
+  const ctx = new Ctx(MAINNET);
+  let stalledBundler;
+  let stall = false;
+  t.mock.method(globalThis, "fetch", async (_url, options) => {
+    if (stall) {
+      stalledBundler = options.signal;
+      return new Promise((_, reject) => options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true }));
+    }
+    assert.equal(JSON.parse(options.body).method, "eth_getUserOperationReceipt");
+    return Response.json({ result: { success: true, receipt: { transactionHash: bundled } } });
+  });
+  let verifiedHint = false, indexedPolls = 0;
+  ctx.indexer.getUserOperation = async () => {
+    if (stall && ++indexedPolls === 1) return undefined;
+    return { transactionHash: verifiedHint ? indexed : bundled, success: true };
+  };
+  ctx.client = {
+    getBlockNumber: async () => 10n,
+    getBlock: async () => ({ hash: blockHash }),
+    getTransactionReceipt: async ({ hash: transactionHash }) => ({
+      transactionHash,
+      status: "success",
+      blockHash,
+      blockNumber: 8n,
+      logs: [{
+        address: entryPoint,
+        topics: encodeEventTopics({ abi: [operationEvent], eventName: "UserOperationEvent", args: {
+          userOpHash: transactionHash === indexed ? expected : hash("44"), sender: account, paymaster: zeroAddress,
+        } }),
+        data: encodeAbiParameters([{ type: "uint256" }, { type: "bool" }, { type: "uint256" }, { type: "uint256" }], [3n, false, 123n, 30n]),
+      }],
+    }),
+  };
+  assert.equal(await waitForUserOp(ctx, signedUserOp, expected, 40), undefined);
+  verifiedHint = true;
+  const receipt = await waitForUserOp(ctx, signedUserOp, expected, 500);
+  assert.equal(receipt?.transactionHash, indexed);
+  assert.equal(receipt.success, false);
+
+  stall = true;
+  const explorerReceipt = await waitForUserOp(ctx, signedUserOp, expected, 5_000);
+  assert.equal(explorerReceipt?.transactionHash, indexed);
+  assert.equal(stalledBundler.aborted, true);
+  assert.equal(indexedPolls, 2);
 });
