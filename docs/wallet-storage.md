@@ -265,8 +265,11 @@ authenticated summaries with their request IDs, hashes, and daily spend. Records
 from older releases without a receipt block are eligible once outside the 24-hour
 spend window. Compacted request IDs remain bound and status can still be looked up
 by operation hash. New operations pause at 12 MiB so pending settlement and
-recovery can write within the 16 MiB journal limit. Older builds cannot open
-journals or backups with compacted main-lane history.
+recovery can write within the 16 MiB journal limit. Clearing archived x402
+payments can free space when they contribute to the limit. Compacted main-lane
+records are retained and can eventually reach the admission limit on their own.
+Use a build that supports compacted main-lane history to open journals or
+backups containing it.
 
 `wallet doctor` checks the network and the bundler without reading credentials
 or wallet storage.
@@ -283,11 +286,13 @@ operation/hash, gas/payment limits, and swap minimum/deadline for at most five
 minutes. Wallet policy expiry ends any remaining approval window. After expiry,
 the wallet refuses new approvals, signatures, and relay of original operations.
 Previously transmitted signatures can still settle. Status checks and locally
-reviewed same-nonce cancellation remain available. Retry with the same request ID
-while the approval is valid. After renewing the policy, retry a pending unsigned
-request with the same ID to evaluate it under the renewed policy. The journal
-keeps every signed request for the wallet's lifetime, except archived x402 payments
-you clear. Transfers and swaps are recorded only once they await review or are
+reviewed same-nonce cancellation remain available. An enabled wallet can also
+[revoke outstanding agent consent](agent-registry.md#expiry-and-cancellation)
+after expiry. Retry with the same request ID while the approval is valid. After
+renewing the policy, retry a pending unsigned request with the same ID to
+evaluate it under the renewed policy. The journal retains a binding for each
+signed request for the wallet's lifetime, except archived x402 payments you
+clear. Transfers and swaps are recorded only once they await review or are
 signed. New review requests are refused while 32 unsigned ones await review or were
 refused after it. A review nobody approves is removed a day after it was first
 recorded (retries do not extend this), one refused after review ten minutes after it
