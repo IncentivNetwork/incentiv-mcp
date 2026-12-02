@@ -837,7 +837,7 @@ export class WalletService {
     if (httpSucceeded(unpaid.status) && !unpaid.incomplete) {
       await bind("not_required");
       const listed = await mayReturnContent();
-      return { request_id: requestId, status: "not_required", content: unpaidContent(unpaid, listed), next_action: listed ? "No payment was needed or made." : "No payment was needed or made. Current wallet settings withhold the answer." };
+      return { request_id: requestId, status: "not_required", content: unpaidContent(unpaid, listed), next_action: listed ? "No payment was needed or made." : "No payment was needed or made. The answer is withheld under the current wallet settings." };
     }
     if (unpaid.status !== 402) {
       // An HTTP error or redirect can follow a POST side effect. Keep its existing uncertain binding.
