@@ -1568,6 +1568,8 @@ function mainNoncePending(holder: OperationRecord, next: string) {
   // An unlink an earlier build recorded is never sent again, so only a same-nonce replacement frees the nonce.
   if (holder.intent.kind === "unlink_agent" && holder.status === "signed") return new WalletError("operation_pending", `Request ${id} is an unlink signed by an earlier build, which this wallet no longer sends, and it holds the account nonce. Clear it with wallet operation resolve ${id} --replace in your local terminal, then ${next}`);
   if (holder.intent.kind === "unlink_agent") return new WalletError("operation_pending", `Request ${id} is an unlink from an earlier build that holds the account nonce. Check it with get_agent_operation; if it does not confirm, clear it with wallet operation resolve ${id} --replace in your local terminal, then ${next}`);
+  // Only the terminal sends a consent revocation, so a stalled one needs the user to resend it there.
+  if (holder.intent.kind === "revoke_agent_consent") return new WalletError("operation_pending", `Request ${id} is a consent revocation that holds the account nonce. ${holder.status === "signed" ? "It was signed but not sent" : "Check it with get_agent_operation; if it does not confirm"}, send it again with wallet operation resolve ${id} in your local terminal, then ${next}`);
   return new WalletError("operation_pending", `Request ${id} owns the account nonce; check it with get_agent_operation until it settles, then ${next}`);
 }
 

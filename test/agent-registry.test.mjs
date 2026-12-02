@@ -1894,3 +1894,16 @@ test("consent revocation reads and verifies the nonce only at a fresh block", as
   await assert.rejects(chain.registryConsentNonce(wallet, stale), { code: "registry_rpc_unavailable" });
   await assert.rejects(verifyRegistryIntent(rpc, MAINNET, wallet, revocation, stale), { code: "registry_rpc_unavailable" });
 });
+
+test("an unconfirmed consent revocation that holds the nonce points to the terminal resend", async t => {
+  const f = await signedLinkFixture(t), state = f.chain.state;
+  f.chain.state = async () => ({ ...await state(), deployed: true });
+  f.chain.registryConsentNonce = async () => 4n;
+  await f.service.signAgentLink(parent);
+  const review = await f.service.reviewAgentConsentRevocation();
+  f.chain.relay = async () => { throw new Error("lost response"); };
+  const revoked = await f.service.revokeAgentConsent(review, password);
+  assert.equal(revoked.status, "submission_unknown");
+  await assert.rejects(f.service.reviewAgentConsentRevocation(),
+    e => e.code === "operation_pending" && e.message.includes(`wallet operation resolve ${revoked.request_id} in your local terminal`));
+});
