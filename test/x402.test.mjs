@@ -308,6 +308,21 @@ test("a cancelled x402 send settles only after its write-time checks stop using 
   assert.equal(record.attempts, 0);
 });
 
+test("a cancelled x402 quote sends nothing", async t => {
+  const f = await x402Fixture(t);
+  const before = new AbortController();
+  before.abort();
+  await assert.rejects(f.service.x402Requirements({ url: URL_ }, before.signal), /caller cancelled/);
+  const mock = f.service.http, during = new AbortController();
+  f.service.http = async req => {
+    during.abort();
+    await req.authorizeWrite(() => assert.fail("A cancelled quote must not transmit"));
+    return mock(req);
+  };
+  await assert.rejects(f.service.x402Requirements({ url: URL_, method: "POST", body: "{}" }, during.signal), /caller cancelled/);
+  assert.equal(f.seen.unpaid, 0);
+});
+
 test("an unpaid POST quote checks wallet disable before transmission", async t => {
   const f = await x402Fixture(t);
   const mock = f.service.http;
