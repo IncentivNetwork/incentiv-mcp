@@ -55,13 +55,12 @@ export function isContractRejection(error: unknown): boolean {
 /** The RPC failed to answer, so the call may succeed on retry. */
 export function isTransportFailure(error: unknown): boolean {
   // Some nodes report contract reverts as -32603; an answer from the contract is never retryable.
-  if (!(error instanceof BaseError)) return false;
-  if (error.walk(cause => cause instanceof RpcRequestError && cause.code === -32007)) return true;
-  if (isContractRejection(error)) return false;
+  if (!(error instanceof BaseError) || isContractRejection(error)) return false;
   // A lagging node behind a load-balanced URL misses the pinned block, or answers -32000 ("header not found",
   // "missing trie node"), as the pin verification transport also retries. Some nodes use -32000 for a revert without data.
+  // Providers report rate limits as -32007 or 429, in a 200 or a 429 response.
   return !!error.walk(cause => cause instanceof InvalidInputRpcError ? !/revert/i.test(cause.message)
-    : (cause instanceof RpcRequestError && (cause.status === 429 || (cause.status !== undefined && cause.status >= 500)))
+    : cause instanceof RpcRequestError && (cause.code === -32007 || cause.code === 429 || cause.status === 429 || (cause.status !== undefined && cause.status >= 500))
       || [HttpRequestError, TimeoutError, InternalRpcError, LimitExceededRpcError, ResourceUnavailableRpcError, BlockNotFoundError].some(type => cause instanceof type));
 }
 export const isRegistryIntent = (intent: Intent) => intent.kind === "link_agent" || intent.kind === "unlink_agent";
