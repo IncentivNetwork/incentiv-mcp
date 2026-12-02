@@ -139,6 +139,7 @@ export async function verifyRegistryIntent(client: PublicClient, cfg: Config, wa
   await verifyRegistryDeployment(client, cfg, state.block);
   registryCall(cfg, wallet.account as Address, intent);
   if (intent.kind === "revoke_agent_consent") {
+    freshBlockTime(state.timestamp);
     const nonce = await client.readContract({ address: registryCapability(cfg).proxy.address, abi: agentRegistryAbi, functionName: "nonces", args: [wallet.account as Address], blockNumber: state.block });
     if (nonce.toString() !== intent.registryNonce) throw new WalletError("registry_link_changed", "The agent registry nonce changed; check registry status before reviewing revocation again");
     return;

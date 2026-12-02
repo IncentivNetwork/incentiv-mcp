@@ -1877,3 +1877,20 @@ test("a policy change requires fresh review if consent is issued for a removed p
   await f.service.configure(limits, password, false, pending, true, updated);
   assert.equal((await f.service.signAgentLink(parent)).link_blocked, "registry_parent_not_allowed");
 });
+
+test("consent revocation reads and verifies the nonce only at a fresh block", async () => {
+  const revocation = intentSchema.parse({ intentSchemaVersion: 1, kind: "revoke_agent_consent", token: "native",
+    amount: "0", gasToken: "native", slippageBps: 0, feeTier: 3000, registryNonce: "4" });
+  const chain = new WalletChain(new Ctx(MAINNET));
+  const rpc = client();
+  const read = rpc.readContract;
+  rpc.readContract = args => args.functionName === "nonces" ? Promise.resolve(4n) : read(args);
+  chain.clients.splice(0, chain.clients.length, rpc);
+  const wallet = { account: agent, approvedCapabilityManifestId: MAINNET.manifest.manifestId };
+  const fresh = { ...state(), deployed: true };
+  const stale = { ...fresh, timestamp: fresh.timestamp - 301 };
+  assert.equal(await chain.registryConsentNonce(wallet, fresh), 4n);
+  await verifyRegistryIntent(rpc, MAINNET, wallet, revocation, fresh);
+  await assert.rejects(chain.registryConsentNonce(wallet, stale), { code: "registry_rpc_unavailable" });
+  await assert.rejects(verifyRegistryIntent(rpc, MAINNET, wallet, revocation, stale), { code: "registry_rpc_unavailable" });
+});

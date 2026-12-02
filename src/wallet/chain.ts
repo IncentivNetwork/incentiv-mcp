@@ -229,6 +229,7 @@ export class WalletChain {
   }
   async registryConsentNonce(wallet: WalletEnvelope, state: ChainState): Promise<bigint> {
     return this.registryRead(wallet, async () => {
+      freshBlockTime(state.timestamp);
       const registry = registryCapability(this.ctx.config).proxy.address;
       const nonces = await Promise.all(this.clients.map(async client => {
         await verifyRegistryDeployment(client, this.ctx.config, state.block);
