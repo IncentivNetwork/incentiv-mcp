@@ -325,8 +325,10 @@ a replacement. If a signed native replacement also becomes unrelayable, review
 another native fee bump at the same nonce. Every signed candidate may still win,
 so the wallet checks each hash until a verified receipt. `replacement_user_op_hash`
 shows the latest signed replacement. `settled_replacement_user_op_hash` identifies
-the replacement that actually settled. Use a build that supports native fee-bump
-history to open a journal or backup after it records that history.
+the replacement that actually settled. Once the journal stores an earlier signed native candidate or records which
+replacement settled, opening it or its backup requires a build that understands
+those records. This includes settled token-paid replacements and x402 cancellations.
+Version 0.4.0 and earlier can report `Journal authentication or schema validation failed`.
 
 Backup refuses while any operation owns a nonce. The portable bundle encrypts
 the envelope, wrapping key and complete authenticated journal using scrypt

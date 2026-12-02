@@ -119,7 +119,7 @@ export function renderMarkdown(cfg: Config, tools: ToolDoc[]): string {
       `## Bridge`,
       ``,
       `Tokens: ${bridgeTokens.join(", ")}. Chains: ${Object.values(REMOTE_CHAINS).map((c) => c.name).join(", ")}.`,
-      `Use \`get_bridge_routes\` for configured routes or set \`include_gas: true\` for live interchain fees. Remote bridge checks run when a tool needs that chain. For inbound bridging, sign and broadcast each EIP-1559 transaction in order on the source chain, waiting for each confirmation before sending the next. An insufficient positive Ethereum USDT allowance can add a reset before approval. Inbound bridging also requires source-chain gas. Bridging out attaches the interchain fee as value in ${cfg.identity.nativeSymbol}, which a paymaster cannot sponsor — the account must hold it.`,
+      `Use \`get_bridge_routes\` for configured routes or set \`include_gas: true\` for live interchain fees. Live estimates share an eight-second deadline. Inspect each direction for an unavailable quote and \`network_unverified\` for chain mismatches. Remote bridge checks run when a tool needs that chain. For inbound bridging, sign and broadcast each EIP-1559 transaction in order on the source chain, waiting for each confirmation before sending the next. An insufficient positive Ethereum USDT allowance can add a reset before approval. Inbound bridging also requires source-chain gas. Bridging out attaches the interchain fee as value in ${cfg.identity.nativeSymbol}, which a paymaster cannot sponsor — the account must hold it.`,
     ] : [`Bridge capability is disabled in this network configuration.`]),
     ``,
     `## Tools (${tools.length})`,
