@@ -254,10 +254,10 @@ export class Journal {
     this.data.sequence++;
     return true;
   }
-  async reserveNewOperation(): Promise<void> {
+  async reserveNewOperation(now = Date.now()): Promise<void> {
     if (this.bytes < JOURNAL_ADMISSION_BYTES) return;
     const count = this.data.records.length;
-    this.pruneUnsigned(Date.now());
+    this.pruneUnsigned(now);
     if (this.compactMainHistory() || this.data.records.length !== count) await this.save();
     if (this.bytes >= JOURNAL_ADMISSION_BYTES) {
       throw new WalletError("policy_denied", "The wallet's operation history is nearly full. New operations are paused to keep room for settlement and recovery");

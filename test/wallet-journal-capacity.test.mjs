@@ -233,16 +233,19 @@ test("journal pressure compacts final main-lane history and retains request bind
 });
 
 test("journal admission preserves room for a pending receipt when no completed records can be compacted", async t => {
-  const f = await fixture(t), id = randomUUID(), next = randomUUID();
+  const f = await fixture(t), id = randomUUID(), next = randomUUID(), reviewed = randomUUID();
+  assert.equal((await f.service.send("transfer", overLimit(reviewed))).status, "approval_required");
+  await f.service.approve(reviewed, password, digest((await f.service.review(reviewed)).records[0]));
   await f.service.send("transfer", args(id));
   await f.store.session(async s => {
     const journal = await Journal.open(s);
-    journal.data.records[0].operation.padding = "0".repeat(13 * 1024 * 1024);
+    journal.data.records.find(record => record.requestId === id).operation.padding = "0".repeat(13 * 1024 * 1024);
     await journal.save();
   });
   f.setReceipt({ success: true, actualGasCost: 150n, transactionHash: `0x${"99".repeat(32)}` });
   assert.equal((await f.service.operation(id)).status, "confirmed");
   await assert.rejects(f.service.send("transfer", args(next)), /nearly full/);
+  await assert.rejects(f.service.send("transfer", overLimit(reviewed)), /nearly full/);
   await f.store.session(async s => s.savePolicy({
     ...s.envelope.policy,
     limits: { ...s.envelope.policy.limits, x402: { origins: { mode: "any" }, payTo: { mode: "any" }, maxPerPayment: "100000" } },
@@ -258,8 +261,8 @@ test("journal admission preserves room for a pending receipt when no completed r
   assert.equal(requests, 0);
   await f.store.session(async s => assert.equal((await Journal.open(s)).data.probes, undefined));
   const after = await journalOf(f);
-  assert.equal(after.records.length, 1);
-  assert.equal(after.records[0].requestId, id);
-  assert.equal(after.records[0].status, "confirmed");
+  assert.equal(after.records.length, 2);
+  assert.equal(after.records.find(record => record.requestId === id).status, "confirmed");
+  assert.equal(after.records.find(record => record.requestId === reviewed).status, "approval_required");
   assert.equal(f.submissions.length, 1);
 });

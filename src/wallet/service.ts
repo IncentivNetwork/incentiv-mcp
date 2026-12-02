@@ -391,6 +391,8 @@ export class WalletService {
       if (journal.data.records.some(o => ownsNonce(o.status))) assertDeploysOnce((await this.chain.state(s.envelope).catch((error: unknown) => { throw rpcOutage(error); })).deployed, journal);
       // Rejected new registry requests must not consume journal capacity. An existing record is checked below, where a failure closes it.
       const existing = !!r;
+      // An unsigned review still needs room for signed bytes and eventual settlement.
+      if (r) await journal.reserveNewOperation(now);
       if (!existing && intent.kind === "link_agent") {
         // Reusing one Portal approval under new request IDs must not be able to fill the journal,
         // so attempts are counted per approval rather than per intent (which varies with gas token).
