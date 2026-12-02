@@ -251,7 +251,7 @@ test("live bridge quotes and delivery checks keep network scopes independent", a
   const quoteAbi = parseAbi(["function quoteGasPayment(uint32) view returns (uint256)"]);
   const selector = "0x" + keccak256(Buffer.from("quoteGasPayment(uint32)")).slice(2, 10);
   const funds = 10n ** 18n, transactionHash = `0x${"ab".repeat(32)}`;
-  let outage = "ethereum", mismatch = false, bridgeDeadline;
+  let outage = "ethereum", mismatch = false, bridgeDeadline, quoteAborted;
   const timeout = AbortSignal.timeout;
   t.mock.method(AbortSignal, "timeout", ms => {
     if (ms === 8_000) {
@@ -262,14 +262,18 @@ test("live bridge quotes and delivery checks keep network scopes independent", a
   });
   t.mock.method(globalThis, "fetch", async (url, init) => {
     const { method, params } = JSON.parse(init.body);
-    calls.push({ url, method, params });
+    calls.push({ url, method, params, redirect: init.redirect });
     if ((outage === "ethereum" && url === ethereum) || (outage === "local" && cfg.endpoints.rpcUrls.includes(url))) throw new TypeError("RPC connection unavailable");
     const isQuote = method === "eth_call" && params[0].data.startsWith(selector);
     if (url === ethereum && ((outage === "verification timeout" && method === "eth_chainId") || (outage === "quote timeout" && isQuote))) {
       assert.ok(bridgeDeadline);
       return new Promise((_, reject) => {
         init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
-        setImmediate(() => bridgeDeadline.abort(new DOMException("Bridge quote deadline", "TimeoutError")));
+        setImmediate(() => {
+          bridgeDeadline.abort(new DOMException("Bridge quote deadline", "TimeoutError"));
+          // The quote request itself must observe the deadline, not only the verification before it.
+          if (isQuote) quoteAborted = init.signal.aborted;
+        });
       });
     }
     if (mismatch && url === ethereum && method === "eth_getCode") return Response.json({ result: "0x6001" });
@@ -304,6 +308,7 @@ test("live bridge quotes and delivery checks keep network scopes independent", a
   assert.equal(eth.interchain_gas_out_of_incentiv, "1 CENT");
   assert.equal(baseRoute.interchain_gas_into_incentiv, "1 ETH");
   assert.ok(!quoteCalls().some(r => r.url === ethereum));
+  assert.ok(quoteCalls().length > 0 && quoteCalls().every(r => r.redirect === "error"));
   assert.equal(ethDown.network_unverified, undefined);
   calls.length = 0;
   assert.equal((await call("get_bridge_status", { message_id: message, destination: "incentiv" })).delivered, true);
@@ -336,6 +341,7 @@ test("live bridge quotes and delivery checks keep network scopes independent", a
     assert.equal(slow.routes[0].interchain_gas_into_incentiv, "unavailable");
     assert.equal(slow.network_unverified, undefined);
     assert.equal(quoteCalls().filter(r => r.url === ethereum).length, stage === "quote timeout" ? 1 : 0);
+    if (stage === "quote timeout") assert.equal(quoteAborted, true);
   }
 
   calls.length = 0;
