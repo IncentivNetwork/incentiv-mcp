@@ -575,9 +575,12 @@ test("the exact signed header budget is enforced before signing", async t => {
     return prepared;
   };
   assert.equal((await f.service.x402Requirements(purchase)).payable, true);
-  await assert.rejects(f.service.payX402(purchase), /prepared payment is too large to send/);
+  await assert.rejects(f.service.payX402(purchase), /prepared payment is too large to send.*new request ID/);
   assert.equal(signed, false);
   assert.equal(f.seen.payments.length, 0);
+  const [record] = await f.records();
+  assert.equal(record.status, "failed");
+  assert.equal(record.lastError, "x402_invalid_response");
 });
 
 test("a paid binary response over 64 KiB includes the payload", async t => {
