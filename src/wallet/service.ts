@@ -1427,7 +1427,6 @@ const X402_RECONFIRM_MS = 60 * 60_000;
 export const X402_SETTLEMENT_CONCURRENCY = 4;
 /** Terminal x402 payments older than this are archived; the daily limit only looks back one day. */
 const COMPACT_AFTER_MS = 2 * 86_400_000;
-/** New x402 payments pause above this journal size, leaving room below the 16 MiB limit for everything else. */
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 /** Payments that never reached a seller: nothing can send them again or ask for their answer, so they are archived at once. */
 const UNSENT_TERMINAL = ["failed", "expired", "cancelled"];

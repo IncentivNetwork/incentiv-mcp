@@ -260,7 +260,7 @@ export class Journal {
     this.pruneUnsigned(now);
     if (this.compactMainHistory() || this.data.records.length !== count) await this.save();
     if (this.bytes >= JOURNAL_ADMISSION_BYTES) {
-      throw new WalletError("policy_denied", "The wallet's operation history is nearly full. New operations are paused to keep room for settlement and recovery");
+      throw new WalletError("policy_denied", "The wallet's operation history is nearly full. New operations are paused to keep room for settlement and recovery. Nothing was sent or paid. The user can free room by clearing old archived x402 payments with incentiv-mcp wallet x402 clear-archive in their own terminal");
     }
   }
   archivedMainOperation(id: string): ArchivedMainOperation | undefined {
