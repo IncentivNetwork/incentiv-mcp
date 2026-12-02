@@ -36,7 +36,11 @@ function toBsType(v?: string): string | undefined {
 export class IndexerClient {
   constructor(private apiBase: string) {}
 
-  private async get(path: string, params?: Rec, maxBytes?: number): Promise<Rec> {
+  private async get(
+    path: string,
+    params?: Rec,
+    { maxBytes, signal }: { maxBytes?: number; signal?: AbortSignal } = {},
+  ): Promise<Rec> {
     const url = new URL(this.apiBase.replace(/\/$/, "") + path);
     for (const [k, v] of Object.entries(params ?? {})) {
       // next_page_params includes null-valued keys. Dropping them makes the
@@ -44,7 +48,8 @@ export class IndexerClient {
       if (v === undefined) continue;
       url.searchParams.set(k, v === null ? "" : String(v));
     }
-    const res = await fetch(url, { redirect: "error", headers: { accept: "application/json" }, signal: AbortSignal.timeout(30_000) });
+    const timeout = AbortSignal.timeout(30_000);
+    const res = await fetch(url, { redirect: "error", headers: { accept: "application/json" }, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
     if (!res.ok) {
       if (maxBytes !== undefined) {
         void res.body?.cancel().catch(() => {});
@@ -97,18 +102,18 @@ export class IndexerClient {
   }
 
   /** Discover distinct token addresses from one ERC-20 page with a bounded decoded body. */
-  async sampleAssetAddresses(max: number): Promise<Address[]> {
-    const page = await this.get("/tokens", { type: "ERC-20" }, 256 * 1024);
+  async sampleAssetAddresses(max: number) {
+    const page = await this.get("/tokens", { type: "ERC-20" }, { maxBytes: 256 * 1024, signal: AbortSignal.timeout(5_000) });
     if (!Array.isArray(page?.items)) throw new Error("Explorer response has no token list");
     const addresses = new Set<Address>();
     for (const item of page.items) {
-      if (addresses.size >= max) break;
+      if (addresses.size > max) break;
       const address: unknown = item?.address_hash;
       if (typeof address === "string" && isAddress(address) && address !== zeroAddress) {
         addresses.add(address.toLowerCase() as Address);
       }
     }
-    return [...addresses];
+    return { addresses: [...addresses].slice(0, max), truncated: addresses.size > max || !!page.next_page_params };
   }
 
   async getAsset(assetId: string) {

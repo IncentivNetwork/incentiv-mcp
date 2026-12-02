@@ -240,6 +240,113 @@ test("bridge tools and remote broadcast verify remote pins on use while local to
   } finally { await client.close(); await bundle.server.close(); }
 });
 
+test("live bridge quotes and delivery checks keep network scopes independent", async t => {
+  const cfg = fixture(), calls = [], good = mockedRpc(cfg);
+  const ethereum = cfg.endpoints.remoteChains.ethereum.rpcUrls[0], base = cfg.endpoints.remoteChains.base.rpcUrls[0];
+  const quoteAbi = parseAbi(["function quoteGasPayment(uint32) view returns (uint256)"]);
+  const selector = "0x" + keccak256(Buffer.from("quoteGasPayment(uint32)")).slice(2, 10);
+  const funds = 10n ** 18n, transactionHash = `0x${"ab".repeat(32)}`;
+  let outage = "ethereum", mismatch = false, bridgeDeadline;
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => {
+    if (ms === 8_000) {
+      bridgeDeadline = new AbortController();
+      return bridgeDeadline.signal;
+    }
+    return timeout(ms);
+  });
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const { method, params } = JSON.parse(init.body);
+    calls.push({ url, method, params });
+    if ((outage === "ethereum" && url === ethereum) || (outage === "local" && cfg.endpoints.rpcUrls.includes(url))) throw new TypeError("RPC connection unavailable");
+    const isQuote = method === "eth_call" && params[0].data.startsWith(selector);
+    if (url === ethereum && ((outage === "verification timeout" && method === "eth_chainId") || (outage === "quote timeout" && isQuote))) {
+      assert.ok(bridgeDeadline);
+      return new Promise((_, reject) => {
+        init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+        setImmediate(() => bridgeDeadline.abort(new DOMException("Bridge quote deadline", "TimeoutError")));
+      });
+    }
+    if (mismatch && url === ethereum && method === "eth_getCode") return Response.json({ result: "0x6001" });
+    if (isQuote) {
+      return Response.json({ result: encodeFunctionResult({ abi: quoteAbi, functionName: "quoteGasPayment", result: funds }) });
+    }
+    if (method === "eth_sendRawTransaction" && url === base) return Response.json({ result: transactionHash });
+    return Response.json({ result: await good(url, method, params) });
+  });
+  const ctx = new Ctx(cfg), bundle = makeServer(ctx, () => []);
+  t.mock.method(ctx.client, "readContract", async args => { assert.equal(args.functionName, "delivered"); return true; });
+  t.mock.method(remoteClient(cfg, "base"), "readContract", async args => {
+    if (args.functionName === "mailbox") return "0x0000000000000000000000000000000000000001";
+    assert.equal(args.functionName, "delivered");
+    return true;
+  });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "bridge-directions-test", version: "1" });
+  await bundle.server.connect(b); await client.connect(a);
+  t.after(async () => { await client.close(); await bundle.server.close(); });
+  const call = async (name, input) => {
+    const response = await client.callTool({ name, arguments: input });
+    assert.ok(!response.isError, response.content[0].text);
+    return JSON.parse(response.content[0].text);
+  };
+  const routes = async chain => call("get_bridge_routes", { token: "USDC", chain, include_gas: true });
+  const message = `0x${"00".repeat(32)}`;
+  const quoteCalls = () => calls.filter(r => r.method === "eth_call" && r.params[0].data.startsWith(selector));
+  const ethDown = await routes();
+  const eth = ethDown.routes.find(r => r.chain === "ethereum"), baseRoute = ethDown.routes.find(r => r.chain === "base");
+  assert.equal(eth.interchain_gas_into_incentiv, "unavailable");
+  assert.equal(eth.interchain_gas_out_of_incentiv, "1 CENT");
+  assert.equal(baseRoute.interchain_gas_into_incentiv, "1 ETH");
+  assert.ok(!quoteCalls().some(r => r.url === ethereum));
+  assert.equal(ethDown.network_unverified, undefined);
+  calls.length = 0;
+  assert.equal((await call("get_bridge_status", { message_id: message, destination: "incentiv" })).delivered, true);
+  assert.ok(calls.length > 0 && calls.every(r => cfg.endpoints.rpcUrls.includes(r.url)));
+
+  calls.length = 0; outage = "local";
+  const localDown = await routes("base");
+  assert.equal(localDown.routes[0].interchain_gas_into_incentiv, "1 ETH");
+  assert.equal(localDown.routes[0].interchain_gas_out_of_incentiv, "unavailable");
+  assert.ok(quoteCalls().length > 0 && quoteCalls().every(r => r.url === base));
+  calls.length = 0;
+  assert.equal((await call("get_bridge_status", { message_id: message, destination: "base" })).delivered, true);
+  assert.equal((await call("broadcast_transaction", { signed_transaction: "0x01", chain: "base", wait: false })).transaction_hash, transactionHash);
+  assert.ok(calls.length > 0 && calls.every(r => r.url === base));
+
+  calls.length = 0; outage = undefined; mismatch = true;
+  const failedPins = await routes("ethereum");
+  assert.equal(failedPins.routes[0].interchain_gas_into_incentiv, "unavailable");
+  assert.equal(failedPins.routes[0].interchain_gas_out_of_incentiv, "1 CENT");
+  assert.deepEqual(failedPins.network_unverified.map(r => r.chain), ["ethereum"]);
+  assert.match(failedPins.network_unverified[0].reason, /Contract code mismatch/);
+  assert.doesNotMatch(failedPins.network_unverified[0].reason, /https:/);
+  assert.ok(!quoteCalls().some(r => r.url === ethereum));
+
+  mismatch = false;
+  for (const stage of ["verification timeout", "quote timeout"]) {
+    calls.length = 0; outage = stage;
+    const slow = await routes("ethereum");
+    assert.equal(bridgeDeadline.signal.aborted, true);
+    assert.equal(slow.routes[0].interchain_gas_into_incentiv, "unavailable");
+    assert.equal(slow.network_unverified, undefined);
+    assert.equal(quoteCalls().filter(r => r.url === ethereum).length, stage === "quote timeout" ? 1 : 0);
+  }
+
+  calls.length = 0;
+  for (const unknown of ["unknown", "constructor", "__proto__", "toString"]) {
+    for (const [name, input] of [
+      ["get_bridge_status", { message_id: message, destination: unknown }],
+      ["broadcast_transaction", { signed_transaction: "0x01", chain: unknown, wait: false }],
+    ]) {
+      const response = await client.callTool({ name, arguments: input });
+      assert.equal(response.isError, true);
+      assert.match(response.content[0].text, /Unknown (bridge destination|chain)/);
+    }
+  }
+  assert.deepEqual(calls, []);
+});
+
 test("verification retries unavailable-block RPC errors at the identical pinned block and remains bounded", async t => {
   for (const scenario of ["recover", "exhausted", "mismatch", "invalid-params"]) await t.test(scenario, async t => {
     const cfg = fixture(), good = mockedRpc(cfg), blocks = [];
@@ -368,9 +475,18 @@ test("Ethereum USDT resets a positive allowance only when an increase is needed"
   const abi = parseAbi(["function approve(address spender, uint256 amount) returns (bool)"]);
   const { steps } = await buildInboundBridge(cfg, route, account, account, 2n);
   assert.deepEqual(steps.map(step => step.step), ["reset_allowance", "approve", "transferRemote"]);
+  assert.deepEqual(steps.map(({ to, value, chainId }) => ({ to, value, chainId })), [
+    { to: route.remoteToken, value: "0x0", chainId: 1 },
+    { to: route.remoteToken, value: "0x0", chainId: 1 },
+    { to: route.remoteRouter, value: "0x64", chainId: 1 },
+  ]);
   assert.deepEqual(steps.slice(0, 2).map(step => decodeFunctionData({ abi, data: step.data }).args), [
     [route.remoteRouter, 0n], [route.remoteRouter, 2n],
   ]);
+  const usdc = findRoute(cfg, "USDC", "ethereum");
+  const otherToken = await buildInboundBridge(cfg, usdc, account, account, 2n);
+  assert.deepEqual(otherToken.steps.map(step => step.step), ["approve", "transferRemote"]);
+  assert.equal(otherToken.steps[0].to, usdc.remoteToken);
   allowance = 0n;
   assert.deepEqual((await buildInboundBridge(cfg, route, account, account, 2n)).steps.map(step => step.step), ["approve", "transferRemote"]);
   allowance = 2n;

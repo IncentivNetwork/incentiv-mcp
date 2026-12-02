@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { decodeFunctionData, formatUnits } from "viem";
+import { decodeFunctionData, formatUnits, getAddress, HttpRequestError, RpcRequestError } from "viem";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { MAINNET } from "../src/config.ts";
@@ -58,19 +58,32 @@ function data(response) {
 }
 
 test("gas options survive explorer errors and bound optional token discovery", async t => {
-  const { HttpRequestError } = await import("viem");
   const ctx = new Ctx(structuredClone(MAINNET));
   const wcent = ctx.config.manifest.contracts.wcent.address;
   const optional = Array.from({ length: 100 }, (_, i) => ({ contract: `0x${(1000 + i).toString(16).padStart(40, "0")}` }));
   const checked = [];
-  let explorerDown = true, poolDown = false, pricingDown = false;
+  let explorerFailure = "oversized", poolDown = false, pricingDown = false, fatal = "";
   let feeDown = false, nativeBalanceDown = false, usdcBalanceDown = false;
   const outage = () => new HttpRequestError({ url: "https://rpc.example.test", status: 503 });
+  const rateLimited = () => new RpcRequestError({ url: "https://rpc.example.test", status: 429, body: {}, error: { code: -32007, message: "request rate exceeded" } });
   let explorerRequests = 0, cancelled = false;
-  t.mock.method(globalThis, "fetch", async url => {
+  const explorerDeadline = new AbortController(), timeout = AbortSignal.timeout;
+  let deadlineUsed = false;
+  t.mock.method(AbortSignal, "timeout", ms => {
+    if (ms === 5_000 && explorerFailure === "timeout") { deadlineUsed = true; return explorerDeadline.signal; }
+    return timeout(ms);
+  });
+  t.mock.method(globalThis, "fetch", async (url, { signal }) => {
     explorerRequests++;
     assert.equal(new URL(url).searchParams.get("type"), "ERC-20");
-    if (explorerDown) return new Response(new ReadableStream({
+    if (explorerFailure === "http") return new Response("Service unavailable", { status: 503 });
+    if (explorerFailure === "timeout") {
+      assert.equal(deadlineUsed, true);
+      explorerDeadline.abort(new DOMException("Explorer timed out", "TimeoutError"));
+      signal.throwIfAborted();
+      assert.fail("Explorer did not receive its deadline");
+    }
+    if (explorerFailure === "oversized") return new Response(new ReadableStream({
       start(controller) {
         controller.enqueue(new Uint8Array(128 * 1024));
         controller.enqueue(new Uint8Array(129 * 1024));
@@ -85,6 +98,7 @@ test("gas options survive explorer errors and bound optional token discovery", a
   });
   ctx.client = {
     getBlock: async () => {
+      if (fatal === "fees") throw new Error("invalid fee response");
       if (feeDown) throw outage();
       return { baseFeePerGas: 1n };
     },
@@ -99,7 +113,8 @@ test("gas options survive explorer errors and bound optional token discovery", a
         case "overheadGas": return 50000n;
         case "maxVerificationGas": return 1000000n;
         case "requiredPaymentUsdc":
-          if (pricingDown) throw new HttpRequestError({ url: "https://rpc.example.test", status: 503 });
+          if (fatal === "pricing") throw new Error("pricing call reverted");
+          if (pricingDown) throw rateLimited();
           return 50000n;
         case "name":
         case "symbol": return address.toLowerCase() === usdc.toLowerCase() ? "USDC" : address.toLowerCase() === wcent.toLowerCase() ? "WCENT" : "OTHER";
@@ -107,9 +122,17 @@ test("gas options survive explorer errors and bound optional token discovery", a
         case "balanceOf":
           if (usdcBalanceDown && address.toLowerCase() === usdc.toLowerCase()) throw outage();
           return 1_000_000n;
-        case "allowedPaymentToken": checked.push(args[0]); return false;
+        case "allowedPaymentToken": {
+          checked.push(args[0]);
+          if (poolDown && args[0].toLowerCase() === optional[4].contract) {
+            await new Promise(resolve => setImmediate(resolve));
+            throw rateLimited();
+          }
+          if (poolDown && args[0].toLowerCase() === optional[5].contract) throw rateLimited();
+          return false;
+        }
         case "quoteExactInputSingle":
-          if (poolDown) throw new HttpRequestError({ url: "https://rpc.example.test", status: 503 });
+          if (poolDown) throw rateLimited();
           return [1000000n];
         default: assert.fail(functionName);
       }
@@ -119,18 +142,30 @@ test("gas options survive explorer errors and bound optional token discovery", a
   const call = async (args = {}) => data(await client.callTool({ name: "get_gas_payment_options", arguments: args }));
   const fallback = await call();
   assert.equal(fallback.discovery_available, false);
+  assert.equal(fallback.discovery_truncated, undefined);
   assert.equal(cancelled, true);
   assert.equal(explorerRequests, 1);
   assert.deepEqual(fallback.options.map(o => o.token), ["CENT", "USDC", "WCENT"]);
 
-  explorerDown = false; poolDown = true; checked.length = 0;
+  const address = "0x0000000000000000000000000000000000000001";
+  for (const mode of ["http", "timeout"]) {
+    explorerFailure = mode;
+    const options = await call({ address });
+    assert.equal(options.discovery_available, false);
+    assert.deepEqual(options.options.map(o => o.token), ["CENT", "USDC", "WCENT"]);
+    assert.equal(options.options[0].balance, "1");
+    assert.equal(options.options[0].sufficient, true);
+  }
+
+  explorerFailure = ""; poolDown = true; checked.length = 0;
   const limited = await call();
   assert.equal(limited.discovery_available, true);
-  assert.equal(explorerRequests, 2);
+  assert.equal(limited.discovery_truncated, true);
+  assert.equal(explorerRequests, 4);
   assert.deepEqual(limited.options.map(o => o.token), ["CENT", "USDC"]);
-  assert.deepEqual(limited.temporarily_unavailable, [wcent]);
-  assert.ok(checked.includes(optional[0].contract));
-  assert.ok(checked.length <= 24);
+  assert.deepEqual(limited.temporarily_unavailable, [wcent, ...optional.slice(4, 6).map(({ contract }) => getAddress(contract))]);
+  assert.deepEqual(checked.filter(token => optional.some(({ contract }) => contract === token.toLowerCase())),
+    optional.slice(0, 24).map(({ contract }) => getAddress(contract)));
 
   pricingDown = true;
   const nativeOnly = await call();
@@ -139,7 +174,6 @@ test("gas options survive explorer errors and bound optional token discovery", a
   assert.equal(limited.token_pricing_available, true);
 
   pricingDown = false; poolDown = false; nativeBalanceDown = true; usdcBalanceDown = true;
-  const address = "0x0000000000000000000000000000000000000001";
   const partial = await call({ address });
   assert.equal(partial.native_pricing_available, true);
   assert.deepEqual(partial.options.map(o => [o.token, o.balance_available]), [["CENT", false], ["USDC", false], ["WCENT", true]]);
@@ -152,6 +186,33 @@ test("gas options survive explorer errors and bound optional token discovery", a
   assert.equal(tokensOnly.token_pricing_available, true);
   assert.deepEqual(tokensOnly.options.map(o => [o.token, o.balance_available]), [["USDC", true], ["WCENT", true]]);
   assert.equal(tokensOnly.options[0].sufficient, true);
+
+  feeDown = false;
+  for (const [part, expected] of [["fees", /invalid fee response/], ["pricing", /pricing call reverted/]]) {
+    fatal = part;
+    const response = await client.callTool({ name: "get_gas_payment_options", arguments: {} });
+    assert.equal(response.isError, true);
+    assert.match(response.content[0].text, expected);
+  }
+});
+
+test("temporary token metadata failures are retried without changing cached units", async t => {
+  const ctx = new Ctx(MAINNET);
+  let down = true, decimalsReads = 0;
+  t.mock.method(ctx.indexer, "listAssets", async () => ({ items: [] }));
+  t.mock.method(ctx.client, "readContract", async ({ functionName }) => {
+    if (functionName === "decimals") { decimalsReads++; return 6; }
+    if (down) throw new Error("Metadata temporarily unavailable");
+    return functionName === "symbol" ? "USDC" : "USD Coin";
+  });
+  const first = await ctx.resolveToken(usdc, { loadExplorer: false });
+  assert.equal(first.symbol, "?");
+  assert.equal(first.name, "?");
+  down = false;
+  const second = await ctx.resolveToken(usdc);
+  assert.equal(second.symbol, "USDC");
+  assert.equal(second.name, "USD Coin");
+  assert.equal(decimalsReads, 1);
 });
 
 test("resolved token units come from chain and survive explorer refreshes, including zero decimals", async t => {
