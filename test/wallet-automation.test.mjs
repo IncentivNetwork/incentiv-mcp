@@ -189,6 +189,30 @@ test("a reorg reopens a main-lane settlement before a new transfer can sign", as
   await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { native: "1300" }));
 });
 
+test("a reorg can replay the deploying operation before later pending operations", async t => {
+  const f = await fixture(t), earlier = randomUUID(), later = randomUUID(), state = f.chain.state;
+  const originalBlock = `0x${"11".repeat(32)}`, tx = `0x${"22".repeat(32)}`;
+  let nonce = 0n, canonical = originalBlock;
+  f.chain.state = async () => ({ ...await state(), nonce, deployed: nonce > 0n, block: 12n });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.receipt = async record => record.requestId === earlier && nonce > 0n
+    ? { transactionHash: tx, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash: canonical }
+    : undefined;
+
+  assert.equal((await f.service.send("transfer", args(earlier))).status, "submitted");
+  nonce = 1n;
+  assert.equal((await f.service.operation(earlier)).status, "confirmed");
+  assert.equal((await f.service.send("transfer", args(later))).status, "submitted");
+  assert.ok(f.submissions[0].factory);
+  assert.equal(f.submissions[1].factory, undefined);
+
+  nonce = 0n;
+  canonical = `0x${"33".repeat(32)}`;
+  await assert.rejects(f.service.send("transfer", args(later)), { code: "operation_pending", message: new RegExp(earlier) });
+  assert.equal((await f.service.send("transfer", args(earlier))).status, "submitted");
+  assert.deepEqual(f.submissions.slice(2), [f.submissions[0]]);
+});
+
 test("a reorg holds a signed replacement until the earlier main nonce settles", async t => {
   const f = await fixture(t), earlier = randomUUID(), later = randomUUID();
   const originalState = f.chain.state;

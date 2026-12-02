@@ -1496,7 +1496,14 @@ async function latchDisabled(s: WalletSession): Promise<boolean> {
 
 /** An undeployed account is created by the first operation that lands; another signed to create it too would then fail. */
 function assertDeploysOnce(deployed: boolean, journal: Journal, current?: OperationRecord) {
-  const pending = deployed ? undefined : journal.data.records.find(o => o !== current && ownsNonce(o.status));
+  if (deployed) return;
+  const pending = journal.data.records.find(record => {
+    if (record === current || !ownsNonce(record.status)) return false;
+    // During a retry, later operations may still be pending after a reorg undoes deployment.
+    // Only a signed candidate carrying a factory can compete with the operation deploying it.
+    return !current || !!record.operation?.factory ||
+      signedReplacements(record).some(candidate => !!candidate.operation.factory);
+  });
   if (pending) throw new WalletError("operation_pending", `This account is not deployed yet and pending request ${pending.requestId} deploys it; retry once get_agent_operation shows it settled`);
 }
 
