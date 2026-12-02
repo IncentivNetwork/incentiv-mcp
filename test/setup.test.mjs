@@ -116,6 +116,8 @@ test("app connection cancellation, repeat runs, malformed files and missing Code
     const connection = connectionFor("default", {}, join(root, "node path"), join(root, "index.js"));
     const messages = [];
     assert.equal(await connectClient("cursor", "default", connection, async () => "n", value => messages.push(value)), false);
+    const manualCursor = JSON.parse(messages.find(message => message.startsWith("{")));
+    assert.deepEqual(manualCursor.mcpServers["incentiv-wallet"], { ...connection, type: "stdio" });
     assert.equal(await readFile(path, "utf8"), original);
     assert.equal(await connectClient("cursor", "default", connection, async () => "y", value => messages.push(value)), true);
     assert.equal(JSON.parse(await readFile(path, "utf8")).mcpServers.other.env.TOKEN, "UNRELATED_SECRET_CANARY");
@@ -131,81 +133,128 @@ test("app connection cancellation, repeat runs, malformed files and missing Code
   } finally { for (const key of keys) { if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key]; } }
 });
 
-test("manual app setup replaces endpoint URLs with placeholders", async () => {
-  const secret = "https://rpc.example.test/endpoint-canary?key=secret";
-  const portal = "https://portal-canary.incentiv.io/connect?key=portal-canary";
-  const facilitator = "https://custom-facilitator.example.test";
-  const connection = connectionFor("default", {
-    INCENTIV_RPC_URL: secret, INCENTIV_PORTAL_URL: portal, INCENTIV_X402_FACILITATOR_URL: facilitator,
+const endpointCanaries = {
+  INCENTIV_RPC_URL: "https://rpc.example.test/?key=rpc-canary",
+  INCENTIV_BUNDLER_URL: "https://bundler.example.test/?key=bundler-canary",
+  INCENTIV_EXPLORER_API_URL: "https://explorer-api.example.test/?key=api-canary",
+  INCENTIV_EXPLORER_URL: "https://explorer.example.test/?key=explorer-canary",
+  INCENTIV_PORTAL_URL: "https://portal.example.test/?key=portal-canary",
+  INCENTIV_X402_FACILITATOR_URL: "https://facilitator.example.test",
+};
+
+test("manual JSON and Codex TOML replace every endpoint with a placeholder", async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "incentiv-manual-endpoints-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { PATH: path, CODEX_HOME: codexHome } = process.env;
+  t.after(() => {
+    if (path === undefined) delete process.env.PATH; else process.env.PATH = path;
+    if (codexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = codexHome;
   });
-  const messages = [];
-  assert.equal(await connectClient("manual", "default", connection, async () => assert.fail("Unexpected prompt"), message => messages.push(message)), false);
-  assert.match(messages.join("\n"), /<YOUR_INCENTIV_RPC_URL>/);
-  assert.match(messages.join("\n"), /<YOUR_INCENTIV_PORTAL_URL>/);
-  assert.match(messages.join("\n"), /<YOUR_INCENTIV_X402_FACILITATOR_URL>/);
-  assert.ok(!messages.join("\n").includes(secret));
-  assert.ok(!messages.join("\n").includes(portal));
-  assert.ok(!messages.join("\n").includes(facilitator));
+  process.env.PATH = root;
+  process.env.CODEX_HOME = root;
+  const connection = connectionFor("default", endpointCanaries);
+  const env = Object.fromEntries(Object.keys(endpointCanaries).map(key => [key, `<YOUR_${key}>`]));
+
+  for (const client of ["manual", "codex"]) {
+    const messages = [];
+    assert.equal(await connectClient(client, "default", connection, async () => assert.fail("Unexpected prompt"), message => messages.push(message)), false);
+    const output = messages.join("\n");
+    assert.match(output, /Replace each endpoint placeholder with your URL/);
+    for (const value of Object.values(endpointCanaries)) assert.ok(!output.includes(value));
+    if (client === "manual") {
+      const config = JSON.parse(messages.find(message => message.startsWith("{")));
+      assert.deepEqual(config.mcpServers["incentiv-wallet"], { ...connection, env });
+    } else {
+      const toml = messages.find(message => message.startsWith("[mcp_servers.incentiv-wallet]"));
+      assert.equal(toml, [
+        "[mcp_servers.incentiv-wallet]",
+        `command = ${JSON.stringify(connection.command)}`,
+        `args = ${JSON.stringify(connection.args)}`,
+        "",
+        '[mcp_servers."incentiv-wallet".env]',
+        ...Object.entries(env).map(([key, value]) => `${JSON.stringify(key)} = ${JSON.stringify(value)}`),
+        "",
+      ].join("\n"));
+    }
+  }
 });
 
-test("automatic Codex setup keeps endpoint overrides in protected configuration", { skip: process.platform === "win32" }, async t => {
+test("automatic Codex setup verifies its staged launch and always removes the private copy", { skip: process.platform === "win32" }, async t => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "incentiv-codex-config-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const previous = { CODEX_HOME: process.env.CODEX_HOME, PATH: process.env.PATH, INCENTIV_RPC_URL: process.env.INCENTIV_RPC_URL, incentiv_rpc_url: process.env.incentiv_rpc_url, INCENTIV_PORTAL_URL: process.env.INCENTIV_PORTAL_URL, codex_home: process.env.codex_home,
-    INCENTIV_X402_FACILITATOR_URL: process.env.INCENTIV_X402_FACILITATOR_URL,
-    incentiv_bundler_url: process.env.incentiv_bundler_url,
+  const inputEnv = {
+    ...endpointCanaries, incentiv_rpc_url: endpointCanaries.INCENTIV_RPC_URL, codex_home: root,
+    INCENTIV_NETWORK_CONFIG: join(root, "unforwarded-network.json"),
   };
+  const keys = ["CODEX_HOME", "PATH", "TMPDIR", "INCENTIV_TEST_CODEX_CASE", ...Object.keys(inputEnv)];
+  const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
   t.after(() => {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
   });
-  const argv = join(root, "argv.json"), config = join(root, "config.toml"), executable = join(root, "codex");
-  process.env.CODEX_HOME = root;
-  process.env.PATH = root;
-  const original = '[mcp_servers.unrelated]\ncommand = "keep-me"\n';
-  await writeFile(config, original);
+  Object.assign(process.env, inputEnv, { CODEX_HOME: root, PATH: root, TMPDIR: root });
+  const argv = join(root, "argv.jsonl"), config = join(root, "config.toml"), executable = join(root, "codex");
+  const original = '[mcp_servers.unrelated]\ncommand = "keep-me"\n[mcp_servers.unrelated.env]\nTOKEN = "UNRELATED_SECRET_CANARY"\n';
+  const connection = connectionFor("fresh", endpointCanaries, join(root, "node path"), join(root, "package path", "index.js"));
+  const name = "incentiv-wallet-fresh";
+  const entry = `\n[mcp_servers.${name}]\ncommand = ${JSON.stringify(connection.command)}\nargs = ${JSON.stringify(connection.args)}\n`;
+  const envTable = `\n[mcp_servers."${name}".env]\n${Object.entries(endpointCanaries).map(([key, value]) => `${JSON.stringify(key)} = ${JSON.stringify(value)}`).join("\n")}\n`;
+  const expected = original + entry + envTable;
+  const list = ["mcp", "list", "--json"], add = ["mcp", "add", name, "--", connection.command, ...connection.args];
   await writeFile(executable, `#!${process.execPath}
 const fs = require("node:fs");
 const path = require("node:path");
 const args = process.argv.slice(2);
-if (process.env.INCENTIV_RPC_URL || process.env.incentiv_rpc_url || process.env.INCENTIV_PORTAL_URL ||
-    process.env.INCENTIV_X402_FACILITATOR_URL || process.env.incentiv_bundler_url) process.exit(2);
-if (args[1] === "list") console.log("[]");
-else {
-  if (process.env.codex_home) process.exit(4);
-  if ((fs.statSync(process.env.CODEX_HOME).mode & 0o777) !== 0o700) process.exit(3);
-  fs.writeFileSync(${JSON.stringify(argv)}, JSON.stringify(args));
-  fs.appendFileSync(path.join(process.env.CODEX_HOME, "config.toml"), '\\n[mcp_servers.incentiv-wallet]\\ncommand = "node"\\n');
+const root = ${JSON.stringify(root)};
+const home = process.env.CODEX_HOME;
+const scenario = process.env.INCENTIV_TEST_CODEX_CASE;
+const excluded = new Set(${JSON.stringify([...Object.keys(endpointCanaries), "INCENTIV_NETWORK_CONFIG"])});
+if (Object.keys(process.env).some(key => excluded.has(key.toUpperCase()))) process.exit(2);
+fs.appendFileSync(${JSON.stringify(argv)}, JSON.stringify(args) + "\\n");
+if (home === root) {
+  if (args[1] !== "list") process.exit(3);
+  console.log("[]");
+} else {
+  if (process.env.codex_home || (fs.statSync(home).mode & 0o777) !== 0o700) process.exit(4);
+  const file = path.join(home, "config.toml");
+  if (args[1] === "add") {
+    if (JSON.stringify(args) !== ${JSON.stringify(JSON.stringify(add))}) process.exit(5);
+    if (scenario !== "no-write") fs.appendFileSync(file, ${JSON.stringify(entry)});
+    if (scenario === "duplicate") fs.appendFileSync(file, ${JSON.stringify(envTable)});
+    fs.chmodSync(file, 0o644);
+  } else if (args[1] === "list") {
+    if ((fs.statSync(file).mode & 0o777) !== 0o600) process.exit(8);
+    if (fs.readFileSync(file, "utf8") !== ${JSON.stringify(expected)}) {
+      console.error("UNRELATED_SECRET_CANARY");
+      process.exit(6);
+    }
+    const transport = { type: "stdio", ...${JSON.stringify(connection)} };
+    if (scenario === "wrong-env") delete transport.env.INCENTIV_RPC_URL;
+    if (scenario === "wrong-launch") transport.args = [];
+    console.log(JSON.stringify([{ name: ${JSON.stringify(name)}, enabled: true, transport }]));
+  } else process.exit(7);
 }
 `);
   await chmod(executable, 0o700);
 
-  const secret = "https://rpc.example.test/credential-canary?key=secret";
-  process.env.INCENTIV_RPC_URL = secret;
-  process.env.incentiv_rpc_url = secret;
-  const portal = "https://portal-canary.incentiv.io/connect?key=portal-canary";
-  process.env.INCENTIV_PORTAL_URL = portal;
-  process.env.codex_home = root;
-  const facilitator = "https://custom-facilitator.example.test";
-  process.env.INCENTIV_X402_FACILITATOR_URL = facilitator;
-  process.env.incentiv_bundler_url = "https://bundler.example.test/unforwarded-canary";
-  const connection = connectionFor("default", {
-    INCENTIV_RPC_URL: secret, INCENTIV_PORTAL_URL: portal, INCENTIV_X402_FACILITATOR_URL: facilitator,
-  });
-  const messages = [];
-  assert.equal(await connectClient("codex", "default", connection, async () => "y", message => messages.push(message)), true);
-  assert.ok(!messages.join("\n").includes(secret));
-  assert.ok(!messages.join("\n").includes(portal));
-  assert.ok(!messages.join("\n").includes(facilitator));
-  assert.ok(!JSON.parse(await readFile(argv, "utf8")).some(value => value.includes(secret) || value.includes(portal) || value.includes(facilitator)));
-  const saved = await readFile(config, "utf8");
-  assert.ok(saved.startsWith(original));
-  assert.ok(saved.includes(`"INCENTIV_RPC_URL" = ${JSON.stringify(secret)}`));
-  assert.ok(saved.includes(`"INCENTIV_PORTAL_URL" = ${JSON.stringify(portal)}`));
-  assert.ok(saved.includes(`"INCENTIV_X402_FACILITATOR_URL" = ${JSON.stringify(facilitator)}`));
-  const backup = (await readdir(root)).find(file => file.endsWith(".bak"));
-  assert.equal(await readFile(join(root, backup), "utf8"), original);
+  for (const scenario of ["duplicate", "no-write", "wrong-env", "wrong-launch", "success"]) {
+    process.env.INCENTIV_TEST_CODEX_CASE = scenario;
+    await writeFile(config, original);
+    await writeFile(argv, "");
+    const messages = [], success = scenario === "success";
+    assert.equal(await connectClient("codex", "fresh", connection, async () => "y", message => messages.push(message)), success, scenario);
+    assert.deepEqual((await readFile(argv, "utf8")).trim().split("\n").map(line => JSON.parse(line)), [list, add, list], scenario);
+    assert.equal(await readFile(config, "utf8"), success ? expected : original, scenario);
+    const files = await readdir(root);
+    assert.ok(!files.some(file => file.startsWith("incentiv-codex-")), scenario);
+    const backups = files.filter(file => file.endsWith(".bak"));
+    assert.equal(backups.length, success ? 1 : 0, scenario);
+    if (success) assert.equal(await readFile(join(root, backups[0]), "utf8"), original);
+    const output = messages.join("\n");
+    for (const value of [...Object.values(endpointCanaries), "UNRELATED_SECRET_CANARY"]) assert.ok(!output.includes(value), scenario);
+    if (!success) assert.match(output, /Manual connection/, scenario);
+  }
 });
 
 test("fresh setup verifies a backup before activation, does not send, and repeat setup preserves the account", async t => {

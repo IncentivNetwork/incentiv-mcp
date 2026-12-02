@@ -97,6 +97,29 @@ function codexOptions(connection: Connection, codexHome?: string) {
   return { timeout: 15_000, windowsHide: true, env };
 }
 
+interface CodexServer {
+  name: string;
+  enabled?: boolean;
+  transport?: { type?: string; command?: string; args?: string[]; env?: Record<string, string> };
+}
+
+async function listCodexServers(connection: Connection, codexHome?: string): Promise<CodexServer[]> {
+  const { stdout } = await execute("codex", ["mcp", "list", "--json"], codexOptions(connection, codexHome));
+  const servers = JSON.parse(stdout);
+  if (!Array.isArray(servers) || !servers.every(server => typeof server?.name === "string")) throw new Error("Unexpected client response");
+  return servers;
+}
+
+function sameCodexLaunch(server: CodexServer, connection: Connection): boolean {
+  return server.transport?.type === "stdio" && server.transport.command === connection.command
+    && canonicalJson(server.transport.args ?? []) === canonicalJson(connection.args);
+}
+
+function sameCodexConnection(server: CodexServer | undefined, connection: Connection): boolean {
+  return !!server && server.enabled !== false && sameCodexLaunch(server, connection)
+    && canonicalJson(server.transport?.env ?? {}) === canonicalJson(connection.env);
+}
+
 async function saveCodexConnection(path: string, before: string | undefined, name: string, connection: Connection) {
   const staging = await mkdtemp(join(tmpdir(), "incentiv-codex-"));
   try {
@@ -110,6 +133,15 @@ async function saveCodexConnection(path: string, before: string | undefined, nam
     const staged = await readConfig(stagedPath);
     if (staged === undefined) throw new WalletError("validation_failed", "Codex did not write the staged app configuration");
     const content = staged + codexEnvironment(name, connection.env);
+    if (content !== staged) {
+      const finalPath = join(codexHome, "config.incentiv.toml");
+      await writeNew(finalPath, content);
+      await rename(finalPath, stagedPath);
+    }
+    const parsed = (await listCodexServers(connection, codexHome)).find(server => server.name === name);
+    if (!sameCodexConnection(parsed, connection)) {
+      throw new WalletError("validation_failed", "Codex did not load the expected staged connection. Original configuration preserved.");
+    }
     return await saveClientConfig(path, before, content);
   } finally {
     await rm(staging, { recursive: true, force: true }).catch(() => {});
@@ -139,13 +171,10 @@ export async function connectClient(client: SetupClient, profile: string, connec
   try {
     const before = await readConfig(path);
     if (client === "codex") {
-      const { stdout } = await execute("codex", ["mcp", "list", "--json"], codexOptions(connection));
-      const servers = JSON.parse(stdout);
-      if (!Array.isArray(servers)) throw new Error("Unexpected client response");
-      const sameLaunch = (server: any) => server.transport?.type === "stdio" && server.transport.command === connection.command && canonicalJson(server.transport.args ?? []) === canonicalJson(connection.args);
-      const existing = servers.find(s => s.name === name) ?? servers.find(sameLaunch);
+      const servers = await listCodexServers(connection);
+      const existing = servers.find(s => s.name === name) ?? servers.find(s => sameCodexLaunch(s, connection));
       if (existing && existing.name !== name) { name = existing.name; tell(`Reusing existing connection: ${name}`); }
-      if (existing?.enabled !== false && existing?.transport?.type === "stdio" && existing.transport.command === connection.command && canonicalJson(existing.transport.args ?? []) === canonicalJson(connection.args) && canonicalJson(existing.transport.env ?? {}) === canonicalJson(connection.env)) {
+      if (sameCodexConnection(existing, connection)) {
         tell("This connection is already configured."); return true;
       }
       if (!await yesNo(ask, tell, existing ? "Replace the existing Incentiv connection? Other servers will be preserved." : "Add this connection to Codex?")) return manual();
