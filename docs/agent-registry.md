@@ -46,8 +46,7 @@ Setup can authorize selected Portal parent smart-account addresses. The same par
 
 ## Existing wallets
 
-Encrypted backups preserve the metadata of issued consents, including the parent, nonce and deadline, without the signature.
-When a policy change removes a parent with outstanding tracked consent, setup and `wallet policy configure` warn that the consent can still be used. See [expiry and cancellation](#expiry-and-cancellation) to revoke it.
+Encrypted backups preserve the metadata of issued consents, including the parent, nonce and deadline, without the signature. When a policy change removes a parent with outstanding tracked consent, setup and `wallet policy configure` warn that the consent can still be used. See [expiry and cancellation](#expiry-and-cancellation) to revoke it.
 
 After updating, run:
 
@@ -68,14 +67,7 @@ The manifest pins the proxy and implementation bytecode, implementation slot and
 
 Registry consent nonces are separate from EntryPoint nonces. Every link increments both participants' registry nonces, including a parent's other-agent changes. Obtain approvals one at a time. A stale or invalid parent approval requires signing again in Portal. If consent goes bad while a request awaits local approval, the next `link_agent` retry returns the error and closes that request as `failed`; `wallet approve` returns the same error but leaves the request pending. Use a fresh approval with a new request UUID. A temporary RPC failure closes nothing, so the same request can be retried. It may show `approval_required` with `last_error: registry_rpc_unavailable` or `rpc_unavailable`; terminal approval is only needed if `reasons` lists a policy exception. A request ID that already holds an approval must be retried rather than replaced, and one approval allows at most eight request IDs.
 
-To withdraw all agent-signed consents at the current registry nonce, run
-`incentiv-mcp wallet agent-consent revoke` in your local terminal. Review the
-tracked parents, registry nonce, and native gas cost, then type `REVOKE` and enter
-your administration passphrase. An enabled wallet can revoke consent after policy
-expiry, including older consent issued before the wallet tracked it. Use the
-returned request ID with `get_agent_operation` to check confirmation. A parent can
-still submit its consent first while revocation is pending. Completed connections
-remain permanent.
+To withdraw all agent-signed consents at the current registry nonce, run `incentiv-mcp wallet agent-consent revoke` in your local terminal. Review the tracked parents, registry nonce, and native gas cost, then type `REVOKE` and enter your administration passphrase. Revocation pays gas in native CENT under the usual wallet policy checks, so the policy's token limits must include native CENT with a gas allowance and daily budget that cover it; otherwise the review is refused with `policy_denied`. An enabled wallet can revoke consent after policy expiry, including older consent issued before the wallet tracked it. Use the returned request ID with `get_agent_operation` to check confirmation. A parent can still submit its consent first while revocation is pending. Completed connections remain permanent.
 
 If an operation succeeds on-chain but its registry event can't be found, it settles as `confirmed` with `registry_error: registry_event_missing`; check `get_agent_registry_status` before relying on it. A failed on-chain execution consumes the user-operation nonce and gas but does not consume registry consent. If abandoning the approval, use Portal's **Cancel outstanding approvals**, which sends `invalidateNonce()` from the parent and invalidates all its pending approvals. Clearing JSON or cancelling a local request does not revoke on-chain consent.
 

@@ -195,8 +195,7 @@ Storage errors do not include raw credential-provider or filesystem error payloa
 ## Policy and recovery commands
 
 For terminal withdrawal of issued Portal consent, see
-[Agent Registry](agent-registry.md#expiry-and-cancellation). Use a wallet build
-that supports native fee-bump history to open a journal or backup containing it.
+[Agent Registry](agent-registry.md#expiry-and-cancellation).
 
 ```text
 incentiv-mcp wallet policy configure
