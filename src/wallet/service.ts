@@ -824,22 +824,24 @@ export class WalletService {
     const bind = (status: Probe["outcome"]) => this.bindX402Probe(journal, req, requestId, request, status);
     const restoreProbe = () => this.bindX402Probe(journal, req, requestId, probe?.request ?? request, probe?.outcome, probe?.at);
     const policy = s.envelope.policy;
-    const listed = listedAtSend && policy.configured && policy.enabled && originListed(policy.limits, req.origin);
+    const mayReturnContent = async () => listedAtSend && policy.configured && policy.enabled &&
+      originListed(policy.limits, req.origin) && !await latchDisabled(s);
     if ("error" in outcome) {
       const error = outcome.error;
       if (neverSent(error)) await restoreProbe();
       if (error instanceof WalletError) throw error;
       const uncertain = !neverSent(error) && !replayable(req) ? " The resource may have received this POST, so this wallet does not send it again under this request ID." : "";
-      throw new WalletError("x402_request_failed", `The resource could not be reached, so nothing was paid${transportDiagnostic(error, listed)}.${uncertain}`);
+      throw new WalletError("x402_request_failed", `The resource could not be reached, so nothing was paid${transportDiagnostic(error, await mayReturnContent())}.${uncertain}`);
     }
     const unpaid = outcome.response;
     if (httpSucceeded(unpaid.status) && !unpaid.incomplete) {
       await bind("not_required");
-      return { request_id: requestId, status: "not_required", content: unpaidContent(unpaid, listed), next_action: listed ? "No payment was needed or made." : "No payment was needed or made. The answer is withheld because the site is not on the local x402 site list." };
+      const listed = await mayReturnContent();
+      return { request_id: requestId, status: "not_required", content: unpaidContent(unpaid, listed), next_action: listed ? "No payment was needed or made." : "No payment was needed or made. Current wallet settings withhold the answer." };
     }
     if (unpaid.status !== 402) {
       // An HTTP error or redirect can follow a POST side effect. Keep its existing uncertain binding.
-      const failure = unpaidHttpFailure(unpaid, listed);
+      const failure = unpaidHttpFailure(unpaid, await mayReturnContent());
       const nextAction = replayable(req) ? failure.next_action : `${failure.next_action} The resource may already have acted on this POST, so the wallet keeps its request ID bound.`;
       return { request_id: requestId, ...failure, next_action: nextAction };
     }
@@ -859,7 +861,7 @@ export class WalletService {
     assertPolicyLive(limits, "nothing was paid");
     await this.reconcile(journal, true);
     // The cheapest option within max_amount that local policy allows; failing that, the cheapest, whose refusal says why.
-    const accepted = selectRequirements(required, cfg, o => BigInt(o.amount) <= maxAmount && !x402QuoteViolations(limits, xcfg.usdc, req.origin, o.payTo, o.amount).length, listed, req);
+    const accepted = selectRequirements(required, cfg, o => BigInt(o.amount) <= maxAmount && !x402QuoteViolations(limits, xcfg.usdc, req.origin, o.payTo, o.amount).length, await mayReturnContent(), req);
     const amount = BigInt(accepted.amount);
     if (amount > maxAmount) throw new WalletError("x402_price_above_max", `The resource asks ${formatUnits(amount, USDC_DECIMALS)} USDC, above max_amount ${formatUnits(maxAmount, USDC_DECIMALS)}; nothing was paid`);
     const payTo = getAddress(accepted.payTo).toLowerCase();

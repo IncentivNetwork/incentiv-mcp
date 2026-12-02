@@ -3326,3 +3326,21 @@ test("unpaid x402 content requires an explicit listing at transmission and compl
     assert.match(result.next_action, /withheld/);
   }
 });
+
+test("an emergency disable withholds unpaid x402 content already in flight", async t => {
+  const f = await x402Fixture(t);
+  const request = { url: URL_, request_id: randomUUID(), max_amount: "0.05", method: "POST", body: "{}" };
+  f.service.http = async req => {
+    await req.authorizeWrite(() => {});
+    await f.store.disable();
+    return { status: 200, headers: { "content-type": "text/plain" }, body: Buffer.from("untrusted answer"), truncated: false };
+  };
+  const result = await f.service.payX402(request);
+  assert.equal(result.status, "not_required");
+  assert.doesNotMatch(JSON.stringify(result), /untrusted answer/);
+  await f.store.session(async s => {
+    assert.equal(s.envelope.policy.enabled, false);
+    const journal = await Journal.open(s);
+    assert.equal(journal.data.probes.find(probe => probe.requestId === request.request_id).outcome, "not_required");
+  });
+});
