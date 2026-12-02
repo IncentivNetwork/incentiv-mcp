@@ -121,6 +121,11 @@ test("partial overrides, incomplete files, stale IDs and inconsistent capabiliti
     const cfg = structuredClone(MAINNET); mutate(cfg);
     assert.throws(() => parseConfig(cfg));
   }
+  const reserved = structuredClone(MAINNET), { bridge } = reserved.manifest;
+  bridge.remoteChains.incentiv = bridge.remoteChains.base; delete bridge.remoteChains.base;
+  reserved.endpoints.remoteChains.incentiv = reserved.endpoints.remoteChains.base; delete reserved.endpoints.remoteChains.base;
+  for (const route of bridge.routes) if (route.remoteChain === "base") route.remoteChain = "incentiv";
+  assert.throws(() => parseConfig(identify(reserved)), /remote bridge chain cannot be named incentiv/);
 });
 
 test("changed identity or unapproved capabilities cannot select a different wallet", () => {
