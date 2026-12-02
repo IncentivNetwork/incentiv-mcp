@@ -174,6 +174,7 @@ const reportsRejection = (error: { code: number; message: string; data?: unknown
 const wellFormedRpcError = (error: unknown) => !!error && typeof error === "object" && "code" in error && Number.isInteger(error.code) && "message" in error && typeof error.message === "string";
 
 export async function bundlerRpc(ctx: Ctx, method: string, params: unknown[], signal?: AbortSignal): Promise<unknown> {
+  const sending = method === "eth_sendUserOperation";
   let res: Response;
   try {
     const timeout = AbortSignal.timeout(30_000);
@@ -194,14 +195,19 @@ export async function bundlerRpc(ctx: Ctx, method: string, params: unknown[], si
   const unreadable = (detail: string) => {
     if (!res.ok) {
       const message = `Bundler HTTP ${res.status}`;
-      return busy || method === "eth_sendUserOperation" ? new BundlerUnavailableError(message) : new Error(message);
+      return busy || sending ? new BundlerUnavailableError(message) : new Error(message);
     }
     return new BundlerUnavailableError(detail);
   };
   let body: unknown;
   try { body = await res.json(); } catch { throw unreadable("Bundler answer is not valid JSON"); }
   if (!body || typeof body !== "object" || Array.isArray(body)) throw unreadable("Bundler answer is not an RPC response");
-  if ("id" in body && body.id !== 1) throw new BundlerUnavailableError("Bundler answer has a mismatched RPC ID");
+  if (("id" in body && body.id !== 1) || (sending && !("id" in body))) {
+    throw new BundlerUnavailableError("Bundler answer does not match the RPC request ID");
+  }
+  if (sending && "jsonrpc" in body && body.jsonrpc !== "2.0") {
+    throw new BundlerUnavailableError("Bundler answer has an invalid RPC version");
+  }
   // A success may carry "error": null, and an error may carry "result": null.
   const errorOnly = "error" in body && body.error != null && wellFormedRpcError(body.error) && (!("result" in body) || body.result === null);
   // Some bundlers send a rejected operation's RPC error with HTTP 500. Any other busy answer, a rate limiter's own
@@ -214,8 +220,18 @@ export async function bundlerRpc(ctx: Ctx, method: string, params: unknown[], si
         !("message" in error) || typeof error.message !== "string") throw new BundlerUnavailableError("Bundler answer has an invalid RPC error");
     const data = "data" in error && error.data ? ` ${JSON.stringify(error.data)}` : "";
     // An internal error or exceeded limit says nothing about the operation, as for the chain RPC, unless it reports a revert.
-    if (BUNDLER_RETRYABLE_CODES.includes(error.code as number) && !bundlerRejection(error.code as number, error.message, "data" in error ? error.data : undefined)) throw new BundlerUnavailableError(`Bundler error ${error.code}: ${error.message}${data}`);
-    throw new Error(`Bundler error ${error.code}: ${error.message}${data}`);
+    const code = error.code as number;
+    const revert = bundlerRejection(code, error.message, "data" in error ? error.data : undefined);
+    const message = `Bundler error ${code}: ${error.message}${data}`;
+    if (sending) {
+      // Generic server errors (including "already known") can follow successful submission.
+      if (!BUNDLER_REJECTION_CODES.includes(code) && code !== -32602 && !revert) {
+        throw new BundlerUnavailableError(message);
+      }
+    } else if (BUNDLER_RETRYABLE_CODES.includes(code) && !revert) {
+      throw new BundlerUnavailableError(message);
+    }
+    throw new Error(message);
   }
   if (!("result" in body)) throw new BundlerUnavailableError("Bundler answer omitted its RPC result");
   return body.result;

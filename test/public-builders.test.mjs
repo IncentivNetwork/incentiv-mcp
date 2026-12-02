@@ -162,7 +162,7 @@ test("public broadcast rejects an unexpected bundler hash before polling", async
   t.mock.method(globalThis, "fetch", async (url, options) => {
     assert.equal(url, MAINNET.endpoints.bundlerUrl);
     assert.equal(JSON.parse(options.body).method, "eth_sendUserOperation");
-    return Response.json({ result: hash("77") });
+    return Response.json({ jsonrpc: "2.0", id: 1, result: hash("77") });
   });
   const response = await client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: userOpToJson(signedUserOp) } });
   assert.equal(response.isError, true);
@@ -181,24 +181,33 @@ test("public broadcast returns the local hash when submission is uncertain", asy
   assert.ok(response.content[0].text.includes(expected));
 });
 
-test("public broadcast treats uncorrelated and non-RPC errors as uncertain", async t => {
+test("public broadcast treats uncorrelated and ambiguous replies as uncertain", async t => {
   const { ctx } = context(), client = await connect(t, ctx);
   const rejection = { code: -32500, message: "AA24 signature error" };
-  const replies = [
+  const expected = computeUserOpHash(signedUserOp, MAINNET.identity.entryPoint.address, MAINNET.identity.chainId);
+  const ambiguousReplies = [
     new Response("proxy failed", { status: 400 }),
-    Response.json({ id: 2, error: rejection }, { status: 400 }),
-    Response.json({ id: 1, error: rejection }, { status: 400 }),
+    Response.json({ jsonrpc: "2.0", id: 2, error: rejection }, { status: 400 }),
+    Response.json({ jsonrpc: "2.0", error: rejection }, { status: 400 }),
+    Response.json({ jsonrpc: "2.0", result: expected }),
+    Response.json({ jsonrpc: "1.0", id: 1, error: rejection }),
+    Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "already known" } }),
+  ];
+  const replies = [
+    ...ambiguousReplies,
+    Response.json({ jsonrpc: "2.0", id: 1, error: rejection }, { status: 400 }),
+    Response.json({ jsonrpc: "2.0", id: 1, result: expected }),
   ];
   t.mock.method(globalThis, "fetch", async () => replies.shift());
-  const expected = computeUserOpHash(signedUserOp, MAINNET.identity.entryPoint.address, MAINNET.identity.chainId);
-  const call = () => client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: userOpToJson(signedUserOp) } });
-  for (let i = 0; i < 2; i++) {
+  const call = () => client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: userOpToJson(signedUserOp), wait: false } });
+  for (const _ of ambiguousReplies) {
     const response = await call();
     assert.equal(response.isError, true);
     assert.match(response.content[0].text, /may already have been submitted/);
     assert.ok(response.content[0].text.includes(expected));
   }
   assert.match((await call()).content[0].text, /Bundler rejected the operation/);
+  assert.equal(data(await call()).user_op_hash, expected);
 });
 
 test("public confirmation times out during receipt verification", { timeout: 2_000 }, async t => {
