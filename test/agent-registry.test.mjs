@@ -1538,7 +1538,7 @@ test("the replacement builder prices above every signed operation and ignores an
   assert.equal(built.op.maxPriorityFeePerGas, 16n);
 });
 
-test("a native replacement can be fee-bumped without losing earlier signed candidates", async t => {
+async function checkNativeFeeBump(t, winner) {
   const f = await tokenRegistryFixture(t), id = randomUUID(), balances = f.chain.balances;
   const args = { request_id: id, approval: f.approval, gas_token: "USDC" };
   await f.service.send("link_agent", args);
@@ -1575,17 +1575,21 @@ test("a native replacement can be fee-bumped without losing earlier signed candi
   assert.equal((await f.service.get()).pending_reservations.native, maximum);
   await f.store.session(async s => assert.equal((await Journal.open(s)).used().native, maximum));
 
-  // An earlier candidate can still win even after a later fee bump was sent.
-  f.chain.receipt = async r => r.userOpHash === first.replacement.userOpHash
+  const settledHash = (winner === "earlier" ? first : second).replacement.userOpHash;
+  f.chain.receipt = async r => r.userOpHash === settledHash
     ? { success: true, actualGasCost: 400n, transactionHash: `0x${"77".repeat(32)}` }
     : undefined;
-  const settled = await f.service.operation(first.replacement.userOpHash);
+  const settled = await f.service.operation(settledHash);
   assert.equal(settled.status, "superseded");
   assert.equal(settled.replacement_user_op_hash, second.replacement.userOpHash);
-  assert.equal(settled.settled_replacement_user_op_hash, first.replacement.userOpHash);
+  assert.equal(settled.settled_replacement_user_op_hash, settledHash);
   assert.equal(settled.actual_native_gas_cost_wei, "400");
   await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { native: "400" }));
-});
+}
+
+test("a native replacement can be fee-bumped without losing earlier signed candidates", t => checkNativeFeeBump(t, "earlier"));
+
+test("a later native fee bump clears the nonce with its own receipt", t => checkNativeFeeBump(t, "later"));
 
 test("a Portal approval lasting past 24 hours or the local policy's expiry is refused before signing", async () => {
   const now = Math.floor(Date.now() / 1000);
