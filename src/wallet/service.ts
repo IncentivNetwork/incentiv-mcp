@@ -37,7 +37,7 @@ type X402Flight = NonNullable<JournalData["x402Flights"]>[number];
 type HttpOutcome = { response: HttpResponse } | { error: unknown };
 type X402Dispatch = {
   request: HttpRequest;
-  authorize: (session: WalletSession, journal: Journal) => Promise<void>;
+  authorize: (session: WalletSession, journal: Journal) => Promise<() => void>;
   complete: (session: WalletSession, journal: Journal, outcome: HttpOutcome) => Promise<object>;
 };
 // This also lets the same process recover a flight if a lock timeout interrupted its final cleanup.
@@ -732,8 +732,9 @@ export class WalletService {
         const { request, authorize, complete } = phase.dispatch as X402Dispatch;
         const outcome = await this.http({
           ...request, authorizeWrite: write => authenticated(async (s, journal) => {
-            await authorize(s, journal);
+            const checkDeadline = await authorize(s, journal);
             await s.assertOwned();
+            checkDeadline();
             write();
           }),
         }).then(response => ({ response }), (error: unknown) => ({ error }));
@@ -812,13 +813,16 @@ export class WalletService {
     const authorize = async (current: WalletSession) => {
       const policy = await this.enabled(current);
       assertX402Active(signal);
-      assertPolicyLive(policy, "nothing was sent or paid");
       if (!policy.x402 || x402Violations(policy, req.origin, ZERO_ADDRESS, "0").includes("x402_origin_not_allowed")) {
         throw new WalletError("policy_denied", "Local wallet policy no longer permits this resource; nothing was sent");
       }
       listedAtSend = originListed(policy, req.origin);
+      return () => assertPolicyLive(policy, "nothing was sent or paid");
     };
-    try { await authorize(s); }
+    try {
+      const checkDeadline = await authorize(s);
+      checkDeadline();
+    }
     catch (error) {
       if (req.method === "POST") await this.bindX402Probe(journal, req, requestId, probe?.request ?? request, probe?.outcome, probe?.at);
       throw error;
@@ -1036,7 +1040,7 @@ export class WalletService {
           }
           await this.chain.assertCanonicalSnapshot(fresh).catch(rethrowSnapshotError);
           await this.enabled(current);
-          assertPolicyLive(policy, "nothing was sent again");
+          return () => assertPolicyLive(policy, "nothing was sent again");
         },
         complete: async (_current, history, outcome) => {
           const currentRecord = this.deliveryRecord(history, r);
@@ -1128,8 +1132,10 @@ export class WalletService {
         const currentSnapshot = await this.recheckX402(current, history, fresh, policy, consequence, false);
         await this.chain.assertCanonicalSnapshot(currentSnapshot).catch(rethrowSnapshotError);
         await this.canSubmit(current, fresh);
-        assertPolicyLive(policy, consequence);
-        if (x.validUntil <= Math.floor(Date.now() / 1000)) throw new WalletError("x402_payment_expired", "The payment deadline passed before this attempt was sent");
+        return () => {
+          assertPolicyLive(policy, consequence);
+          if (x.validUntil <= Math.floor(Date.now() / 1000)) throw new WalletError("x402_payment_expired", "The payment deadline passed before this attempt was sent");
+        };
       },
       complete: (current, history, outcome) => this.finishX402Delivery(current, history, this.deliveryRecord(history, r), req, before as "signed" | "submission_unknown", outcome),
     });
