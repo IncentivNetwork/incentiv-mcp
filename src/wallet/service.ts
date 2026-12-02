@@ -612,13 +612,20 @@ export class WalletService {
     });
     const origins = current.limits?.x402?.origins;
     const listed = listedAtSend && !current.reasons.length && origins?.mode === "allowlist" && origins.origins.includes(req.origin);
+    const withheld = current.reasons[0] === "wallet_disabled" ? "The answer is withheld because the wallet was disabled before processing it."
+      : current.reasons.length ? "The answer is withheld because the wallet could not verify its site policy after the request." : undefined;
     if ("error" in result) {
-      if (listed) throw result.error;
-      throw new WalletError("x402_request_failed", `The resource could not be reached, so nothing was paid${transportDiagnostic(result.error, false)}.`);
+      const unsent = neverSent(result.error);
+      const outcome = unsent ? "The request was not sent" : "The resource did not return a complete response";
+      const uncertain = !unsent && req.method === "POST" ? " The resource may already have acted on the POST. Check before sending it again." : "";
+      throw new WalletError("x402_request_failed", `${outcome}${transportDiagnostic(result.error, listed)}. Nothing was paid.${uncertain}`);
     }
     const { response } = result;
-    if (httpSucceeded(response.status) && !response.incomplete) return { url: req.url, payment_required: false, content: unpaidContent(response, listed), next_action: listed ? "This request needs no payment; its answer is in content." : "This request needs no payment. Its answer is withheld because the site is not on the local x402 site list." };
-    if (response.status !== 402) return { url: req.url, ...unpaidHttpFailure(response, listed) };
+    if (httpSucceeded(response.status) && !response.incomplete) return {
+      url: req.url, payment_required: false, content: unpaidContent(response, listed, withheld),
+      next_action: listed ? "This request needs no payment; its answer is in content." : withheld ?? "This request needs no payment. Its answer is withheld because the site is not on the local x402 site list.",
+    };
+    if (response.status !== 402) return { url: req.url, ...unpaidHttpFailure(response, listed, withheld) };
     const required = parsePaymentRequired(response);
     const usdc = x402Config(this.ctx.config).usdc;
     const violations = (o: PaymentRequirements) => current.limits ? x402QuoteViolations(current.limits, usdc, req.origin, o.payTo, o.amount) : [];
@@ -1290,17 +1297,17 @@ export class WalletService {
 const httpSucceeded = (status: number) => status >= 200 && status < 300;
 
 /** An unpaid error body is seller-written text the tool screens. A non-text body can't be screened, so it is only described. */
-function errorContent(response: HttpResponse, siteListed: boolean) {
-  if (!siteListed) return unpaidContent(response, false);
+function errorContent(response: HttpResponse, siteListed: boolean, withheldReason?: string) {
+  if (!siteListed) return unpaidContent(response, false, withheldReason);
   const { base64: _binary, ...content } = responseContent(response) as ReturnType<typeof responseContent> & { base64?: string };
   return content;
 }
 /** An unpaid error answer is still the site's content, so it is withheld like a free answer unless the site is listed. */
-function unpaidHttpFailure(response: HttpResponse, siteListed: boolean) {
+function unpaidHttpFailure(response: HttpResponse, siteListed: boolean, withheldReason?: string) {
   return {
     status: "request_failed",
     http_status: response.status,
-    content: errorContent(response, siteListed),
+    content: errorContent(response, siteListed, withheldReason),
     next_action: response.incomplete
       ? "The resource response was interrupted before a payment was sent. Check the resource before retrying."
       : `The resource returned HTTP ${response.status} before a payment was sent. Check the resource response before retrying.`,

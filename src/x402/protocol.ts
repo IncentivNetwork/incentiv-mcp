@@ -81,13 +81,7 @@ export function usableRequirements(accepts: unknown[], { usdc, entryPoint }: Pic
  */
 export function selectRequirements(required: PaymentRequired, cfg: Config, allowed: (option: PaymentRequirements) => boolean = () => true, showOfferedLabels = false, request?: Pick<X402Request, "url" | "headers">): PaymentRequirements {
   const supported = usableRequirements(required.accepts, x402Config(cfg));
-  const options = supported.filter(option => {
-    const partialHeader = paymentHeader(option, required.resource, {}, ZERO_HASH, ZERO_HASH, 9_999_999_999);
-    return paymentHeadersFit(request, Buffer.byteLength(partialHeader) + PAYMENT_OPERATION_HEADER_ROOM);
-  });
-  if (supported.length && !options.length) throw new WalletError("x402_invalid_response", "The payment terms and request headers are too large to send");
-  const usable = options.find(allowed) ?? options[0];
-  if (!usable) {
+  if (!supported.length) {
     const short = required.accepts.find(r => r && r.scheme === X402_SCHEME && r.network === X402_NETWORK && Number.isInteger(r.maxTimeoutSeconds) && r.maxTimeoutSeconds < X402_MIN_TIMEOUT_SECONDS);
     if (short) throw new WalletError("x402_unsupported", `The resource allows only ${short.maxTimeoutSeconds} seconds to pay, too short to prepare and send a payment (this wallet needs at least ${X402_MIN_TIMEOUT_SECONDS}); nothing was paid`);
     const message = `The resource accepts no payment this wallet can make (it needs ${X402_SCHEME} in USDC on ${X402_NETWORK})`;
@@ -95,7 +89,20 @@ export function selectRequirements(required: PaymentRequired, cfg: Config, allow
     const offered = [...new Set(required.accepts.map(r => `${String(r?.scheme).slice(0, 40)} on ${String(r?.network).slice(0, 40)}`))].slice(0, 8).join(", ");
     throw new WalletError("x402_unsupported", `${message}. Offered: ${offered}`);
   }
-  return usable;
+  // The encoder is padded base64 of UTF-8 JSON. Size the shared fields once and replace the four bytes of null
+  // with each offer's own serialized length. The exact signed-operation template is checked before signing.
+  const envelope = { ...paymentPayload(supported[0], required.resource, {}, ZERO_HASH, ZERO_HASH, 9_999_999_999), accepted: null };
+  const sharedBytes = Buffer.byteLength(JSON.stringify(envelope)) - 4;
+  const available = paymentHeaderBudget(request) - PAYMENT_OPERATION_HEADER_ROOM;
+  let cheapest: PaymentRequirements | undefined;
+  for (const option of supported) {
+    const jsonBytes = sharedBytes + Buffer.byteLength(JSON.stringify(option));
+    if (4 * Math.ceil(jsonBytes / 3) > available) continue;
+    cheapest ??= option;
+    if (allowed(option)) return option;
+  }
+  if (cheapest) return cheapest;
+  throw new WalletError("x402_invalid_response", "The payment terms and request headers are too large to send");
 }
 
 // Leave space under a common 16 KiB server limit for transport-added headers.
@@ -104,16 +111,23 @@ const PAYMENT_OPERATION_HEADER_ROOM = 4 * 1024;
 const ZERO_HASH = `0x${"0".repeat(64)}` as Hex;
 
 export function paymentHeadersFit(request: Pick<X402Request, "url" | "headers"> | undefined, paymentHeaderBytes: number): boolean {
+  return paymentHeaderBytes <= paymentHeaderBudget(request);
+}
+
+function paymentHeaderBudget(request: Pick<X402Request, "url" | "headers"> | undefined): number {
   const url = request && new URL(request.url);
   const targetBytes = url ? Buffer.byteLength(url.pathname + url.search) : 0;
   const bytes = Object.entries(request?.headers ?? {}).reduce((sum, [name, value]) => sum + Buffer.byteLength(name) + Buffer.byteLength(value) + 4, 0);
-  return targetBytes + bytes + Buffer.byteLength("payment-signature: \r\n") + paymentHeaderBytes <= PAYMENT_HEADERS_MAX_BYTES;
+  return PAYMENT_HEADERS_MAX_BYTES - targetBytes - bytes - Buffer.byteLength("payment-signature: \r\n");
+}
+
+function paymentPayload(accepted: PaymentRequirements, resource: PaymentRequired["resource"] | undefined, userOperation: Record<string, string>, userOpHash: Hex, paymentId: Hex, validUntil: number): PaymentPayload {
+  return { x402Version: 2, ...(resource ? { resource } : {}), accepted, payload: { userOperation, userOpHash, paymentId, validUntil } };
 }
 
 /** The `PAYMENT-SIGNATURE` header for a signed `incentiv-userop` payment (SPEC 4.2). */
 export function paymentHeader(accepted: PaymentRequirements, resource: PaymentRequired["resource"] | undefined, userOperation: Record<string, string>, userOpHash: Hex, paymentId: Hex, validUntil: number): string {
-  const payload: PaymentPayload = { x402Version: 2, ...(resource ? { resource } : {}), accepted, payload: { userOperation, userOpHash, paymentId, validUntil } };
-  return encodePaymentSignatureHeader(payload);
+  return encodePaymentSignatureHeader(paymentPayload(accepted, resource, userOperation, userOpHash, paymentId, validUntil));
 }
 
 /** The settlement the seller reports in `PAYMENT-RESPONSE`, or undefined when it sent none or it is unreadable. */

@@ -16,7 +16,7 @@ import { Journal, digest, intentSchema } from "../src/wallet/journal.ts";
 import { limitsSchema, policyViolations, x402Violations } from "../src/wallet/policy.ts";
 import { checkHeaders, checkResourceUrl, isPublicAddress } from "../src/x402/http.ts";
 import { NOT_SENT } from "../src/x402/http.ts";
-import { parsePaymentRequired, paymentNonceKey, selectRequirements, x402Config, X402_NETWORK, X402_SCHEME } from "../src/x402/protocol.ts";
+import { parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, selectRequirements, x402Config, X402_NETWORK, X402_SCHEME } from "../src/x402/protocol.ts";
 import { facilitatorUrl } from "../src/x402/discovery.ts";
 import { usdcAmount, x402Request } from "../src/x402/request.ts";
 import { registerX402Tools } from "../src/x402/tools.ts";
@@ -225,13 +225,20 @@ test("refuses a price above max_amount or outside policy before signing, and che
   await assert.rejects(down.service.payX402({ url: URL_, max_amount: "1", request_id: randomUUID() }), e => e.code === "x402_request_failed" && /nothing was paid/.test(e.message));
 });
 
-test("x402 stops before writing a signed payment if disabled or cancelled during connection setup", async t => {
+test("x402 stops before writing a signed payment on cancellation, disable or expiry during connection setup", async t => {
   const { Duplex } = await import("node:stream");
   const { directAgent, httpsTransport } = await import("../src/x402/http.ts");
   const connect = directAgent.createConnection;
   t.after(() => { directAgent.createConnection = connect; });
-  for (const stop of ["disable", "cancel"]) {
+  const now = Date.now;
+  let offset = 0;
+  t.mock.method(Date, "now", () => now() + offset);
+  for (const stop of ["disable", "cancel", "policy expiry", "payment deadline"]) {
+    offset = 0;
     const f = await x402Fixture(t), controller = new AbortController();
+    if (stop === "policy expiry") await f.store.session(s => s.savePolicy({
+      ...s.envelope.policy, limits: { ...s.envelope.policy.limits, expiresAt: Date.now() + 30_000 },
+    }));
     const args = { url: URL_, max_amount: "0.05", request_id: randomUUID() };
     const mock = f.service.http;
     let announceSocket;
@@ -248,16 +255,19 @@ test("x402 stops before writing a signed payment if disabled or cancelled during
     };
     f.service.http = req => req.headers?.["payment-signature"] ? httpsTransport(req) : mock(req);
     const payment = f.service.payX402(args, controller.signal);
-    const outcome = assert.rejects(payment, stop === "disable" ? /disabled/ : /caller cancelled/);
+    const expected = { disable: /disabled/, cancel: /caller cancelled/, "policy expiry": /policy[ _]expired/ };
+    const outcome = stop === "payment deadline" ? payment : assert.rejects(payment, expected[stop]);
     const socket = await socketAssigned;
     if (stop === "disable") await f.store.disable();
-    else controller.abort();
+    else if (stop === "cancel") controller.abort();
+    else offset = (stop === "policy expiry" ? 31 : requirements.maxTimeoutSeconds + 1) * 1000;
     socket.emit("secureConnect");
-    await outcome;
+    const result = await outcome;
     assert.equal(writes, 0);
     const [record] = await f.records();
-    assert.equal(record.status, "signed");
+    assert.equal(record.status, stop === "payment deadline" ? "expired" : "signed");
     assert.equal(record.attempts, 0);
+    if (stop === "payment deadline") assert.equal(result.status, "expired");
     if (stop === "cancel") {
       f.service.http = mock;
       assert.equal((await f.service.payX402(args)).status, "submitted");
@@ -308,6 +318,73 @@ test("a cancelled x402 send settles only after its write-time checks stop using 
   assert.equal(record.attempts, 0);
 });
 
+test("the HTTPS write gate distinguishes refusals and timeouts from a reset after transmission", async t => {
+  const { Duplex } = await import("node:stream");
+  const { directAgent, httpsTransport } = await import("../src/x402/http.ts");
+  const request = { url: URL_, method: "GET", maxBytes: 1024 };
+  for (const stage of ["refused", "timeout", "reset", "answer after abort"]) {
+    await t.test(stage, async t => {
+      const connected = Promise.withResolvers();
+      const writing = Promise.withResolvers();
+      const controller = new AbortController();
+      let writes = 0;
+      const socket = new Duplex({
+        read() {},
+        write(_chunk, _encoding, done) { writes++; done(); writing.resolve(); },
+      });
+      socket.setTimeout = () => socket;
+      t.after(() => socket.destroy());
+      t.mock.method(directAgent, "createConnection", () => {
+        setImmediate(() => { socket.emit("secureConnect"); connected.resolve(); });
+        return socket;
+      });
+
+      if (stage === "refused") {
+        const refusal = new Error("Write authorization refused");
+        await assert.rejects(httpsTransport({ ...request, beforeWrite: async () => { throw refusal; } }),
+          error => error === refusal && error[NOT_SENT] === true);
+        assert.equal(writes, 0);
+      } else if (stage === "timeout") {
+        t.mock.timers.enable({ apis: ["setTimeout"] });
+        const started = Promise.withResolvers(), release = Promise.withResolvers();
+        const closed = new Promise(resolve => socket.once("close", resolve));
+        let settled = false;
+        const pending = httpsTransport({ ...request, timeoutMs: 100, beforeWrite: async () => {
+          started.resolve(); await release.promise;
+        } }).finally(() => { settled = true; });
+        const outcome = assert.rejects(pending, error => /did not answer in time/.test(error.message) && error[NOT_SENT] === true);
+        await started.promise;
+        t.mock.timers.tick(100);
+        await closed;
+        assert.equal(settled, false);
+        release.resolve();
+        await outcome;
+        assert.equal(writes, 0);
+      } else {
+        const authorized = Promise.withResolvers(), allow = Promise.withResolvers();
+        const pending = httpsTransport({ ...request, signal: controller.signal,
+          authorizeWrite: async write => { authorized.resolve(); await allow.promise; write(); },
+        });
+        const outcome = stage === "reset"
+          ? assert.rejects(pending, error => /reset after write/.test(error.message) && error[NOT_SENT] === undefined)
+          : pending;
+        await connected.promise;
+        await Promise.race([authorized.promise, writing.promise]);
+        assert.equal(writes, 0);
+        allow.resolve();
+        await writing.promise;
+        if (stage === "reset") socket.destroy(new Error("reset after write"));
+        else {
+          controller.abort();
+          socket.push(Buffer.from("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"));
+        }
+        const response = await outcome;
+        if (stage === "answer after abort") assert.equal(response.body.toString(), "OK");
+      }
+    });
+  }
+});
+
 test("a cancelled x402 quote sends nothing", async t => {
   const f = await x402Fixture(t);
   const before = new AbortController();
@@ -321,6 +398,49 @@ test("a cancelled x402 quote sends nothing", async t => {
   };
   await assert.rejects(f.service.x402Requirements({ url: URL_, method: "POST", body: "{}" }, during.signal), /caller cancelled/);
   assert.equal(f.seen.unpaid, 0);
+});
+
+test("x402 MCP handlers pass cancellation to purchases, quotes and discovery", async t => {
+  const f = await x402Fixture(t), handlers = {};
+  registerX402Tools({ registerTool: (name, _config, handler) => { handlers[name] = handler; } }, f.service, { fields: item => item });
+  const controller = new AbortController();
+  controller.abort();
+  f.service.http = async req => {
+    assert.equal(req.signal, controller.signal);
+    return { status: 200, headers: {}, body: Buffer.from('{"items":[]}'), truncated: false };
+  };
+  const quote = await handlers.get_x402_payment_requirements({ url: URL_ }, { signal: controller.signal });
+  const payment = await handlers.pay_x402_resource({ url: URL_, max_amount: "0.05", request_id: randomUUID() }, { signal: controller.signal });
+  for (const result of [quote, payment]) {
+    assert.equal(result.isError, true);
+    assert.match(JSON.parse(result.content[0].text).message, /caller cancelled/);
+  }
+  assert.equal((await handlers.discover_x402_resources({}, { signal: controller.signal })).isError, undefined);
+  assert.deepEqual(await f.records(), []);
+});
+
+test("unpaid purchase and redelivery recheck disable at the transport write", async t => {
+  for (const redelivery of [false, true]) {
+    const f = await x402Fixture(t), http = f.service.http;
+    const request = { url: URL_, max_amount: "0.05", request_id: randomUUID(),
+      ...(redelivery ? {} : { method: "POST", body: "{}" }) };
+    if (redelivery) {
+      await f.service.payX402(request);
+      await f.settle({ success: true, actualGasCost: 1n, transactionHash: `0x${"ab".repeat(32)}` });
+    }
+    f.service.http = async req => {
+      await f.store.disable();
+      try {
+        if (req.authorizeWrite) await req.authorizeWrite(() => {});
+        else await req.beforeWrite?.();
+      } catch (error) { throw Object.defineProperty(error, NOT_SENT, { value: true }); }
+      return http(req);
+    };
+    await assert.rejects(f.service.payX402(request), { code: "wallet_locked" });
+    assert.equal(f.seen.unpaid, redelivery ? 1 : 0);
+    assert.equal(f.seen.payments.length, redelivery ? 1 : 0);
+    if (!redelivery) await f.store.session(async s => assert.deepEqual((await Journal.open(s)).data.probes, []));
+  }
 });
 
 test("an unpaid POST quote checks wallet disable before transmission", async t => {
@@ -386,6 +506,28 @@ test("the paid request budget includes the full request target", async () => {
   assert.throws(() => selectRequirements(required, MAINNET, undefined, false, request), { code: "x402_invalid_response" });
 });
 
+test("quote sizing serializes the shared resource once and matches UTF-8 base64 at the header boundary", () => {
+  const resource = { url: URL_, description: 'café 🐈 "quoted"' };
+  const hash = `0x${"0".repeat(64)}`;
+  const headerBytes = paymentHeader(requirements, resource, {}, hash, hash, 9_999_999_999).length + 4096;
+  const url = new URL(URL_);
+  const headers = Object.fromEntries(Array.from({ length: 5 }, (_, index) => [`x-pad-${index}`, "x".repeat(2000)]));
+  const fixed = Buffer.byteLength(url.pathname) + Buffer.byteLength("payment-signature: \r\n")
+    + Object.entries(headers).reduce((sum, [name, value]) => sum + name.length + value.length + 4, 0);
+  headers["x-edge"] = "x".repeat(15 * 1024 - fixed - headerBytes - "x-edge".length - 4);
+  const request = { url: URL_, headers };
+  assert.equal(paymentHeadersFit(request, headerBytes), true);
+  let resourceReads = 0;
+  const shared = { url: URL_, get description() { resourceReads++; return resource.description; } };
+  const alternate = { ...requirements, payTo: recipient };
+  const required = { x402Version: 2, resource: shared, accepts: [requirements, alternate] };
+  assert.equal(selectRequirements(required, MAINNET, option => option === alternate, false, request), alternate);
+  assert.equal(resourceReads, 1);
+  request.headers["x-edge"] += "x";
+  assert.equal(paymentHeadersFit(request, headerBytes), false);
+  assert.throws(() => selectRequirements(required, MAINNET, undefined, false, request), { code: "x402_invalid_response" });
+});
+
 test("x402 quotes and payments reject oversized terms and still select a fitting offer", async t => {
   const f = await x402Fixture(t);
   const purchase = { url: URL_, max_amount: "0.05", request_id: randomUUID() };
@@ -407,6 +549,35 @@ test("x402 quotes and payments reject oversized terms and still select a fitting
   await f.service.payX402(purchase);
   assert.equal(f.seen.payments.length, 1);
   assert.equal(f.seen.payments[0].accepted.amount, requirements.amount);
+});
+
+test("the exact signed header budget is enforced before signing", async t => {
+  const f = await x402Fixture(t), build = f.chain.build;
+  const resource = { url: URL_, description: "Weather", mimeType: "application/json" };
+  const headers = Object.fromEntries(Array.from({ length: 5 }, (_, index) => [`x-pad-${index}`, "x".repeat(2000)]));
+  const purchase = { url: URL_, headers, max_amount: "0.05", request_id: randomUUID() };
+  let signed = false;
+  const sign = f.service.signRaw.bind(f.service);
+  f.service.signRaw = (...args) => { signed = true; return sign(...args); };
+  f.chain.build = async (wallet, intent, state) => {
+    const prepared = await build(wallet, intent, state);
+    const { userOpToJson } = await import("../src/userop.ts");
+    const size = signature => paymentHeader(requirements, resource, { ...userOpToJson(prepared.op), signature },
+      prepared.userOpHash, intent.x402.paymentId, intent.x402.validUntil).length;
+    const signature = `0x${"0".repeat(130)}`;
+    const available = 15 * 1024 - Buffer.byteLength(new URL(URL_).pathname + "payment-signature: \r\n")
+      - Object.entries(headers).reduce((sum, [name, value]) => sum + name.length + value.length + 4, 0);
+    const padding = Math.ceil((available - size(signature) + 4) * 3 / 8);
+    assert.ok(padding > 0);
+    prepared.op.factoryData += "ab".repeat(padding);
+    assert.equal(paymentHeadersFit(purchase, size("0x")), true);
+    assert.equal(paymentHeadersFit(purchase, size(signature)), false);
+    return prepared;
+  };
+  assert.equal((await f.service.x402Requirements(purchase)).payable, true);
+  await assert.rejects(f.service.payX402(purchase), /prepared payment is too large to send/);
+  assert.equal(signed, false);
+  assert.equal(f.seen.payments.length, 0);
 });
 
 test("a paid binary response over 64 KiB includes the payload", async t => {
@@ -3229,6 +3400,37 @@ test("a quote preserves a known unpaid POST outcome if wallet storage becomes un
   const quote = await f.service.x402Requirements({ url: URL_, method: "POST", body: "{}" });
   assert.equal(quote.payment_required, false);
   assert.equal(quote.content.text, undefined);
+  assert.match(quote.content.content_withheld, /could not verify its site policy/);
+  assert.match(quote.next_action, /could not verify its site policy/);
+});
+
+test("a quote withholds a listed site's answer when the wallet is disabled after transmission", async t => {
+  const f = await x402Fixture(t);
+  f.service.http = async req => {
+    let sent = false;
+    await req.authorizeWrite(() => { sent = true; });
+    assert.equal(sent, true);
+    await f.store.disable();
+    return { status: 200, headers: { "content-type": "text/plain" }, body: Buffer.from("unpaid result"), truncated: false };
+  };
+  const quote = await f.service.x402Requirements({ url: URL_ });
+  assert.equal(quote.payment_required, false);
+  assert.equal(quote.content.text, undefined);
+  assert.match(quote.content.content_withheld, /wallet was disabled/);
+  assert.match(quote.next_action, /wallet was disabled/);
+});
+
+test("a quote warns that a POST might have been processed after an uncertain transport failure", async t => {
+  const f = await x402Fixture(t), request = { url: URL_, method: "POST", body: "{}" };
+  f.service.http = async req => {
+    await req.authorizeWrite(() => {});
+    throw new Error("Connection reset before response");
+  };
+  await assert.rejects(f.service.x402Requirements(request),
+    error => error.code === "x402_request_failed" && /may already have acted on the POST/.test(error.detail));
+  f.service.http = async () => { throw Object.defineProperty(new Error("Connection reset before write"), NOT_SENT, { value: true }); };
+  await assert.rejects(f.service.x402Requirements(request),
+    error => /request was not sent/.test(error.detail) && !/may already have acted/.test(error.detail));
 });
 
 test("an x402 check that sees the disable marker records the disable", async t => {
