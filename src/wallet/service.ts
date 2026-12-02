@@ -588,7 +588,6 @@ export class WalletService {
         assertX402Active(signal);
         await this.store.session(async current => {
           listedAtSend = await checkPolicy(current);
-          await current.assertOwned();
           write();
         });
       };
