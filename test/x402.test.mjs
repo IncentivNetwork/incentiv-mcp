@@ -1658,10 +1658,15 @@ test("a quote withholds seller content when the site's permission changes during
   const body = status => async () => ({
     status, headers: { "content-type": "text/plain" }, body: Buffer.from("seller-controlled body"), truncated: false,
   });
+  // The wallet itself is fine here, so the site list is the reason, never wallet state.
+  const withheldBySiteList = result => {
+    assert.equal(result.content.text, undefined);
+    assert.match(result.content.content_withheld, /not on the local x402 site list/);
+  };
   for (const [before, after, response, check] of [
-    [x402Policy, other, body(200), result => assert.equal(result.content.text, undefined)],
-    [x402Policy, other, body(404), result => assert.equal(result.content.text, undefined)],
-    [any, x402Policy, body(200), result => assert.equal(result.content.text, undefined)],
+    [x402Policy, other, body(200), withheldBySiteList],
+    [x402Policy, other, body(404), withheldBySiteList],
+    [any, x402Policy, body(200), withheldBySiteList],
     [x402Policy, other, mock, result => {
       assert.equal(result.description, undefined);
       assert.deepEqual(result.policy, { allowed: false, reasons: ["x402_origin_not_allowed"] });
