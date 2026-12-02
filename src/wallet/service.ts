@@ -616,18 +616,22 @@ export class WalletService {
     const withheld = !listedAtSend || !current.reasons.length ? undefined
       : current.reasons[0] === "wallet_disabled" ? "The answer is withheld because the wallet was disabled before processing it."
       : "The answer is withheld because the wallet could not verify its site policy after the request.";
+    const postActed = req.method === "POST" ? " The resource may already have acted on the POST. Check before sending it again." : "";
     if ("error" in result) {
       const unsent = neverSent(result.error);
       const outcome = unsent ? "The request was not sent" : "The resource did not return a complete response";
-      const uncertain = !unsent && req.method === "POST" ? " The resource may already have acted on the POST. Check before sending it again." : "";
-      throw new WalletError("x402_request_failed", `${outcome}${transportDiagnostic(result.error, listed)}. Nothing was paid.${uncertain}`);
+      throw new WalletError("x402_request_failed", `${outcome}${transportDiagnostic(result.error, listed)}. Nothing was paid.${unsent ? "" : postActed}`);
     }
     const { response } = result;
     if (httpSucceeded(response.status) && !response.incomplete) return {
       url: req.url, payment_required: false, content: unpaidContent(response, listed, withheld),
       next_action: listed ? "This request needs no payment; its answer is in content." : withheld ?? "This request needs no payment. Its answer is withheld because the site is not on the local x402 site list.",
     };
-    if (response.status !== 402) return { url: req.url, ...unpaidHttpFailure(response, listed, withheld) };
+    if (response.status !== 402) {
+      // An HTTP error, a redirect or a cut-off answer can follow a POST side effect, as on the purchase path.
+      const failure = unpaidHttpFailure(response, listed, withheld);
+      return { url: req.url, ...failure, next_action: `${failure.next_action}${postActed}` };
+    }
     const required = parsePaymentRequired(response);
     const usdc = x402Config(this.ctx.config).usdc;
     const violations = (o: PaymentRequirements) => current.limits ? x402QuoteViolations(current.limits, usdc, req.origin, o.payTo, o.amount) : [];

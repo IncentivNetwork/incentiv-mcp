@@ -3465,6 +3465,21 @@ test("a quote warns that a POST might have been processed after an uncertain tra
   f.service.http = async () => { throw Object.defineProperty(new Error("Connection reset before write"), NOT_SENT, { value: true }); };
   await assert.rejects(f.service.x402Requirements(request),
     error => /request was not sent/.test(error.detail) && !/may already have acted/.test(error.detail));
+
+  // An HTTP answer shows the request arrived, so a cut-off or failed answer to a POST gets the same warning.
+  for (const [method, answer, warned] of [
+    ["POST", { status: 200, incomplete: true }, true],
+    ["POST", { status: 500 }, true],
+    ["GET", { status: 200, incomplete: true }, false],
+  ]) {
+    f.service.http = async req => {
+      await req.authorizeWrite(() => {});
+      return { headers: { "content-type": "text/plain" }, body: Buffer.from("partial"), truncated: false, ...answer };
+    };
+    const quote = await f.service.x402Requirements({ ...request, method, ...(method === "GET" ? { body: undefined } : {}) });
+    assert.equal(quote.status, "request_failed");
+    assert.equal(/may already have acted on the POST/.test(quote.next_action), warned);
+  }
 });
 
 test("an x402 check that sees the disable marker records the disable", async t => {
