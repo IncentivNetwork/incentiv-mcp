@@ -136,7 +136,7 @@ node test-live.mjs  # live checks: keyless build yields a correct userOpHash; si
 node test-mcp.mjs   # stdio smoke test, including bundler rejection of a wrong-owner signature
 ```
 
-Built on `@modelcontextprotocol/sdk` and `viem`. The ERC-4337 v0.7 build path (packing, hashing, paymaster math, keyless gas estimation) is implemented against Incentiv's deployed contracts. The user-op hash and EIP-191 signature scheme are verified against the on-chain EntryPoint and SignatureVerifier in `test-live.mjs`. See the [contributor validation guide](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/.github/contributor-validation.md) for the registry fork test and funded x402 suite.
+Built on `@modelcontextprotocol/sdk` and `viem`. The ERC-4337 v0.7 build path (packing, hashing, paymaster math, keyless gas estimation) is implemented against Incentiv's deployed contracts. The user-op hash and EIP-191 signature scheme are verified against the on-chain EntryPoint and SignatureVerifier in `test-live.mjs`.
 
 ## Automated local wallet
 
