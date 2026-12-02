@@ -632,7 +632,13 @@ export class WalletService {
       const failure = unpaidHttpFailure(response, listed, withheld);
       return { url: req.url, ...failure, next_action: `${failure.next_action}${postActed}` };
     }
-    const required = parsePaymentRequired(response);
+    let required: ReturnType<typeof parsePaymentRequired>;
+    try { required = parsePaymentRequired(response); }
+    catch (error) {
+      // Only a valid x402 challenge shows the resource did not act on a POST; a plain or cut-off 402 does not.
+      if (error instanceof WalletError && postActed) throw new WalletError(error.code, `${error.detail}.${postActed}`);
+      throw error;
+    }
     const usdc = x402Config(this.ctx.config).usdc;
     const violations = (o: PaymentRequirements) => current.limits ? x402QuoteViolations(current.limits, usdc, req.origin, o.payTo, o.amount) : [];
     let accepted: PaymentRequirements | undefined, unsupported: string | undefined;

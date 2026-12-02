@@ -3455,7 +3455,7 @@ test("a quote names the site list, not wallet state, when the site was never lis
 });
 
 test("a quote warns that a POST might have been processed after an uncertain transport failure", async t => {
-  const f = await x402Fixture(t), request = { url: URL_, method: "POST", body: "{}" };
+  const f = await x402Fixture(t), mock = f.service.http, request = { url: URL_, method: "POST", body: "{}" };
   f.service.http = async req => {
     await req.authorizeWrite(() => {});
     throw new Error("Connection reset before response");
@@ -3480,6 +3480,21 @@ test("a quote warns that a POST might have been processed after an uncertain tra
     assert.equal(quote.status, "request_failed");
     assert.equal(/may already have acted on the POST/.test(quote.next_action), warned);
   }
+
+  // A 402 that is not a valid x402 challenge does not show that the POST was left alone.
+  for (const [method, answer, warned] of [["POST", {}, true], ["POST", { incomplete: true }, true], ["GET", {}, false]]) {
+    f.service.http = async req => {
+      await req.authorizeWrite(() => {});
+      return { status: 402, headers: { "content-type": "text/html" }, body: Buffer.from("<html>Payment Required</html>"), truncated: false, ...answer };
+    };
+    await assert.rejects(f.service.x402Requirements({ ...request, method, ...(method === "GET" ? { body: undefined } : {}) }),
+      error => error.code === "x402_invalid_response" && /may already have acted on the POST/.test(error.detail) === warned);
+  }
+  // A valid challenge shows the resource did not act, so the quote carries no warning.
+  f.service.http = mock;
+  const valid = await f.service.x402Requirements(request);
+  assert.equal(valid.payment_required, true);
+  assert.doesNotMatch(JSON.stringify(valid), /may already have acted/);
 });
 
 test("an x402 check that sees the disable marker records the disable", async t => {
