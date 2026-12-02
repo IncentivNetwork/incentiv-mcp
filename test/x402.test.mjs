@@ -3386,3 +3386,21 @@ test("an emergency disable withholds unpaid x402 content already in flight", asy
     assert.equal(journal.data.probes.find(probe => probe.requestId === request.request_id).outcome, "not_required");
   });
 });
+
+test("an x402 claim left under this process's reused PID is recovered", async t => {
+  const { hostIdentity } = await import("../src/wallet/files.ts");
+  const f = await x402Fixture(t), id = randomUUID();
+  const request = { url: URL_, request_id: id, max_amount: "0.05", method: "POST", body: "{}" };
+  f.seen.fail = 1;
+  assert.equal((await f.service.payX402(request)).status, "submission_unknown");
+  // An earlier process, such as a restarted container's server, ran under the PID this process now holds.
+  await f.store.session(async session => {
+    const journal = await Journal.open(session);
+    journal.data.x402Flights = [{ requestId: id, token: randomUUID(), owner: randomUUID(), pid: process.pid, host: await hostIdentity() }];
+    await journal.transition(journal.data.records[0], "submitting");
+  });
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+  assert.equal((await f.service.payX402(request)).status, "submission_unknown");
+  assert.equal(f.seen.payments.length, 1);
+  await f.store.session(async session => assert.equal((await Journal.open(session)).data.x402Flights, undefined));
+});

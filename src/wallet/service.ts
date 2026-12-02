@@ -45,7 +45,9 @@ const localFlightOwner = randomUUID();
 const localFlights = new Set<string>();
 async function flightActive(flight: X402Flight): Promise<boolean> {
   if (flight.host !== await hostIdentity()) return true;
-  if (flight.pid === process.pid && flight.owner === localFlightOwner) return localFlights.has(flight.token);
+  // This process holds that PID now, so a claim it did not make was left by an earlier process, such as a
+  // restarted container that reuses the same PID.
+  if (flight.pid === process.pid) return flight.owner === localFlightOwner && localFlights.has(flight.token);
   try { process.kill(flight.pid, 0); return true; }
   catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
 }
