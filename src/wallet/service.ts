@@ -1553,7 +1553,7 @@ const answerAdvice = (req: X402Request) => replayable(req) ? "retry this request
  * slow settlement still returns the answer instead of finishing after the wallet stopped waiting.
  */
 const PAID_REQUEST_TIMEOUT_MS = 90_000;
-/** An unpaid request runs under the wallet lock in pay_x402_resource, so it gets the same short bound as get_x402_payment_requirements. */
+/** Quotes and unpaid purchase requests share a 30-second timeout. */
 const UNPAID_REQUEST_TIMEOUT_MS = 30_000;
 /**
  * Reorg check window for existing settlements that predate recording their receipt block.

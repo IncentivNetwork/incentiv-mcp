@@ -3367,6 +3367,77 @@ test("a dead x402 owner leaves a paid POST uncertain without sending it twice", 
   await f.store.session(async session => assert.equal((await Journal.open(session)).data.x402Flights, undefined));
 });
 
+test("x402 recovers abandoned claims before payment and during redelivery", async t => {
+  const { hostIdentity } = await import("../src/wallet/files.ts");
+  const host = await hostIdentity();
+  // Model the persisted claim left by a prior process whose PID was reused.
+  const leaveClaim = (f, requestId) => f.store.session(async session => {
+    const journal = await Journal.open(session);
+    journal.data.x402Flights = [{ requestId, token: randomUUID(), owner: randomUUID(), pid: process.pid, host }];
+    await journal.save();
+  });
+  const assertClaimCleared = f => f.store.session(async session => {
+    assert.equal((await Journal.open(session)).data.x402Flights, undefined);
+  });
+  const request = () => ({ url: URL_, request_id: randomUUID(), max_amount: "0.05" });
+
+  await t.test("unpaid POST stays bound without a second write", async t => {
+    const f = await x402Fixture(t);
+    const args = { ...request(), method: "POST", body: "{}" };
+    let writes = 0;
+    f.service.http = async req => {
+      await req.authorizeWrite(() => { writes++; });
+      throw new Error("socket closed before the seller replied");
+    };
+    await assert.rejects(f.service.payX402(args), { code: "x402_request_failed" });
+    await leaveClaim(f, args.request_id);
+    await assert.rejects(f.service.payX402(args), { code: "x402_request_uncertain" });
+    assert.equal(writes, 1);
+    assert.equal((await f.records()).length, 0);
+    await assertClaimCleared(f);
+  });
+
+  await t.test("a signed payment still unsent retries with the stored signature", async t => {
+    const f = await x402Fixture(t);
+    const args = request();
+    const original = f.service.http;
+    const controller = new AbortController();
+    f.service.http = async req => {
+      if (!req.headers?.["payment-signature"]) return original(req);
+      controller.abort();
+      return req.authorizeWrite(() => assert.fail("The cancelled payment must not be sent"));
+    };
+    await assert.rejects(f.service.payX402(args, controller.signal));
+    const [signed] = await f.records();
+    assert.equal(signed.status, "signed");
+    assert.equal(signed.attempts, 0);
+    await leaveClaim(f, args.request_id);
+    f.service.http = original;
+    assert.equal((await f.service.payX402(args)).status, "submitted");
+    assert.equal(f.seen.unpaid, 1);
+    assert.equal(f.seen.payments.length, 1);
+    assert.deepEqual(f.seen.payments[0].payload.userOperation, signed.operation);
+    await assertClaimCleared(f);
+  });
+
+  await t.test("redelivery keeps the settled operation and reuses the payment", async t => {
+    const f = await x402Fixture(t);
+    const args = request();
+    const first = await f.service.payX402(args);
+    await f.settle({ success: true, actualGasCost: 1n, transactionHash: `0x${"ab".repeat(32)}` });
+    assert.equal((await f.service.operation(args.request_id)).status, "confirmed");
+    await leaveClaim(f, args.request_id);
+    const redelivery = await f.service.payX402(args);
+    assert.equal(redelivery.status, "confirmed");
+    assert.equal(redelivery.user_op_hash, first.user_op_hash);
+    assert.equal(redelivery.content_delivered, true);
+    assert.equal(f.seen.payments.length, 2);
+    assert.deepEqual(f.seen.payments[0], f.seen.payments[1]);
+    assert.equal((await f.records()).length, 1);
+    await assertClaimCleared(f);
+  });
+});
+
 test("unpaid x402 content requires an explicit listing at transmission and completion", async t => {
   const any = { ...x402Policy, origins: { mode: "any" } };
   const other = { ...x402Policy, origins: { mode: "allowlist", origins: ["https://other.example.com"] } };
