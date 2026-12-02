@@ -913,6 +913,50 @@ test("archiving a cancelled payment keeps its signed replacement hash findable",
   assert.deepEqual(await f.service.operation(payment.user_op_hash), archived);
 });
 
+test("an archived x402 cancellation is findable by every signed native bump", async t => {
+  const f = await x402Fixture(t), id = randomUUID();
+  const payment = await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: id });
+  const build = f.chain.buildReplacement;
+  let nextFee = 2n;
+  f.chain.buildReplacement = async (...args) => {
+    const built = await build(...args);
+    built.op.maxFeePerGas = nextFee;
+    built.op.maxPriorityFeePerGas = nextFee++;
+    built.userOpHash = computeUserOpHash(built.op, entryPoint, MAINNET.identity.chainId);
+    return built;
+  };
+  const signedHashes = [];
+  for (let i = 0; i < 3; i++) {
+    const [review] = (await f.service.reviewReplacement(id, true)).records;
+    await f.service.replace(id, password, digest(review));
+    signedHashes.unshift(review.replacement.userOpHash);
+  }
+  const [draft] = (await f.service.reviewReplacement(id, true)).records;
+  const [latest, , winner] = signedHashes;
+  const transactionHash = `0x${"ab".repeat(32)}`;
+  const laneNonce = f.chain.laneNonce;
+  f.chain.laneNonce = async (...args) => (await laneNonce(...args)) + 1n;
+  f.chain.receipt = async record => record.userOpHash === winner
+    ? { success: true, actualGasCost: 5n, transactionHash }
+    : undefined;
+  assert.equal((await f.service.operation(id)).settled_replacement_user_op_hash, winner);
+  await f.store.session(async session => {
+    const journal = await Journal.open(session);
+    journal.data.records[0].updatedAt -= 3 * 86_400_000;
+    await journal.save();
+  });
+
+  const archived = await f.service.operation(id);
+  assert.equal(archived.archived, true);
+  assert.equal(archived.status, "superseded");
+  assert.equal(archived.transaction_hash, transactionHash);
+  assert.equal(archived.replacement_user_op_hash, latest);
+  assert.equal(archived.settled_replacement_user_op_hash, winner);
+  assert.deepEqual(archived.prior_native_replacement_hashes, signedHashes);
+  for (const hash of [payment.user_op_hash, ...signedHashes]) assert.deepEqual(await f.service.operation(hash), archived);
+  await assert.rejects(f.service.operation(draft.replacement.userOpHash), { code: "operation_not_found" });
+});
+
 test("a payment the seller may still settle is never archived, however old", async t => {
   const f = await x402Fixture(t), id = randomUUID();
   f.seen.fail = 1; // The seller does not answer: the payment may or may not settle.

@@ -280,11 +280,13 @@ A signed token-paid replacement can become unsendable when the paymaster's terms
 move, since the bundler then refuses the same bytes. Use `--native-gas` to review
 a replacement. If a signed native replacement also becomes unrelayable, review
 another native fee bump at the same nonce. Every signed candidate may still win,
-so the wallet checks each hash and keeps the reservations until a verified receipt.
+so the wallet checks each hash until it verifies a receipt.
 Once a replacement settles, `settled_replacement_user_op_hash` identifies the
 confirmed candidate. `replacement_user_op_hash` shows the latest signed candidate.
-Use a version that supports native fee-bump history to open a journal after it
-stores that history.
+Once the journal stores earlier signed native candidates or records settlement of
+any replacement, including a token-paid replacement or an x402 cancellation,
+opening the journal or its backup requires a build that supports those records.
+Version 0.4.0 and earlier can report `Journal authentication or schema validation failed`.
 
 Backup refuses while any operation owns a nonce. The portable bundle encrypts
 the envelope, wrapping key and complete authenticated journal using scrypt

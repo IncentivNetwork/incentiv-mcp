@@ -1520,6 +1520,11 @@ test("a native replacement is priced above every operation signed at its nonce",
   for (const record of [{ ...original, replacement: token }, { ...original, priorReplacement: token, replacement: { operation: op(1n, 1n), signed: false } }]) {
     assert.deepEqual(replacementFees(current, record), { ...current, maxFeePerGas: 146n, maxPriorityFeePerGas: 16n });
   }
+  const nativeHistory = {
+    ...original, priorReplacement: token, replacement: { operation: op(999n, 999n), signed: false },
+    priorNativeReplacements: [{ operation: op(200n, 20n), signed: true }, { operation: op(180n, 30n), signed: true }],
+  };
+  assert.deepEqual(replacementFees(current, nativeHistory), { ...current, maxFeePerGas: 241n, maxPriorityFeePerGas: 37n });
   // Current fees above the bump are kept.
   assert.deepEqual(replacementFees({ ...current, maxFeePerGas: 500n, maxPriorityFeePerGas: 50n }, { ...original, replacement: token }), { ...current, maxFeePerGas: 500n, maxPriorityFeePerGas: 50n });
 });
@@ -1554,7 +1559,7 @@ async function checkNativeFeeBump(t, winner) {
   const attempts = [];
   f.chain.relay = async (op, beforeRelay) => {
     await beforeRelay?.();
-    attempts.push(op.maxFeePerGas);
+    attempts.push(structuredClone(op));
     if (BigInt(op.maxFeePerGas) === 2n) throw new Error("Bundler base fee is higher than the signed fee");
     return computeUserOpHash(userOpFromJson(op), MAINNET.identity.entryPoint.address, 24101);
   };
@@ -1570,18 +1575,27 @@ async function checkNativeFeeBump(t, winner) {
   await f.service.resolve(id, password);
   const [reviewed] = (await f.service.review(id)).records;
   await f.service.replace(id, password, digest(reviewed));
-  assert.deepEqual(attempts.map(BigInt), [2n, 2n, 3n]);
-  const maximum = second.replacement.maxGasCost;
+  assert.deepEqual(attempts.map(op => BigInt(op.maxFeePerGas)), [2n, 2n, 3n]);
+
+  const third = (await f.service.reviewReplacement(id, true)).records[0];
+  assert.deepEqual(third.priorNativeReplacements.map(candidate => candidate.userOpHash),
+    [second.replacement.userOpHash, first.replacement.userOpHash]);
+  await f.service.resolve(id, password);
+  assert.deepEqual(attempts.at(-1), attempts[2]);
+  const [latestReview] = (await f.service.review(id)).records;
+  await f.service.replace(id, password, digest(latestReview));
+  assert.deepEqual(attempts.map(op => BigInt(op.maxFeePerGas)), [2n, 2n, 3n, 3n, 4n]);
+  const maximum = third.replacement.maxGasCost;
   assert.equal((await f.service.get()).pending_reservations.native, maximum);
   await f.store.session(async s => assert.equal((await Journal.open(s)).used().native, maximum));
 
-  const settledHash = (winner === "earlier" ? first : second).replacement.userOpHash;
+  const settledHash = (winner === "earlier" ? first : third).replacement.userOpHash;
   f.chain.receipt = async r => r.userOpHash === settledHash
     ? { success: true, actualGasCost: 400n, transactionHash: `0x${"77".repeat(32)}` }
     : undefined;
   const settled = await f.service.operation(settledHash);
   assert.equal(settled.status, "superseded");
-  assert.equal(settled.replacement_user_op_hash, second.replacement.userOpHash);
+  assert.equal(settled.replacement_user_op_hash, third.replacement.userOpHash);
   assert.equal(settled.settled_replacement_user_op_hash, settledHash);
   assert.equal(settled.actual_native_gas_cost_wei, "400");
   await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { native: "400" }));
