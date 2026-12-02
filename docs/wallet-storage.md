@@ -328,7 +328,9 @@ shows the latest signed replacement. `settled_replacement_user_op_hash` identifi
 the replacement that actually settled. Once the journal stores an earlier signed native candidate or records which
 replacement settled, opening it or its backup requires a build that understands
 those records. This includes settled token-paid replacements and x402 cancellations.
-Version 0.4.0 and earlier can report `Journal authentication or schema validation failed`.
+Version 0.4.0 and earlier can report `Journal authentication or schema validation failed`
+when opening the journal, or `Backup, recovery passphrase, network identity or history is invalid`
+when restoring its backup. Either error can occur with intact data and the correct recovery passphrase.
 
 Backup refuses while any operation owns a nonce. The portable bundle encrypts
 the envelope, wrapping key and complete authenticated journal using scrypt
