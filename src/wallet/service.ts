@@ -184,6 +184,7 @@ export class WalletService {
     // RPC caused the reopen, the payment confirms again in the same block and keeps its original spend time.
     delete r.consumed;
     delete r.transactionHash;
+    if ("settledReplacementHash" in r) delete r.settledReplacementHash;
     delete r.settledBlock;
     delete r.settlementFinal;
     delete r.externalSearch;
@@ -191,7 +192,7 @@ export class WalletService {
     delete r.searchedBlock;
     delete r.discoveredBlock;
     delete r.retryLogs;
-    for (const replacement of [r.replacement, r.priorReplacement]) if (replacement) { delete replacement.searchedBlock; delete replacement.discoveredBlock; delete replacement.retryLogs; }
+    for (const replacement of signedReplacements(r)) { delete replacement.searchedBlock; delete replacement.discoveredBlock; delete replacement.retryLogs; }
     const confirmed = r.status === "confirmed";
     const payment = r.intent.kind === "x402_payment";
     r.lastError = payment ? (confirmed ? "x402_confirmation_rolled_back" : "x402_settlement_rolled_back") : "main_settlement_rolled_back";
@@ -1046,7 +1047,7 @@ export class WalletService {
       const journal = await Journal.open(s); await this.reconcile(journal);
       const key = id.toLowerCase();
       const r = journal.data.records.find(r => r.requestId === key || r.userOpHash === key ||
-        r.replacement?.userOpHash === key || r.priorReplacement?.userOpHash === key);
+        r.replacement?.userOpHash === key || signedReplacements(r).some(candidate => candidate.userOpHash === key));
       const archived = r ? undefined : journal.data.archived?.find(a => a.requestId === key || a.userOpHash === key ||
         a.replacementUserOpHash === key || a.priorReplacementUserOpHash === key);
       if (archived) return archivedResult(archived);

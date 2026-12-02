@@ -256,6 +256,43 @@ test("a reorg holds a signed replacement until the earlier main nonce settles", 
   assert.equal(f.submissions.length, 4);
 });
 
+test("a main-lane replacement reorg clears the settled hash and restarts the receipt search", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
+  let nonce = 0n, canonical = blockHash;
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  await f.service.send("transfer", args(id));
+  const [review] = (await f.service.reviewReplacement(id)).records;
+  const replacementHash = review.replacement.userOpHash;
+  await f.service.replace(id, password, digest(review));
+  nonce = 1n;
+  f.chain.receipt = async record => record.userOpHash === replacementHash
+    ? { transactionHash, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash }
+    : undefined;
+  const settled = await f.service.operation(replacementHash);
+  assert.equal(settled.status, "superseded");
+  if ("settled_replacement_user_op_hash" in settled) assert.equal(settled.settled_replacement_user_op_hash, replacementHash);
+  await f.store.session(async session => {
+    const journal = await Journal.open(session);
+    journal.data.records[0].replacement.searchedBlock = "11";
+    await journal.save();
+  });
+
+  nonce = 0n;
+  canonical = `0x${"33".repeat(32)}`;
+  const searched = [];
+  f.chain.receipt = async record => {
+    if (record.userOpHash === replacementHash) searched.push(record.searchedBlock);
+    return undefined;
+  };
+  const reopened = await f.service.operation(replacementHash);
+  assert.deepEqual(searched, [undefined]);
+  assert.equal(reopened.status, "superseding");
+  assert.equal(reopened.transaction_hash, undefined);
+  assert.equal(reopened.settled_replacement_user_op_hash, undefined);
+});
+
 test("a different canonical operation at the same nonce releases a main-lane request with conservative spend", async t => {
   const f = await fixture(t), id = randomUUID(), state = f.chain.state;
   const userOpHash = `0x${"44".repeat(32)}`, blockHash = `0x${"55".repeat(32)}`, tx = `0x${"66".repeat(32)}`;
