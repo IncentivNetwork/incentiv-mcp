@@ -266,6 +266,48 @@ test("x402 stops before writing a signed payment if disabled or cancelled during
   }
 });
 
+test("a cancelled x402 send settles only after its write-time checks stop using the wallet session", async t => {
+  const { Duplex } = await import("node:stream");
+  const { directAgent, httpsTransport } = await import("../src/x402/http.ts");
+  const connect = directAgent.createConnection;
+  t.after(() => { directAgent.createConnection = connect; });
+  const f = await x402Fixture(t), controller = new AbortController(), mock = f.service.http;
+  const socketAssigned = Promise.withResolvers();
+  let writes = 0;
+  directAgent.createConnection = () => {
+    const socket = new Duplex({ read() {}, write(_chunk, _encoding, callback) { writes++; callback(); } });
+    socket.setTimeout = () => socket;
+    setImmediate(() => socketAssigned.resolve(socket));
+    return socket;
+  };
+  f.service.http = req => req.headers?.["payment-signature"] ? httpsTransport(req) : mock(req);
+  // Hold the write-time check open on the caller's session while the caller cancels.
+  const canSubmit = f.service.canSubmit.bind(f.service), checking = Promise.withResolvers(), release = Promise.withResolvers();
+  let hold = false, checkDone = false;
+  f.service.canSubmit = async (...params) => {
+    if (!hold) return canSubmit(...params);
+    checking.resolve(); await release.promise;
+    try { return await canSubmit(...params); } finally { checkDone = true; }
+  };
+  let settledBeforeCheck;
+  const payment = f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() }, controller.signal)
+    .finally(() => { settledBeforeCheck ??= !checkDone; });
+  const outcome = assert.rejects(payment, /caller cancelled/);
+  const socket = await socketAssigned.promise;
+  hold = true;
+  socket.emit("secureConnect");
+  await checking.promise;
+  controller.abort();
+  await new Promise(resolve => setTimeout(resolve, 50));
+  release.resolve();
+  await outcome;
+  assert.equal(settledBeforeCheck, false);
+  assert.equal(writes, 0);
+  const [record] = await f.records();
+  assert.equal(record.status, "signed");
+  assert.equal(record.attempts, 0);
+});
+
 test("an unpaid POST quote checks wallet disable before transmission", async t => {
   const f = await x402Fixture(t);
   const mock = f.service.http;
