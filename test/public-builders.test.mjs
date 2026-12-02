@@ -68,9 +68,9 @@ test("gas options survive explorer errors and bound optional token discovery", a
   const rateLimited = () => new RpcRequestError({ url: "https://rpc.example.test", status: 429, body: {}, error: { code: -32007, message: "request rate exceeded" } });
   let explorerRequests = 0, cancelled = false;
   const explorerDeadline = new AbortController(), timeout = AbortSignal.timeout;
-  let deadlineUsed = false;
+  let explorerAborted = false;
   t.mock.method(AbortSignal, "timeout", ms => {
-    if (ms === 5_000 && explorerFailure === "timeout") { deadlineUsed = true; return explorerDeadline.signal; }
+    if (ms === 5_000 && explorerFailure === "timeout") return explorerDeadline.signal;
     return timeout(ms);
   });
   t.mock.method(globalThis, "fetch", async (url, { signal }) => {
@@ -78,8 +78,8 @@ test("gas options survive explorer errors and bound optional token discovery", a
     assert.equal(new URL(url).searchParams.get("type"), "ERC-20");
     if (explorerFailure === "http") return new Response("Service unavailable", { status: 503 });
     if (explorerFailure === "timeout") {
-      assert.equal(deadlineUsed, true);
       explorerDeadline.abort(new DOMException("Explorer timed out", "TimeoutError"));
+      explorerAborted = signal.aborted;
       signal.throwIfAborted();
       assert.fail("Explorer did not receive its deadline");
     }
@@ -156,6 +156,7 @@ test("gas options survive explorer errors and bound optional token discovery", a
     assert.equal(options.options[0].balance, "1");
     assert.equal(options.options[0].sufficient, true);
   }
+  assert.equal(explorerAborted, true);
 
   explorerFailure = ""; poolDown = true; checked.length = 0;
   const limited = await call();
