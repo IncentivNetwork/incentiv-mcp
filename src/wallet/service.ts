@@ -612,8 +612,10 @@ export class WalletService {
     });
     const origins = current.limits?.x402?.origins;
     const listed = listedAtSend && !current.reasons.length && origins?.mode === "allowlist" && origins.origins.includes(req.origin);
-    const withheld = current.reasons[0] === "wallet_disabled" ? "The answer is withheld because the wallet was disabled before processing it."
-      : current.reasons.length ? "The answer is withheld because the wallet could not verify its site policy after the request." : undefined;
+    // Wallet state explains a withheld answer only for a site that was listed when the request was sent.
+    const withheld = !listedAtSend || !current.reasons.length ? undefined
+      : current.reasons[0] === "wallet_disabled" ? "The answer is withheld because the wallet was disabled before processing it."
+      : "The answer is withheld because the wallet could not verify its site policy after the request.";
     if ("error" in result) {
       const unsent = neverSent(result.error);
       const outcome = unsent ? "The request was not sent" : "The resource did not return a complete response";

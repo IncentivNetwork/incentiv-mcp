@@ -3420,6 +3420,19 @@ test("a quote withholds a listed site's answer when the wallet is disabled after
   assert.match(quote.next_action, /wallet was disabled/);
 });
 
+test("a quote names the site list, not wallet state, when the site was never listed", async t => {
+  const f = await x402Fixture(t, { policy: { ...x402Policy, origins: { mode: "any" } } });
+  f.service.http = async req => {
+    await req.authorizeWrite(() => {});
+    await f.store.disable();
+    return { status: 200, headers: { "content-type": "text/plain" }, body: Buffer.from("unpaid result"), truncated: false };
+  };
+  const quote = await f.service.x402Requirements({ url: URL_ });
+  assert.equal(quote.content.text, undefined);
+  assert.match(quote.content.content_withheld, /not on the local x402 site list/);
+  assert.match(quote.next_action, /not on the local x402 site list/);
+});
+
 test("a quote warns that a POST might have been processed after an uncertain transport failure", async t => {
   const f = await x402Fixture(t), request = { url: URL_, method: "POST", body: "{}" };
   f.service.http = async req => {
