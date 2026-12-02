@@ -5,6 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { MAINNET } from "../src/config.ts";
 import { Ctx } from "../src/context.ts";
+import { IndexerClient } from "../src/indexer.ts";
 import { accountAbi, erc20Abi, swapRouterAbi } from "../src/abi.ts";
 import { makeServer } from "../src/server.ts";
 
@@ -66,7 +67,7 @@ test("gas options survive explorer errors and bound optional token discovery", a
   let feeDown = false, nativeBalanceDown = false, usdcBalanceDown = false;
   const outage = () => new HttpRequestError({ url: "https://rpc.example.test", status: 503 });
   const rateLimited = () => new RpcRequestError({ url: "https://rpc.example.test", status: 429, body: {}, error: { code: -32007, message: "request rate exceeded" } });
-  let explorerRequests = 0, cancelled = false;
+  let explorerRequests = 0, cancelled = false, pageSize = optional.length, nextPage = true;
   const explorerDeadline = new AbortController(), timeout = AbortSignal.timeout;
   let explorerAborted = false;
   t.mock.method(AbortSignal, "timeout", ms => {
@@ -90,10 +91,10 @@ test("gas options survive explorer errors and bound optional token discovery", a
       },
       cancel() { cancelled = true; },
     }));
-    const items = [{ contract: usdc.toLowerCase() }, ...optional].map(({ contract }) => ({ address_hash: contract }));
+    const items = [{ contract: usdc.toLowerCase() }, ...optional.slice(0, pageSize)].map(({ contract }) => ({ address_hash: contract }));
     return Response.json({
       items: [null, {}, ...Array(24).fill({ address_hash: usdc.toLowerCase() }), ...items],
-      next_page_params: { page: 2 },
+      next_page_params: nextPage ? { page: 2 } : undefined,
     });
   });
   ctx.client = {
@@ -194,6 +195,24 @@ test("gas options survive explorer errors and bound optional token discovery", a
     const response = await client.callTool({ name: "get_gas_payment_options", arguments: {} });
     assert.equal(response.isError, true);
     assert.match(response.content[0].text, expected);
+  }
+
+  // Discovery is truncated when more than 24 tokens remain after the seeds or the explorer has a next page.
+  fatal = "";
+  for (const [size, next, truncated] of [[24, false, false], [25, false, true], [24, true, true]]) {
+    pageSize = size; nextPage = next;
+    assert.equal((await call()).discovery_truncated, truncated, `${size} additional tokens, next page ${next}`);
+  }
+});
+
+test("explorer token sampling reports a cut page or a following page as truncated", async t => {
+  const page = {}, tokens = ["0x00000000000000000000000000000000000000a1", "0x00000000000000000000000000000000000000a2", "0x00000000000000000000000000000000000000a3"];
+  t.mock.method(globalThis, "fetch", async () => Response.json(page));
+  const indexer = new IndexerClient("https://explorer.example.test/api/v2");
+  for (const [count, next, truncated] of [[2, false, false], [3, false, true], [2, true, true]]) {
+    page.items = tokens.slice(0, count).map(address_hash => ({ address_hash }));
+    page.next_page_params = next ? { page: 2 } : undefined;
+    assert.deepEqual(await indexer.sampleAssetAddresses(2), { addresses: tokens.slice(0, 2), truncated }, `${count} tokens, next page ${next}`);
   }
 });
 
