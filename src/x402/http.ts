@@ -18,7 +18,7 @@ export interface HttpRequest {
   /** Bytes kept from the response body; the rest is dropped and `truncated` is set. */
   maxBytes: number;
   timeoutMs?: number;
-  /** Check authorization after TLS and before writing any request bytes. */
+  /** When supplied, the transport must await this after TLS and before writing any bytes. */
   beforeWrite?: () => Promise<void>;
   /** Authorize and invoke the first write within the same caller-owned critical section. */
   authorizeWrite?: (write: () => void) => Promise<void>;
@@ -33,6 +33,7 @@ export interface HttpResponse {
   /** The connection ended before the complete response body arrived. */
   incomplete?: true;
 }
+/** Transports must use authorizeWrite when supplied, otherwise await beforeWrite when supplied. */
 export type HttpTransport = (request: HttpRequest) => Promise<HttpResponse>;
 
 /**
@@ -159,7 +160,8 @@ export const httpsTransport: HttpTransport = (req) => new Promise((resolve, reje
     res.on("error", finishInterrupted);
   });
   let connected = false, writing = false;
-  // Write-time checks run on the caller's wallet session. Settle only after they finish with it.
+  // The deadline closes the socket, but rejection can take longer. Wait for write-time authorization to finish
+  // with the wallet session, including any wait to acquire the wallet lock.
   let authorizing: Promise<void> | undefined;
   const cancel = () => { if (!writing) call.destroy(new X402RequestCancelled()); };
   const begin = async () => {

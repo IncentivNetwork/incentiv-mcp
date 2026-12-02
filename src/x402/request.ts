@@ -73,11 +73,11 @@ export function responseContent(response: HttpResponse) {
  * An answer from a resource that asked for no payment. Its body reaches the caller only for a site the policy
  * names: with any site allowed, the x402 tools would otherwise fetch any HTTPS page for the agent.
  */
-export function unpaidContent(response: HttpResponse, siteListed: boolean) {
+export function unpaidContent(response: HttpResponse, siteListed: boolean, withheldReason?: string) {
   if (siteListed) return responseContent(response);
   const { text: _text, base64: _base64, content_type, ...summary } = responseContent(response) as ReturnType<typeof responseContent> & { text?: string; base64?: string };
   // The header is seller text too, so only a well-formed media type is kept.
-  return { ...summary, content_type: mediaType(content_type), content_withheld: "This site is not on the local x402 site list, so an answer that needed no payment is not returned. The user can list the site with incentiv-mcp setup." };
+  return { ...summary, content_type: mediaType(content_type), content_withheld: withheldReason ?? "This site is not on the local x402 site list, so an answer that needed no payment is not returned. The user can list the site with incentiv-mcp setup." };
 }
 
 const MEDIA_TYPE = /^[a-z0-9!#$&^_.+-]{1,64}\/[a-z0-9!#$&^_.+-]{1,64}$/;

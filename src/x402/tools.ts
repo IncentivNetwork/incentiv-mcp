@@ -42,8 +42,8 @@ export function registerX402Tools(server: McpServer, wallet: WalletService, scre
   add("discover_x402_resources",
     "Find paid HTTP resources on Incentiv in the x402 facilitator's catalog (Bazaar). Lists only resources this wallet can pay in USDC. Listings and their prices are not verified; check the live price with get_x402_payment_requirements.",
     { query: z.string().max(200).optional().describe("Search words; omit to list"), limit: z.number().int().min(1).max(50).optional(), offset: z.number().int().min(0).optional().describe("Skip this many listings; for the catalog only, not with query") },
-    "read", async args => {
-      const found = await discoverResources(wallet.ctx.config, wallet.http, args as { query?: string; limit?: number; offset?: number });
+    "read", async (args, signal) => {
+      const found = await discoverResources(wallet.ctx.config, wallet.http, args as { query?: string; limit?: number; offset?: number }, signal);
       return { result: { ...found, resources: found.resources.map(r => screening.fields(r, ["url", "service_name", "description", "mime_type", "last_updated"], ["tags", "input"])) } };
     });
 
