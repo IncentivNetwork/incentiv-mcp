@@ -299,12 +299,13 @@ whichever is later. A lapsed request is evaluated afresh on retry.
 Replacement review builds a zero-value self-transfer at the original nonce using
 the original operation's gas token. Use `--native-gas` when the token balance or
 paymaster cannot cover it. Until a verified receipt resolves the nonce, the wallet
-reserves the largest amount any candidate can spend in each asset. When the
+keeps the original reservation and adds the gas reservation for each signed
+replacement. The candidates share a nonce, so only one can settle. When the
 bundler has no receipt and the nonce has been used, the wallet searches
 EntryPoint events starting up to 128 blocks before the signing block. Disabling
-stops the wallet from rebroadcasting its signed operations. A seller that already holds a signed x402 payment can
-still submit it until the nonce is consumed, even after the payment's HTTP
-deadline.
+stops the wallet from rebroadcasting its signed operations. A seller that
+already holds a signed x402 payment can still submit it until the nonce is
+consumed, even after the payment's HTTP deadline.
 
 For new settlements the wallet rechecks the receipt block and nonce until the
 settlement is 128 blocks deep. A reorg can reopen the request and restore its

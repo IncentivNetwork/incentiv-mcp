@@ -17,7 +17,7 @@ To run from a source checkout instead, use `npm ci --ignore-scripts`, `npm run b
 
 ### Upgrade an existing wallet
 
-Keep a verified encrypted backup. Wallets created or used by 0.4.0 need 0.4.0 or later. If an older build reports `wallet_recovery_required` after a downgrade, reinstall the build that last used the wallet or a newer one before attempting recovery. Journals and backups containing native fee-bump history or compacted main-lane history need a build that supports those records.
+Keep a verified encrypted backup. Use the build that last wrote the wallet or backup, or a newer compatible build. The 0.4.0 follow-up builds can write journal fields that earlier builds reject even when both report version 0.4.0. This includes native replacement history, main-lane settlement and compaction records, and issued registry consent metadata. If a downgrade reports `wallet_recovery_required`, reinstall a compatible build before attempting recovery. An earlier build can also reject a live journal while it contains x402 request ownership. Portable backups omit that ownership.
 
 #### Existing wallets from the previous implementation
 

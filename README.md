@@ -15,7 +15,7 @@ incentiv-mcp setup
 
 Setup chooses your app, sets spending permissions, asks you to save two passwords (administration and backup recovery) and verifies your backup. Restart the app and ask: **“Show the Incentiv network status, then my wallet balance.”** Setup never sends funds.
 
-If you are upgrading, keep a verified encrypted backup and use 0.4.0 or later once 0.4.0 has created or used the wallet. See the [wallet upgrade guide](docs/wallet-usage.md#upgrade-an-existing-wallet).
+If you are upgrading, keep a verified encrypted backup. To reopen a wallet or restore its backup, use the build that last wrote it or a newer compatible build. See the [wallet upgrade guide](docs/wallet-usage.md#upgrade-an-existing-wallet).
 
 Rerun `incentiv-mcp setup` to finish an interrupted setup or reconnect an existing wallet. Use `incentiv-mcp --wallet-profile second setup` only to create a separate wallet. Stop new signing at any time with `incentiv-mcp wallet disable`.
 
