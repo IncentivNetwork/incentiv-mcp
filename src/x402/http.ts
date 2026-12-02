@@ -159,6 +159,8 @@ export const httpsTransport: HttpTransport = (req) => new Promise((resolve, reje
     res.on("error", finishInterrupted);
   });
   let connected = false, writing = false;
+  // Write-time checks run on the caller's wallet session. Settle only after they finish with it.
+  let authorizing: Promise<void> | undefined;
   const cancel = () => { if (!writing) call.destroy(new X402RequestCancelled()); };
   const begin = async () => {
     if (call.destroyed) return;
@@ -179,7 +181,7 @@ export const httpsTransport: HttpTransport = (req) => new Promise((resolve, reje
     }
   };
   call.on("socket", socket => {
-    const ready = () => { connected = true; if (req.authorizeWrite || req.beforeWrite || req.signal) void begin(); };
+    const ready = () => { connected = true; if (req.authorizeWrite || req.beforeWrite || req.signal) authorizing = begin(); };
     if (call.reusedSocket) ready();
     else socket.once("secureConnect", ready);
   });
@@ -190,7 +192,8 @@ export const httpsTransport: HttpTransport = (req) => new Promise((resolve, reje
     if (finishInterrupted) return finishInterrupted();
     if ((error as { code?: string }).code === "EX402PRIVATE") return reject(new WalletError("validation_failed", error.message));
     if (!connected || !writing) Object.defineProperty(error, NOT_SENT, { value: true });
-    reject(error);
+    if (authorizing) void authorizing.then(() => reject(error));
+    else reject(error);
   });
   if (req.signal?.aborted) cancel();
   else if (req.signal || req.beforeWrite || req.authorizeWrite) req.signal?.addEventListener("abort", cancel, { once: true });
