@@ -352,6 +352,32 @@ test("live bridge quotes and delivery checks keep network scopes independent", a
   assert.deepEqual(calls, []);
 });
 
+test("deadline-bound verification reports a pinned mismatch over a sibling RPC failure and retries rate limits", async t => {
+  const cfg = fixture(), good = mockedRpc(cfg), [first] = cfg.endpoints.rpcUrls;
+  let scenario = "sibling", limited = 0;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const { method, params } = JSON.parse(init.body);
+    if (method === "eth_chainId" && scenario === "sibling") {
+      // The first RPC fails at once and is not retried; the second answers a wrong chain afterwards.
+      if (url === first) return Response.json({ error: { code: -32602, message: "invalid params" } });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      return Response.json({ result: "0x2" });
+    }
+    if (method === "eth_chainId" && scenario === "rate limit" && url === first && limited++ === 0) {
+      return Response.json({ error: { code: -32007, message: "request rate exceeded" } });
+    }
+    return Response.json({ result: await good(url, method, params) });
+  });
+  await assert.rejects(verifyNetwork(cfg, undefined, "local", new AbortController().signal), error => {
+    assert.equal(error.pinMismatch, true);
+    assert.match(error.message, /local RPC 2: Chain ID mismatch/);
+    return true;
+  });
+  scenario = "rate limit";
+  await verifyNetwork(cfg, undefined, "local");
+  assert.equal(limited, 2);
+});
+
 test("verification retries unavailable-block RPC errors at the identical pinned block and remains bounded", async t => {
   for (const scenario of ["recover", "exhausted", "mismatch", "invalid-params"]) await t.test(scenario, async t => {
     const cfg = fixture(), good = mockedRpc(cfg), blocks = [];
