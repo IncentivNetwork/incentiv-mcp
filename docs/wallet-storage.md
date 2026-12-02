@@ -286,7 +286,10 @@ confirmed candidate. `replacement_user_op_hash` shows the latest signed candidat
 Once the journal stores earlier signed native candidates or records settlement of
 any replacement, including a token-paid replacement or an x402 cancellation,
 opening the journal or its backup requires a build that supports those records.
-Version 0.4.0 and earlier can report `Journal authentication or schema validation failed`.
+Version 0.4.0 and earlier refuse such a journal with
+`Journal authentication or schema validation failed` and such a backup with
+`Backup, recovery passphrase, network identity or history is invalid`, even
+when the data and the recovery passphrase are intact.
 
 Backup refuses while any operation owns a nonce. The portable bundle encrypts
 the envelope, wrapping key and complete authenticated journal using scrypt
