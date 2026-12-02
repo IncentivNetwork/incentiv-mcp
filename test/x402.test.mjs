@@ -588,19 +588,27 @@ test("the exact signed header budget is enforced before signing", async t => {
   assert.equal(record.lastError, "x402_invalid_response");
 });
 
-test("a paid binary response over 64 KiB includes the payload", async t => {
-  const f = await x402Fixture(t), mock = f.service.http;
+test("a paid binary response over 64 KiB includes the payload on first delivery and on redelivery", async t => {
+  const f = await x402Fixture(t), mock = f.service.http, id = randomUUID();
   const body = Buffer.alloc(64 * 1024 + 1, 0xff);
   f.service.http = async req => {
     const response = await mock(req);
     if (req.headers?.["payment-signature"]) return { ...response, body, headers: { ...response.headers, "content-type": "application/octet-stream" } };
     return response;
   };
-  const result = await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() });
+  const result = await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: id });
   assert.deepEqual(Buffer.from(result.content.base64, "base64"), body);
   assert.equal(result.content.truncated, false);
   const [record] = await f.records();
   assert.equal(record.delivered, true);
+
+  await f.settle({ success: true, actualGasCost: 1n, transactionHash: `0x${"ab".repeat(32)}` });
+  const again = await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: id });
+  assert.equal(again.status, "confirmed");
+  assert.equal(again.content_delivered, true);
+  assert.deepEqual(again.content, result.content);
+  assert.equal(f.seen.payments.length, 2);
+  assert.deepEqual(f.seen.payments[1], f.seen.payments[0]);
 });
 
 test("an interrupted paid HTTP body preserves settlement evidence without marking the answer delivered", async t => {
