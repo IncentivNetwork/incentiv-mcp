@@ -209,9 +209,9 @@ test("expiry before original relay retains signed evidence and permits reviewed 
   assert.equal(signed.attempts, 0);
   assert.equal(f.submissions.length, 0);
   f.chain.relay = relay;
-  // These bytes were never approved, so a later policy change could still permit them and no replacement is named.
+  // These bytes were never approved, so a later policy change could still permit them, and the refusal offers a retry beside the replacement.
   await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, recipients: { mode: "allowlist", addresses: ["0x0000000000000000000000000000000000000003"] }, expiresAt: now + 60_000 } }));
-  await assert.rejects(f.service.send("transfer", args(id)), { code: "policy_denied", message: "policy_denied: Current policy does not permit this signed operation; reservation preserved" });
+  await assert.rejects(f.service.send("transfer", args(id)), { code: "policy_denied", message: `policy_denied: Current policy does not permit this signed operation; reservation preserved. Retry once the policy permits it, or review a same-nonce replacement with wallet operation resolve ${id} --replace in your local terminal` });
   const [replacement] = (await f.service.reviewReplacement(id)).records;
   assert.equal((await f.service.replace(id, password, digest(replacement))).status, "superseding");
   assert.equal(f.submissions.length, 1);

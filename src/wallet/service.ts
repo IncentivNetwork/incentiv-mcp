@@ -94,8 +94,10 @@ export class WalletService {
     const permitted = () => {
       const violations = policyViolations(limits, policyInput), approved = this.approved(s, r);
       // Only a funded test can be approved again once signed; any other signed request whose approval lapsed is cleared by a same-nonce replacement.
-      const replace = r.approval && !approved && !r.approval.liveTest ? `. A signed request cannot be approved again, so review a same-nonce replacement with wallet operation resolve ${r.requestId} --replace in your local terminal` : "";
-      if (violations.includes("exposure_limit") || (violations.length && (!approved || r.approval?.liveTest))) throw new WalletError("policy_denied", `Current policy does not permit this signed operation; reservation preserved${replace}`);
+      // Other signed bytes the policy refuses may pass once it changes, so their refusal offers a retry beside the replacement.
+      const resolve = `review a same-nonce replacement with wallet operation resolve ${r.requestId} --replace in your local terminal`;
+      const replace = r.approval && !approved && !r.approval.liveTest ? `. A signed request cannot be approved again, so ${resolve}` : "";
+      if (violations.includes("exposure_limit") || (violations.length && (!approved || r.approval?.liveTest))) throw new WalletError("policy_denied", `Current policy does not permit this signed operation; reservation preserved${replace || `. Retry once the policy permits it, or ${resolve}`}`);
       if (r.approval && !approved) throw new WalletError("approval_required", `Exact-operation approval expired or policy changed; reservation preserved${replace}`);
     };
     permitted();
