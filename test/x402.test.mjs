@@ -3497,6 +3497,22 @@ test("a quote warns that a POST might have been processed after an uncertain tra
   assert.doesNotMatch(JSON.stringify(valid), /may already have acted/);
 });
 
+test("a quote lets its write-time wallet session end before it reads the wallet again", async t => {
+  const f = await x402Fixture(t), session = f.store.session.bind(f.store);
+  let open = 0, overlapped = false;
+  t.mock.method(f.store, "session", async work => {
+    overlapped ||= open > 0; open++;
+    try { return await session(work); } finally { open--; }
+  });
+  // Like the HTTPS transport, the answer resolves as soon as the request is written, inside the write-time session.
+  f.service.http = req => new Promise((resolve, reject) => {
+    req.authorizeWrite(() => resolve({ status: 200, headers: { "content-type": "text/plain" }, body: Buffer.from("free"), truncated: false })).catch(reject);
+  });
+  const quote = await f.service.x402Requirements({ url: URL_ });
+  assert.equal(overlapped, false);
+  assert.equal(quote.content.text, "free");
+});
+
 test("an x402 check that sees the disable marker records the disable", async t => {
   const f = await x402Fixture(t);
   await f.store.disable();

@@ -579,6 +579,7 @@ export class WalletService {
       return siteListed(policy.limits);
     };
     let listedAtSend = false;
+    let writeSession: Promise<void> | undefined;
     // Start connecting under the initial policy. Release that session before taking the short write-time lock.
     const authorized = this.store.session(async s => {
       listedAtSend = await checkPolicy(s);
@@ -586,10 +587,11 @@ export class WalletService {
       const authorizeWrite = async (write: () => void) => {
         await authorized;
         assertX402Active(signal);
-        await this.store.session(async current => {
+        writeSession = this.store.session(async current => {
           listedAtSend = await checkPolicy(current);
           write();
         });
+        await writeSession;
       };
       const pending = this.http({ ...req, signal, authorizeWrite, maxBytes: MAX_RESPONSE_BYTES, timeoutMs: UNPAID_REQUEST_TIMEOUT_MS })
         .then(response => ({ response }), (error: unknown) => ({ error }));
@@ -597,6 +599,8 @@ export class WalletService {
     });
     const { pending } = await authorized;
     const result = await pending;
+    // An answer can arrive while the write-time session still holds the wallet lock, so let it release first.
+    await writeSession?.catch(() => undefined);
     if ("error" in result && result.error instanceof WalletError) throw result.error;
     const postActed = req.method === "POST" ? " The resource may already have acted on the POST. Check before sending it again." : "";
     // Only a valid x402 challenge shows the resource did not act on a POST; a plain or cut-off 402 does not.
