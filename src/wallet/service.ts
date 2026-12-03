@@ -1446,7 +1446,9 @@ function assertReviewCurrent(r: OperationRecord, now: number) {
 /** Every policy exception records its reasons. Without any, a retry re-evaluates the request, so there is nothing to approve. */
 export function assertNeedsApproval(r: OperationRecord) {
   assertReviewCurrent(r, Date.now());
-  if (r.status === "approval_required" && !r.reasons?.length) throw new WalletError("validation_failed", "This request does not need terminal approval; retry it with the same request ID");
+  if (r.status === "approval_required" && !r.reasons?.length) throw new WalletError("validation_failed", r.lastError === "policy_expired"
+    ? "This request was set aside when the wallet policy expired, so it has nothing to approve until a retry reviews it again. Renew the policy with incentiv-mcp setup if it is still expired, then retry with the same request ID"
+    : "This request does not need terminal approval; retry it with the same request ID");
 }
 
 /** Whether a paid request may be sent again: a GET, or a POST the caller marked with an Idempotency-Key for the seller. */

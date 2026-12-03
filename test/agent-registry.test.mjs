@@ -405,7 +405,7 @@ test("an RPC failure keeps a link request and its local approval retryable", asy
   assert.equal(permitted.status, "approval_required"); assert.equal(permitted.reasons, undefined); assert.equal(permitted.last_error, "registry_rpc_unavailable");
   assert.match(permitted.next_action, /same request ID.*not needed/);
   const review = await g.service.review(fresh);
-  await assert.rejects(g.service.approve(fresh, password, digest(review.records[0])), { code: "validation_failed" });
+  await assert.rejects(g.service.approve(fresh, password, digest(review.records[0])), { code: "validation_failed", message: /does not need terminal approval/ });
   const sent = await g.service.send("link_agent", freshArgs);
   assert.equal(sent.status, "submitted"); assert.equal(sent.last_error, undefined);
 });
