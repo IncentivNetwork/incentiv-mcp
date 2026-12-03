@@ -318,13 +318,13 @@ test("a cancelled x402 send settles only after its write-time checks stop using 
   assert.equal(record.attempts, 0);
 });
 
-test("x402 checks the deadline after the final wallet ownership read and before writing", async t => {
-  for (const expires of ["policy", "payment"]) await t.test(expires, async t => {
+test("x402 checks for disable and expiry after the final wallet ownership read", async t => {
+  for (const stop of ["disable", "policy", "payment"]) await t.test(stop, async t => {
     const f = await x402Fixture(t), original = f.service.http, now = Date.now;
     const request = { url: URL_, max_amount: "0.05", request_id: randomUUID() };
     let offset = 0, ownershipChecks = 0, checkingWrite = false, writes = 0;
     t.mock.method(Date, "now", () => now() + offset);
-    if (expires === "policy") await f.store.session(s => s.savePolicy({
+    if (stop === "policy") await f.store.session(s => s.savePolicy({
       ...s.envelope.policy, limits: { ...s.envelope.policy.limits, expiresAt: Date.now() + 30_000 },
     }));
     const session = f.store.session.bind(f.store);
@@ -333,7 +333,10 @@ test("x402 checks the deadline after the final wallet ownership read and before 
         const assertOwned = s.assertOwned.bind(s);
         s.assertOwned = async () => {
           await assertOwned();
-          if (++ownershipChecks === 2) offset = (expires === "policy" ? 31 : requirements.maxTimeoutSeconds + 1) * 1000;
+          if (++ownershipChecks === 2) {
+            if (stop === "disable") await f.store.disable();
+            else offset = (stop === "policy" ? 31 : requirements.maxTimeoutSeconds + 1) * 1000;
+          }
         };
       }
       return work(s);
@@ -346,13 +349,14 @@ test("x402 checks the deadline after the final wallet ownership read and before 
       finally { checkingWrite = false; }
       return original(req);
     };
-    if (expires === "policy") await assert.rejects(f.service.payX402(request), { code: "policy_denied", message: /policy expired/ });
+    if (stop === "disable") await assert.rejects(f.service.payX402(request), { code: "wallet_locked" });
+    else if (stop === "policy") await assert.rejects(f.service.payX402(request), { code: "policy_denied", message: /policy expired/ });
     else assert.equal((await f.service.payX402(request)).status, "expired");
     assert.equal(ownershipChecks, 2);
     assert.equal(writes, 0);
     const [record] = await f.records();
     assert.equal(record.attempts, 0);
-    assert.equal(record.status, expires === "policy" ? "signed" : "expired");
+    assert.equal(record.status, stop === "payment" ? "expired" : "signed");
   });
 });
 

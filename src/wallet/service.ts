@@ -739,6 +739,8 @@ export class WalletService {
           ...request, authorizeWrite: write => authenticated(async (s, journal) => {
             const checkDeadline = await authorize(s, journal);
             await s.assertOwned();
+            // Emergency disable writes its marker without taking the wallet lock.
+            await this.enabled(s);
             checkDeadline();
             write();
           }),
