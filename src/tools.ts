@@ -26,13 +26,16 @@ import {
 } from "./abi.js";
 import {
   broadcastUserOp,
+  BundlerUnavailableError,
   buildUserOpUnsigned,
   computeGasTokenAmount,
+  computeUserOpHash,
   getFees,
   getPaymasterConfig,
   requiredPaymentUsdc,
   userOpFromJson,
   userOpToJson,
+  USER_OP_BROADCAST_TIMEOUT_MS,
   waitForUserOp,
   type Call,
 } from "./userop.js";
@@ -1028,28 +1031,32 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
     wrap(async (args: { user_operation: Record<string, unknown>; signature?: string; wait?: boolean }) => {
+      const deadline = performance.now() + USER_OP_BROADCAST_TIMEOUT_MS;
       const raw = { ...args.user_operation };
       if (args.signature) raw.signature = args.signature;
       const op = userOpFromJson(raw);
-      let userOpHash;
+      const userOpHash = computeUserOpHash(op, cfg.identity.entryPoint.address, cfg.identity.chainId);
+      let returnedHash;
       try {
-        userOpHash = await broadcastUserOp(ctx, op);
+        returnedHash = await broadcastUserOp(ctx, op);
       } catch (e) {
+        if (e instanceof BundlerUnavailableError) {
+          // The warning and hash are local. Only the bundler's own error text below needs screening.
+          return { ...ok(`The bundler did not confirm submission. The operation may already have been submitted. Check ${userOpHash} before retrying.`), isError: true };
+        }
         return err(`Bundler rejected the operation: ${describeEstimationError(e)}`);
       }
-      const receipt = args.wait === false ? undefined : await waitForUserOp(ctx, userOpHash);
-      const report = screening.report();
-      return ok(report.output({
+      if (typeof returnedHash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(returnedHash) || returnedHash.toLowerCase() !== userOpHash.toLowerCase()) {
+        return { ...ok(`The bundler returned an unexpected operation hash. It may still have submitted the operation. Check ${userOpHash} before retrying.`), isError: true };
+      }
+      const receipt = args.wait === false ? undefined : await waitForUserOp(ctx, op, userOpHash, deadline - performance.now());
+      return ok({
         action: "USER OPERATION BROADCAST",
         user_op_hash: userOpHash,
-        status: receipt
-          ? receipt.success
-            ? "confirmed"
-            : `failed${receipt.reason ? `: ${report.text(publicErrorMessage(receipt.reason), "status")}` : ""}`
-          : "submitted (confirmation pending — check the explorer)",
+        status: receipt ? (receipt.success ? "confirmed" : "failed") : "submitted (confirmation pending — check the explorer)",
         transaction_hash: receipt?.transactionHash,
         explorer: ctx.explorerOp(userOpHash),
-      }));
+      });
     }),
   );
 

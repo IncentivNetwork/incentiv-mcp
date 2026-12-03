@@ -157,8 +157,8 @@ export class IndexerClient {
   }
 
   // User operations
-  async getUserOperation(hash: string) {
-    const o = await this.get(`/proxy/account-abstraction/operations/${hash}`);
+  async getUserOperation(hash: string, signal?: AbortSignal) {
+    const o = await this.get(`/proxy/account-abstraction/operations/${hash}`, undefined, { signal });
     return {
       hash: o.hash,
       sender: addr(o.sender),

@@ -10,8 +10,8 @@ import { RpcDisagreementError } from "./errors.js";
 import { signedReplacements, type Intent, type OperationRecord } from "./journal.js";
 import { type Limits, type Spend } from "./policy.js";
 import type { validateOperation } from "./validate.js";
+import { operationEvent, verifiedUserOperationReceipt } from "../userop-receipt.js";
 
-const operationEvent = parseAbiItem("event UserOperationEvent(bytes32 indexed userOpHash, address indexed sender, address indexed paymaster, uint256 nonce, bool success, uint256 actualGasCost, uint256 actualGasUsed)");
 const beforeExecutionEvent = parseAbiItem("event BeforeExecution()");
 const revertReasonEvent = parseAbiItem("event UserOperationRevertReason(bytes32 indexed userOpHash,address indexed sender,uint256 nonce,bytes revertReason)");
 
@@ -426,21 +426,14 @@ export class WalletChain {
   /** The operation's outcome in one bundle transaction, agreed by every configured RPC; undefined until 2 blocks deep. */
   async verifiedReceipt(record: OperationRecord, transactionHash: Hex): Promise<ChainReceipt | undefined> {
     if (!record.userOpHash || !record.operation) return;
-    const receipts = await Promise.all(this.clients.map(c => c.getTransactionReceipt({ hash: transactionHash })));
-    if (!same(receipts.map(r => r.blockHash)) || !same(receipts.map(r => r.blockNumber)) || receipts.some(r => r.status !== "success")) throw new Error("Receipt disagreement");
-    const heads = await Promise.all(this.clients.map(c => c.getBlockNumber({ cacheTime: 0 })));
-    if (heads.some(h => h < receipts[0].blockNumber + 2n)) return;
-    const blocks = await Promise.all(this.clients.map((c, i) => c.getBlock({ blockNumber: receipts[i].blockNumber })));
-    if (blocks.some((b, i) => b.hash !== receipts[i].blockHash)) throw new Error("Receipt is not in the canonical chain");
-    const matches = receipts.map(r => r.logs.flatMap(log => {
-      if (log.address.toLowerCase() !== this.ctx.config.identity.entryPoint.address.toLowerCase()) return [];
-      try {
-        const { args } = decodeEventLog({ abi: [operationEvent], ...log });
-        if (args.userOpHash !== record.userOpHash || args.sender.toLowerCase() !== record.operation!.sender.toLowerCase() || args.nonce !== BigInt(record.nonce!) || args.paymaster.toLowerCase() !== (record.operation!.paymaster ?? `0x${"0".repeat(40)}`).toLowerCase()) return [];
-        return [{ success: args.success, actualGasCost: args.actualGasCost, transactionHash: r.transactionHash }];
-      } catch { return []; }
-    }));
-    if (matches.some(m => m.length !== 1) || !same(matches.map(m => `${m[0].success}:${m[0].actualGasCost}`))) throw new Error("Receipt event mismatch");
+    const verified = await verifiedUserOperationReceipt(this.clients, this.ctx.config.identity.entryPoint.address, transactionHash, {
+      userOpHash: record.userOpHash,
+      sender: record.operation.sender,
+      nonce: BigInt(record.nonce!),
+      paymaster: record.operation.paymaster,
+    });
+    if (!verified) return;
+    const { receipts, blockNumber, blockHash, ...outcome } = verified;
     let registryError: string | undefined;
     if (isRegistryIntent(record.intent) && record.userOpHash !== record.replacement?.userOpHash) {
       // The event comes from the registry this operation called, which a later release may have moved.
@@ -460,7 +453,7 @@ export class WalletChain {
         // Without that boundary this operation's logs cannot be isolated, so its registry event counts as missing.
         const logs = start < 0 ? [] : receipt.logs.slice(start + 1, index);
         // The EntryPoint result settles the nonce either way, so a missing event is reported rather than blocking the wallet.
-        let code = matches[0][0].success && !hasRegistryEvent(this.ctx.config, record.intent, record.operation.sender, logs, registry) ? "registry_event_missing" : undefined;
+        let code = outcome.success && !hasRegistryEvent(this.ctx.config, record.intent, record.operation.sender, logs, registry) ? "registry_event_missing" : undefined;
         // Revert reasons are keyed by userOpHash, so they are safe to read from the whole bundle prefix.
         for (const log of start < 0 ? receipt.logs.slice(0, index) : logs) {
           if (log.address.toLowerCase() !== this.ctx.config.identity.entryPoint.address.toLowerCase()) continue;
@@ -474,7 +467,7 @@ export class WalletChain {
       if (!same(errors)) throw new Error("Registry revert reason disagrees across RPCs");
       registryError = errors[0];
     }
-    return { ...matches[0][0], ...(record.intent.kind === "x402_payment" ? { blockNumber: receipts[0].blockNumber, blockHash: receipts[0].blockHash } : {}), ...(registryError ? { registryError } : {}) };
+    return { ...outcome, ...(record.intent.kind === "x402_payment" ? { blockNumber, blockHash } : {}), ...(registryError ? { registryError } : {}) };
   }
 }
 /** The registry a signed registry operation called: its last call, after any gas-token payment. Undefined if it cannot be decoded. */
