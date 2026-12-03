@@ -396,11 +396,13 @@ test("public broadcast treats uncorrelated and ambiguous replies as uncertain", 
     Response.json({ jsonrpc: "2.0", result: expected }),
     Response.json({ jsonrpc: "1.0", id: 1, error: rejection }),
     Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32602, message: "already known" } }, { status: 400 }),
+    Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32603, message: "internal error" } }),
   ];
   const replies = [
     ...ambiguousReplies,
     Response.json({ jsonrpc: "2.0", id: 1, error: rejection }, { status: 400 }),
     Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32602, message: "invalid params" } }, { status: 400 }),
+    Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32603, message: "internal error", data: "0x08c379a0" } }),
     Response.json({ jsonrpc: "2.0", id: 1, result: `0x${expected.slice(2).toUpperCase()}` }),
   ];
   t.mock.method(globalThis, "fetch", async () => replies.shift());
@@ -413,6 +415,7 @@ test("public broadcast treats uncorrelated and ambiguous replies as uncertain", 
   }
   assert.match((await call()).content[0].text, /Bundler rejected the operation.*AA24/);
   assert.match((await call()).content[0].text, /Bundler rejected the operation.*invalid params/);
+  assert.match((await call()).content[0].text, /Bundler rejected the operation.*-32603/);
   assert.equal(data(await call()).user_op_hash, expected);
 });
 
