@@ -327,6 +327,8 @@ test("a different canonical operation at the same nonce releases a main-lane req
   const result = await f.service.operation(id);
   assert.equal(result.status, "superseded");
   assert.equal(result.external_user_op_hash, userOpHash);
+  // The reservation is counted against the budget, but this wallet paid no gas for the other operation.
+  assert.equal(result.actual_native_gas_cost_wei, undefined);
   assert.equal(result.transaction_hash, tx);
   await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { native: "1300" }));
   f.chain.relay = relay;

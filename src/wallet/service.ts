@@ -1698,7 +1698,7 @@ function x402Result(r: OperationRecord) {
 function result(r: OperationRecord) {
   const [signedReplacement] = signedReplacements(r);
   const nativeGas = r.intent.gasToken === "native" && (r.status === "confirmed" || r.status === "reverted") && r.consumed?.native !== undefined
-    ? (BigInt(r.consumed.native) - (r.status === "confirmed" && r.intent.token === "native" ? BigInt(r.intent.amount) : 0n)).toString() : r.status === "superseded" ? r.consumed?.native : undefined;
+    ? (BigInt(r.consumed.native) - (r.status === "confirmed" && r.intent.token === "native" ? BigInt(r.intent.amount) : 0n)).toString() : r.status === "superseded" && !r.externalUserOpHash ? r.consumed?.native : undefined;
   const { registryApproval, x402, ...publicIntent } = r.intent;
   // The seller's raw terms are third-party text that no tool screens here, so only the payment's own fields are shown.
   const sellerFree = x402 ? (({ accepted: _accepted, resource: _resource, ...own }) => own)(x402) : undefined;
