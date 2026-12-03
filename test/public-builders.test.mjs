@@ -338,14 +338,16 @@ const signedUserOp = {
 
 const entryPoint = MAINNET.identity.entryPoint.address;
 
-function operationLog(userOpHash, success = true) {
+function operationLog(userOpHash, success = true, {
+  sender = signedUserOp.sender, paymaster = zeroAddress, nonce = signedUserOp.nonce, actualGasCost = 123n,
+} = {}) {
   return {
     address: entryPoint,
     topics: encodeEventTopics({ abi: [operationEvent], eventName: "UserOperationEvent", args: {
-      userOpHash, sender: signedUserOp.sender, paymaster: zeroAddress,
+      userOpHash, sender, paymaster,
     } }),
     data: encodeAbiParameters([{ type: "uint256" }, { type: "bool" }, { type: "uint256" }, { type: "uint256" }],
-      [signedUserOp.nonce, success, 123n, 30n]),
+      [nonce, success, actualGasCost, 30n]),
   };
 }
 
@@ -510,9 +512,9 @@ test("receipt verification requires one matching EntryPoint event in a canonical
   const userOpHash = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);
   const log = operationLog(userOpHash);
   const receipt = bundleReceipt(transactionHash, [log]);
-  const rpc = (reply, canonicalHash = reply.blockHash) => ({
+  const rpc = (reply, canonicalHash = reply.blockHash, head = 10n) => ({
     getTransactionReceipt: async () => reply,
-    getBlockNumber: async () => 10n,
+    getBlockNumber: async () => head,
     getBlock: async () => ({ hash: canonicalHash }),
   });
   const expected = { ...signedUserOp, userOpHash };
@@ -526,9 +528,18 @@ test("receipt verification requires one matching EntryPoint event in a canonical
     ["reverted bundle", rpc({ ...receipt, status: "reverted" }), /Receipt disagreement/],
     ["non-canonical bundle", rpc(receipt, hash("44")), /not in the canonical chain/],
     ["duplicate event", rpc({ ...receipt, logs: [log, log] }), /Receipt event mismatch/],
+    ["different transaction", rpc({ ...receipt, transactionHash: hash("55") }), /Receipt disagreement/],
+    ["different block hash", rpc({ ...receipt, blockHash: hash("44") }, receipt.blockHash), /Receipt disagreement/],
+    ["different block number", rpc({ ...receipt, blockNumber: 7n }), /Receipt disagreement/],
+    ["different sender", rpc({ ...receipt, logs: [operationLog(userOpHash, true, { sender: recipient })] }), /Receipt event mismatch/],
+    ["different nonce", rpc({ ...receipt, logs: [operationLog(userOpHash, true, { nonce: signedUserOp.nonce + 1n })] }), /Receipt event mismatch/],
+    ["different paymaster", rpc({ ...receipt, logs: [operationLog(userOpHash, true, { paymaster: recipient })] }), /Receipt event mismatch/],
+    ["different outcome", rpc({ ...receipt, logs: [operationLog(userOpHash, false)] }), /Receipt event mismatch/],
+    ["different gas cost", rpc({ ...receipt, logs: [operationLog(userOpHash, true, { actualGasCost: 124n })] }), /Receipt event mismatch/],
   ]) {
     await t.test(name, async () => { await assert.rejects(verify(other), error); });
   }
+  await t.test("less than 2 blocks deep", async () => { assert.equal(await verify(rpc(receipt, undefined, 9n)), undefined); });
 });
 
 test("public broadcast confirms the explorer bundle when the bundler points to a different operation", { timeout: 2_000 }, async t => {
