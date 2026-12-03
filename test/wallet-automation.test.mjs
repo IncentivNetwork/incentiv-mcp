@@ -395,3 +395,33 @@ test("an unsent signed main-lane request is superseded once an outside operation
   f.chain.simulate = async () => {};
   assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
 });
+
+test("the external receipt search accepts only another signer's canonical operation at the exact nonce", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state, outside = `0x${"44".repeat(32)}`;
+  f.chain.state = async () => ({ ...await state(), nonce: 0n, block: 12n, deployed: true });
+  await f.service.send("transfer", args(id));
+  const [review] = (await f.service.reviewReplacement(id)).records;
+  await f.service.replace(id, password, digest(review));
+  const [saved] = (await f.service.review(id)).records;
+  const sender = saved.operation.sender;
+  for (const [name, event] of [
+    ["the request's own hash", { userOpHash: saved.userOpHash }],
+    ["a signed replacement's hash", { userOpHash: saved.replacement.userOpHash }],
+    ["another nonce", { userOpHash: outside, eventNonce: 1n }],
+    ["another account", { userOpHash: outside, sender: `0x${"77".repeat(20)}` }],
+  ]) {
+    entryPointEvent(f, { sender, eventNonce: 0n, ...event });
+    assert.equal(await f.chain.externalReceipt(structuredClone(saved)), undefined, name);
+  }
+  // A block fewer than two deep is kept for another pass instead of being accepted or dropped.
+  const shallow = structuredClone(saved);
+  entryPointEvent(f, { sender, userOpHash: outside, eventNonce: 0n, head: 10n });
+  assert.equal(await f.chain.externalReceipt(shallow), undefined);
+  assert.equal(shallow.externalSearch.retryLogs.length, 1);
+  // The other signer chose how to pay for gas, so a paymaster-paid operation counts.
+  const { blockHash, tx } = entryPointEvent(f, { sender, userOpHash: outside, eventNonce: 0n, paymaster: `0x${"88".repeat(20)}` });
+  const found = await f.chain.externalReceipt(structuredClone(saved));
+  assert.equal(found.externalUserOpHash, outside);
+  assert.equal(found.transactionHash, tx);
+  assert.equal(found.blockHash, blockHash);
+});
