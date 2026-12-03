@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import fsp, { mkdtemp, readFile, realpath, rm, writeFile, mkdir, readdir, chmod, symlink } from "node:fs/promises";
+import { execFile } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { encodeFunctionData, toFunctionSelector } from "viem";
 import { MAINNET, configurationId, withoutAgentRegistry } from "../src/config.ts";
 import { approveCapabilities, reviewCapabilities } from "../src/wallet/capabilities.ts";
 import { erc20Abi, swapRouterAbi, wcentAbi } from "../src/abi.ts";
 import { allowance, answer, linkGasWarning, MAX_POLICY_LIST, policySummary, promptAgentRegistry, promptPolicy, promptX402, setupTargets, technicalLimits, X402_MIN_USDC_GAS } from "../src/setup-policy.ts";
 import { connectionFor, clientConfigPath, mergeConnection, saveClientConfig, connectClient } from "../src/setup-client.ts";
-import { setupWallet, checkRuntime, runSetup } from "../src/setup.ts";
+import { setupWallet, checkRuntime } from "../src/setup.ts";
 import { parseWalletProfileArgs } from "../src/wallet-profile.ts";
 import { backupWallet, restoreWallet } from "../src/wallet/backup.ts";
 import { WalletStore } from "../src/wallet/store.ts";
@@ -595,19 +598,24 @@ test("setup asks again for an origin longer than the policy allows, instead of f
   assert.equal(answers.length, 0);
 });
 
-test("setup refuses a configuration the server would not start with before any prompt or wallet change", async t => {
+test("the setup command prints why it refuses a configuration the server would not start with, before any prompt or wallet change", async t => {
   const reserved = structuredClone(MAINNET), { bridge } = reserved.manifest;
   bridge.remoteChains.incentiv = bridge.remoteChains.base; delete bridge.remoteChains.base;
   reserved.endpoints.remoteChains.incentiv = reserved.endpoints.remoteChains.base; delete reserved.endpoints.remoteChains.base;
   for (const route of bridge.routes) if (route.remoteChain === "base") route.remoteChain = "incentiv";
   reserved.manifest.manifestId = configurationId(reserved.manifest, "manifestId");
-  const directory = await mkdtemp(join(tmpdir(), "incentiv-setup-test-")), file = join(directory, "network.json"), previous = process.env.INCENTIV_NETWORK_CONFIG;
-  t.after(async () => {
-    if (previous === undefined) delete process.env.INCENTIV_NETWORK_CONFIG; else process.env.INCENTIV_NETWORK_CONFIG = previous;
-    await rm(directory, { recursive: true, force: true });
-  });
+  const directory = await mkdtemp(join(tmpdir(), "incentiv-setup-test-")), file = join(directory, "network.json"), home = join(directory, "home");
+  t.after(() => rm(directory, { recursive: true, force: true }));
   await writeFile(file, JSON.stringify(reserved));
-  process.env.INCENTIV_NETWORK_CONFIG = file;
-  // Refused before the terminal check, which would otherwise end this non-interactive run.
-  await assert.rejects(runSetup([]), /remote bridge chain cannot be named incentiv/);
+  await mkdir(home);
+  // The command prints only typed errors, and this run has no terminal, so a refusal after the terminal check would
+  // report the terminal instead.
+  const command = promisify(execFile)(process.execPath, ["--import", "tsx", fileURLToPath(new URL("../src/index.ts", import.meta.url)), "setup"],
+    { env: { ...process.env, INCENTIV_NETWORK_CONFIG: file, HOME: home, USERPROFILE: home }, timeout: 30_000, windowsHide: true });
+  await assert.rejects(command, error => {
+    assert.equal(error.code, 1);
+    assert.match(error.stderr, /validation_failed: A remote bridge chain cannot be named incentiv/);
+    return true;
+  });
+  assert.deepEqual(await readdir(home), []);
 });
