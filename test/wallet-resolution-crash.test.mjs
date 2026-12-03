@@ -38,7 +38,7 @@ test("process death during replacement, cancellation and expiry preserves exact 
         assert.equal(record.operation.nonce, record.replacement.operation.nonce);
         assert.ok(all.every(op => [original, replacement].includes(canonicalJson(op))));
         assert.ok(f.submissions.every(op => canonicalJson(op) === (record.replacement.signed ? replacement : original)));
-        assert.deepEqual(journal.used(), { native: result.status === "superseded" ? "400" : record.replacement.signed ? "1900" : "1300" });
+        assert.deepEqual(journal.used(), { native: result.status === "superseded" ? "400" : "1300" });
       }
     });
   });

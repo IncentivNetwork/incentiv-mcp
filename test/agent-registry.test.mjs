@@ -14,7 +14,7 @@ import { approveCapabilities, reviewCapabilities } from "../src/wallet/capabilit
 import { limitsSchema, policyViolations } from "../src/wallet/policy.ts";
 import { isTransportFailure, replacementFees, WalletChain } from "../src/wallet/chain.ts";
 import { Ctx } from "../src/context.ts";
-import { buildUserOpUnsigned, computeUserOpHash, encodeExecuteBatch, userOpToJson } from "../src/userop.ts";
+import { buildUserOpUnsigned, computeUserOpHash, encodeExecuteBatch, userOpFromJson, userOpToJson } from "../src/userop.ts";
 import { args as transfer, fixture, limits, password, unsigned } from "../scripts/wallet-pipeline-fixture.mjs";
 import { join } from "node:path";
 import { previousImplementationConfig } from "../src/account-upgrade.ts";
@@ -783,7 +783,7 @@ test("a stale link can be replaced and retried with USDC and zero native CENT", 
   await assert.rejects(f.service.replace(id, password, digest(record)), error => error.code === "policy_denied" && /--native-gas/.test(error.message));
   f.chain.balances = balances;
   assert.equal((await f.service.replace(id, password, digest(record))).status, "superseding");
-  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "273" }));
+  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "150" }));
   f.chain.receipt = async r => r.userOpHash === record.replacement.userOpHash ? { success: true, actualGasCost: 400n, transactionHash: `0x${"44".repeat(32)}` } : undefined;
   assert.equal((await f.service.operation(id)).status, "superseded");
   await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "150" }));
@@ -798,13 +798,13 @@ test("when the original token-paid link wins, only its gas payment is consumed",
   await f.service.send("link_agent", { request_id: id, approval: f.approval, gas_token: "USDC" });
   const review = await f.service.reviewReplacement(id), record = review.records[0];
   await f.service.replace(id, password, digest(record));
-  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "273" }));
+  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "150" }));
   f.chain.receipt = async r => r.userOpHash === record.userOpHash ? { success: true, actualGasCost: 400n, transactionHash: `0x${"55".repeat(32)}` } : undefined;
   assert.equal((await f.service.operation(id)).status, "confirmed");
   await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "123" }));
 });
 
-test("uncertain token-paid replacement retries exact signed bytes and retains both reservations", async t => {
+test("uncertain token-paid replacement retries exact signed bytes and reserves the larger charge", async t => {
   const f = await tokenRegistryFixture(t), id = randomUUID(), args = { request_id: id, approval: f.approval, gas_token: "USDC" };
   await f.service.send("link_agent", args);
   const review = await f.service.reviewReplacement(id), relay = f.chain.relay;
@@ -813,7 +813,7 @@ test("uncertain token-paid replacement retries exact signed bytes and retains bo
   f.chain.relay = relay;
   await f.service.send("link_agent", args);
   assert.deepEqual(f.submissions[1], f.submissions[2]);
-  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "273" }));
+  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "150" }));
 });
 
 test("a stuck token-paid link can be replaced with native gas when requested", async t => {
@@ -1433,7 +1433,7 @@ test("a token-paid replacement the bundler keeps refusing can be replaced once m
     assert.equal((await f.service.replace(id, password, digest(token))).status, "superseding");
     assert.equal((await f.service.resolve(id, password)).status, "superseding");
     await assert.rejects(f.service.send("link_agent", { ...args, request_id: randomUUID() }), { code: "operation_pending" });
-    // Only native gas may follow it, once.
+    // Only a native-gas candidate may follow a signed replacement.
     await assert.rejects(f.service.reviewReplacement(id), e => e.code === "operation_pending" && /--native-gas/.test(e.message));
     f.chain.buildReplacement = (wallet, original, state, gasToken) => {
       assert.equal(gasToken, "native");
@@ -1455,9 +1455,8 @@ test("a token-paid replacement the bundler keeps refusing can be replaced once m
     f.chain.relay = relay;
     const sent = await f.service.replace(id, password, digest(held));
     assert.equal(sent.status, "superseding"); assert.equal(sent.prior_replacement_user_op_hash, token.replacement.userOpHash);
-    // Every signed operation keeps its reservation until a receipt shows which one won.
-    await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "273", native: native.replacement.maxGasCost }));
-    await assert.rejects(f.service.reviewReplacement(id, true), { code: "operation_pending" });
+    // Keep the largest possible charge per asset until a receipt shows which operation won.
+    await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "150", native: native.replacement.maxGasCost }));
     const landed = { prior: token.replacement.userOpHash, native: native.replacement.userOpHash, original: token.userOpHash }[winner];
     f.chain.receipt = async r => {
       if (r.userOpHash === landed) return { success: true, actualGasCost: 400n, transactionHash: `0x${"77".repeat(32)}` };
@@ -1521,6 +1520,11 @@ test("a native replacement is priced above every operation signed at its nonce",
   for (const record of [{ ...original, replacement: token }, { ...original, priorReplacement: token, replacement: { operation: op(1n, 1n), signed: false } }]) {
     assert.deepEqual(replacementFees(current, record), { ...current, maxFeePerGas: 146n, maxPriorityFeePerGas: 16n });
   }
+  const nativeHistory = {
+    ...original, priorReplacement: token, replacement: { operation: op(999n, 999n), signed: false },
+    priorNativeReplacements: [{ operation: op(200n, 20n), signed: true }, { operation: op(180n, 30n), signed: true }],
+  };
+  assert.deepEqual(replacementFees(current, nativeHistory), { ...current, maxFeePerGas: 241n, maxPriorityFeePerGas: 37n });
   // Current fees above the bump are kept.
   assert.deepEqual(replacementFees({ ...current, maxFeePerGas: 500n, maxPriorityFeePerGas: 50n }, { ...original, replacement: token }), { ...current, maxFeePerGas: 500n, maxPriorityFeePerGas: 50n });
 });
@@ -1539,24 +1543,67 @@ test("the replacement builder prices above every signed operation and ignores an
   assert.equal(built.op.maxPriorityFeePerGas, 16n);
 });
 
-test("only a token-paid replacement can be followed by a native one", async t => {
+async function checkNativeFeeBump(t, winner) {
   const f = await tokenRegistryFixture(t), id = randomUUID(), balances = f.chain.balances;
-  await f.service.send("link_agent", { request_id: id, approval: f.approval, gas_token: "USDC" });
+  const args = { request_id: id, approval: f.approval, gas_token: "USDC" };
+  await f.service.send("link_agent", args);
   f.chain.balances = async (...a) => ({ ...await balances(...a), native: "1000000" });
-  f.chain.buildReplacement = (wallet, _original, state) => {
+  let fee = 2n;
+  f.chain.buildReplacement = (wallet, _original, state, gasToken) => {
+    assert.equal(gasToken, "native");
     const built = unsigned(wallet, { to: wallet.account, amount: "0" }, state);
-    built.op.maxFeePerGas = 2n; built.op.maxPriorityFeePerGas = 2n;
+    built.op.maxFeePerGas = fee; built.op.maxPriorityFeePerGas = fee++;
     built.userOpHash = computeUserOpHash(built.op, MAINNET.identity.entryPoint.address, 24101);
     return built;
   };
-  const native = (await f.service.reviewReplacement(id, true)).records[0];
-  assert.equal(native.replacement.gasToken, undefined);
-  assert.equal((await f.service.replace(id, password, digest(native))).status, "superseding");
-  // A signed native replacement leaves nothing a second native one could fix, so no follower is offered.
-  await assert.rejects(f.service.reviewReplacement(id, true), e => e.code === "operation_pending" && !/--native-gas/.test(e.message));
-  const [record] = await f.store.session(async s => (await Journal.open(s)).data.records);
-  assert.equal(record.priorReplacement, undefined);
-});
+  const attempts = [];
+  f.chain.relay = async (op, beforeRelay) => {
+    await beforeRelay?.();
+    attempts.push(structuredClone(op));
+    if (BigInt(op.maxFeePerGas) === 2n) throw new Error("Bundler base fee is higher than the signed fee");
+    return computeUserOpHash(userOpFromJson(op), MAINNET.identity.entryPoint.address, 24101);
+  };
+  const first = (await f.service.reviewReplacement(id, true)).records[0];
+  assert.equal((await f.service.replace(id, password, digest(first))).status, "superseding");
+  await assert.rejects(f.service.send("link_agent", { ...args, request_id: randomUUID() }), { code: "operation_pending" });
+  const second = (await f.service.reviewReplacement(id, true)).records[0];
+  assert.equal(second.priorNativeReplacements[0].userOpHash, first.replacement.userOpHash);
+  const pending = await f.service.operation(first.replacement.userOpHash);
+  assert.equal(pending.request_id, id);
+  assert.equal(pending.replacement_user_op_hash, first.replacement.userOpHash);
+  assert.equal(pending.replacement_review_user_op_hash, second.replacement.userOpHash);
+  await f.service.resolve(id, password);
+  const [reviewed] = (await f.service.review(id)).records;
+  await f.service.replace(id, password, digest(reviewed));
+  assert.deepEqual(attempts.map(op => BigInt(op.maxFeePerGas)), [2n, 2n, 3n]);
+
+  const third = (await f.service.reviewReplacement(id, true)).records[0];
+  assert.deepEqual(third.priorNativeReplacements.map(candidate => candidate.userOpHash),
+    [second.replacement.userOpHash, first.replacement.userOpHash]);
+  await f.service.resolve(id, password);
+  assert.deepEqual(attempts.at(-1), attempts[2]);
+  const [latestReview] = (await f.service.review(id)).records;
+  await f.service.replace(id, password, digest(latestReview));
+  assert.deepEqual(attempts.map(op => BigInt(op.maxFeePerGas)), [2n, 2n, 3n, 3n, 4n]);
+  const maximum = third.replacement.maxGasCost;
+  assert.equal((await f.service.get()).pending_reservations.native, maximum);
+  await f.store.session(async s => assert.equal((await Journal.open(s)).used().native, maximum));
+
+  const settledHash = (winner === "earlier" ? first : third).replacement.userOpHash;
+  f.chain.receipt = async r => r.userOpHash === settledHash
+    ? { success: true, actualGasCost: 400n, transactionHash: `0x${"77".repeat(32)}` }
+    : undefined;
+  const settled = await f.service.operation(settledHash);
+  assert.equal(settled.status, "superseded");
+  assert.equal(settled.replacement_user_op_hash, third.replacement.userOpHash);
+  assert.equal(settled.settled_replacement_user_op_hash, settledHash);
+  assert.equal(settled.actual_native_gas_cost_wei, "400");
+  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { native: "400" }));
+}
+
+test("a native replacement can be fee-bumped without losing earlier signed candidates", t => checkNativeFeeBump(t, "earlier"));
+
+test("a later native fee bump clears the nonce with its own receipt", t => checkNativeFeeBump(t, "later"));
 
 test("a Portal approval lasting past 24 hours or the local policy's expiry is refused before signing", async () => {
   const now = Math.floor(Date.now() / 1000);
