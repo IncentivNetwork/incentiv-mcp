@@ -1,6 +1,7 @@
 import { createPublicClient, http, encodeFunctionData, pad, parseAbi, type Address, type Hex, type PublicClient } from "viem";
 import type { Ctx } from "./context.js";
 import type { Config } from "./config.js";
+import { WalletError } from "./wallet/errors.js";
 
 export interface RemoteChain {
   name: string;
@@ -40,6 +41,17 @@ export function getBridgeConfig(cfg: Config) {
     }]),
   ) : {};
   return { routes, remoteChains, domain: bridge.incentivDomain, mailbox: bridge.mailbox?.address, note: bridge.note };
+}
+
+/**
+ * The bridge and broadcast tools name the local chain "incentiv", so an enabled bridge cannot use it for a remote chain.
+ * Earlier releases accepted the name, so the wallet CLI still loads such a configuration to settle its operations and
+ * approve the renamed one. The error is a WalletError, so the setup command prints its reason.
+ */
+export function assertBridgeChainNames(cfg: Config): void {
+  if (Object.hasOwn(getBridgeConfig(cfg).remoteChains, "incentiv")) {
+    throw new WalletError("validation_failed", "A remote bridge chain cannot be named incentiv. Rename it in the INCENTIV_NETWORK_CONFIG file");
+  }
 }
 
 export const warpAbi = parseAbi([

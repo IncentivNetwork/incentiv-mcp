@@ -1,11 +1,13 @@
 import { agentRegistryAbi, registryPinsMatch, REGISTRY_IMPLEMENTATION_SLOT } from "./agent-registry.js";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { concatHex, decodeFunctionResult, encodeAbiParameters, encodeFunctionData, getContractAddress, keccak256, parseAbi, toHex, type Address, type Hex } from "viem";
 import { canonicalJson, localContractPins, parseConfig, registryContractPins, registryFreeManifestId, remoteContractPins, type Config, type ContractPin, type WalletNetworkIdentity } from "./config.js";
 
 export class NetworkError extends Error {
-  constructor(readonly code: "wallet_network_mismatch" | "capability_manifest_unapproved" | "network_verification_failed", message: string) {
+  constructor(readonly code: "wallet_network_mismatch" | "capability_manifest_unapproved" | "network_verification_failed", message: string,
+    readonly pinMismatch = false) {
     super(`${code}: ${message}`);
   }
 }
@@ -53,15 +55,17 @@ export function deriveSmartAccount(cfg: Config, owner: Address, salt = 0n): Addr
 export type RpcRequest = (url: string, method: string, params: unknown[]) => Promise<unknown>;
 
 class RpcUnavailable extends Error {}
-const rpcRequest: RpcRequest = async (url, method, params) => {
+async function rpcRequest(url: string, method: string, params: unknown[], signal?: AbortSignal): Promise<unknown> {
   // These are verification reads only. Retry transient transport failures, never
   // a returned identity/code mismatch, and never signing or broadcast work.
   for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
     let reason = "invalid RPC response", retry = false;
     try {
+      const timeout = AbortSignal.timeout(20_000);
       const response = await fetch(url, {
         redirect: "error", method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: AbortSignal.timeout(20_000),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
       if (!response.ok) {
         reason = `HTTP ${response.status}`;
@@ -73,18 +77,19 @@ const rpcRequest: RpcRequest = async (url, method, params) => {
         const code = body?.error?.code;
         if (typeof code === "number" && Number.isSafeInteger(code)) {
           reason = `RPC error ${code}`;
-          retry = [-32000, -32002, -32005, -32603].includes(code);
+          retry = [-32000, -32002, -32005, -32007, -32603].includes(code);
         }
       }
     } catch (error) {
+      signal?.throwIfAborted();
       const code = (error as { cause?: { code?: string } })?.cause?.code;
       retry = (error instanceof Error && error.name === "TimeoutError") || ["ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_SOCKET"].includes(code ?? "");
       reason = retry ? "connection interrupted or timed out" : "connection or response failure";
     }
     if (!retry || attempt === 2) throw new RpcUnavailable(`${method} unavailable (${reason}; ${attempt + 1} attempt(s))`);
-    await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
+    await delay(500 * (attempt + 1), undefined, { signal });
   }
-};
+}
 
 async function verifyPins(url: string, pins: ContractPin[], block: Hex, request: RpcRequest): Promise<void> {
   const unique = new Map(pins.map((p) => [p.address.toLowerCase(), p]));
@@ -99,25 +104,26 @@ async function verifyPins(url: string, pins: ContractPin[], block: Hex, request:
 export type NetworkScope = "local" | "all" | "capability" | { remoteChain: string; includeLocal: boolean };
 
 /** Verify the selected networks and their pins. Capability approval also checks the registry. */
-export async function verifyNetwork(cfg: Config, request: RpcRequest = rpcRequest, scope: NetworkScope = "all"): Promise<void> {
+export async function verifyNetwork(cfg: Config, request?: RpcRequest, scope: NetworkScope = "all", signal?: AbortSignal): Promise<void> {
   parseConfig(cfg);
+  const read: RpcRequest = request ?? ((url, method, params) => rpcRequest(url, method, params, signal));
   const checkRegistry = scope === "capability" && !!cfg.manifest.agentRegistry;
   const verifyChain = async (url: string, expectedChain: number, pins: ContractPin[], local: boolean, label: string) => {
     try {
-      const chain = await request(url, "eth_chainId", []);
+      const chain = await read(url, "eth_chainId", []);
       if (chain !== toHex(expectedChain)) throw new Error("Chain ID mismatch");
       if (local) {
-        const genesis = await request(url, "eth_getBlockByNumber", ["0x0", false]) as { hash?: string } | null;
+        const genesis = await read(url, "eth_getBlockByNumber", ["0x0", false]) as { hash?: string } | null;
         if (genesis?.hash !== cfg.identity.genesisHash) throw new Error("Genesis hash mismatch");
       }
-      const block = await request(url, "eth_blockNumber", []);
+      const block = await read(url, "eth_blockNumber", []);
       if (typeof block !== "string" || !/^0x[0-9a-f]+$/i.test(block)) throw new Error("Invalid block height");
-      await verifyPins(url, pins, block as Hex, request);
+      await verifyPins(url, pins, block as Hex, read);
       if (local) {
-        const call = (to: Address, data: Hex) => request(url, "eth_call", [{ to, data }, block]);
+        const call = (to: Address, data: Hex) => read(url, "eth_call", [{ to, data }, block]);
         if (checkRegistry) {
           const proxy = cfg.manifest.agentRegistry!.proxy.address;
-          const slot = await request(url, "eth_getStorageAt", [proxy, REGISTRY_IMPLEMENTATION_SLOT, block]);
+          const slot = await read(url, "eth_getStorageAt", [proxy, REGISTRY_IMPLEMENTATION_SLOT, block]);
           // Compared before the domain call: an upgraded implementation may not answer it, which would read as an RPC failure.
           if (typeof slot !== "string" || !/^0x[0-9a-fA-F]+$/.test(slot) || BigInt(slot) !== BigInt(cfg.manifest.agentRegistry!.implementation.address)) throw new Error("Registry implementation mismatch");
           const data = await call(proxy, encodeFunctionData({ abi: agentRegistryAbi, functionName: "eip712Domain" }));
@@ -136,9 +142,10 @@ export async function verifyNetwork(cfg: Config, request: RpcRequest = rpcReques
       }
     } catch (error) {
       // Avoid forwarding RPC bodies, URL credentials or generic serialized objects.
-      const reason = error instanceof RpcUnavailable || (error instanceof Error && /^(Chain ID|Genesis hash|Contract code|Factory beacon|Account implementation|Factory derivation|Registry |Invalid block)/.test(error.message))
+      const mismatch = error instanceof Error && /^(Chain ID|Genesis hash|Contract code|Factory beacon|Account implementation|Factory derivation|Registry )/.test(error.message);
+      const reason = error instanceof RpcUnavailable || mismatch || (error instanceof Error && error.message === "Invalid block height")
         ? error.message : "RPC verification unavailable";
-      throw new NetworkError("wallet_network_mismatch", `${label}: ${reason}`);
+      throw new NetworkError("wallet_network_mismatch", `${label}: ${reason}`, mismatch);
     }
   };
   const selected = typeof scope === "object" ? scope : undefined;
@@ -147,11 +154,19 @@ export async function verifyNetwork(cfg: Config, request: RpcRequest = rpcReques
   if (selected && (!remoteNames.length || !Object.hasOwn(cfg.manifest.bridge.remoteChains, selected.remoteChain))) {
     throw new NetworkError("wallet_network_mismatch", "Unknown bridge network");
   }
-  await Promise.all([
+  const checks = [
     ...(selected?.includeLocal === false ? [] : cfg.endpoints.rpcUrls.map((url, index) => verifyChain(url, cfg.identity.chainId, [...localContractPins(cfg), ...(checkRegistry ? registryContractPins(cfg) : [])], true, `local RPC ${index + 1}`))),
     ...remoteNames.flatMap(name => cfg.endpoints.remoteChains[name].rpcUrls.map((url, index) =>
       verifyChain(url, cfg.manifest.bridge.remoteChains[name].chainId, remoteContractPins(cfg, name), false, `${name} RPC ${index + 1}`))),
-  ]);
+  ];
+  if (!signal) {
+    await Promise.all(checks);
+    return;
+  }
+  // The optional quote has an overall deadline. Prefer a verified mismatch to a sibling RPC's outage.
+  const failures = (await Promise.allSettled(checks)).filter(result => result.status === "rejected");
+  const failure = failures.find(result => result.reason instanceof NetworkError && result.reason.pinMismatch) ?? failures[0];
+  if (failure) throw failure.reason;
 }
 
 export function networkStatusFields(cfg: Config) {

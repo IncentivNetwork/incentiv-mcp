@@ -102,18 +102,18 @@ export class IndexerClient {
   }
 
   /** Discover distinct token addresses from one ERC-20 page with a bounded decoded body. */
-  async sampleAssetAddresses(max: number): Promise<Address[]> {
-    const page = await this.get("/tokens", { type: "ERC-20" }, { maxBytes: 256 * 1024 });
+  async sampleAssetAddresses(max: number) {
+    const page = await this.get("/tokens", { type: "ERC-20" }, { maxBytes: 256 * 1024, signal: AbortSignal.timeout(5_000) });
     if (!Array.isArray(page?.items)) throw new Error("Explorer response has no token list");
     const addresses = new Set<Address>();
     for (const item of page.items) {
-      if (addresses.size >= max) break;
+      if (addresses.size > max) break;
       const address: unknown = item?.address_hash;
       if (typeof address === "string" && isAddress(address) && address !== zeroAddress) {
         addresses.add(address.toLowerCase() as Address);
       }
     }
-    return [...addresses];
+    return { addresses: [...addresses].slice(0, max), truncated: addresses.size > max || !!page.next_page_params };
   }
 
   async getAsset(assetId: string) {
