@@ -1156,6 +1156,27 @@ test("ordinary reconciliation restores a rolled-back payment's reservation befor
   assert.equal(f.seen.payments.length, 1);
 });
 
+test("a same-nonce replacement leaves the remaining native budget available on another lane", async t => {
+  const f = await x402Fixture(t), id = randomUUID(), state = f.chain.state;
+  f.chain.state = async (...params) => ({ ...await state(...params), deployed: true });
+  await f.service.send("transfer", args(id));
+  const [review] = (await f.service.reviewReplacement(id, true)).records;
+  assert.equal((await f.service.replace(id, password, digest(review))).status, "superseding");
+
+  const balances = f.chain.balances;
+  f.chain.balances = async (...params) => ({ ...await balances(...params), native: "1600" });
+  await f.store.session(s => {
+    const policy = s.envelope.policy;
+    const tokens = { ...policy.limits.tokens, native: { ...policy.limits.tokens.native, perTransaction: "1000", daily: "1600" } };
+    return s.savePolicy({ ...policy, limits: { ...policy.limits, tokens } });
+  });
+  assert.equal((await f.service.get()).pending_reservations.native, "1300");
+  assert.equal((await f.service.payX402({
+    url: URL_, max_amount: "0.05", gas_token: "native", request_id: randomUUID(),
+  })).status, "submitted");
+  assert.equal((await f.service.get()).pending_reservations.native, "1600");
+});
+
 test("a rolled-back x402 cancellation restores the original and replacement reservations", async t => {
   const f = await x402Fixture(t), id = randomUUID();
   await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: id });
@@ -1168,13 +1189,16 @@ test("a rolled-back x402 cancellation restores the original and replacement rese
   f.chain.receipt = async r => r.userOpHash === userOpHash
     ? { success: true, actualGasCost: 5n, transactionHash: `0x${"ee".repeat(32)}`, blockNumber: 1n }
     : undefined;
-  assert.equal((await f.service.operation(id)).status, "superseded");
+  const settled = await f.service.operation(id);
+  assert.equal(settled.status, "superseded");
+  assert.equal(settled.settled_replacement_user_op_hash, userOpHash);
 
   f.chain.laneNonce = laneNonce;
   f.chain.receipt = async () => undefined;
   assert.equal(await f.chain.laneNonce(undefined, nonce >> 64n, 1n), nonce);
   const reopened = await f.service.operation(id);
   assert.equal(reopened.status, "superseding");
+  assert.equal(reopened.settled_replacement_user_op_hash, undefined);
   assert.equal(reopened.last_error, "x402_settlement_rolled_back");
   const wallet = await f.service.get();
   assert.equal(wallet.pending_reservations[usdc], "80000");
@@ -1271,7 +1295,52 @@ test("archiving a cancelled payment keeps its signed replacement hash findable",
   assert.equal(archived.archived, true);
   assert.equal(archived.transaction_hash, transactionHash);
   assert.equal(archived.replacement_user_op_hash, replacementHash);
+  assert.equal(archived.settled_replacement_user_op_hash, replacementHash);
   assert.deepEqual(await f.service.operation(payment.user_op_hash), archived);
+});
+
+test("an archived x402 cancellation is findable by every signed native bump", async t => {
+  const f = await x402Fixture(t), id = randomUUID();
+  const payment = await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: id });
+  const build = f.chain.buildReplacement;
+  let nextFee = 2n;
+  f.chain.buildReplacement = async (...args) => {
+    const built = await build(...args);
+    built.op.maxFeePerGas = nextFee;
+    built.op.maxPriorityFeePerGas = nextFee++;
+    built.userOpHash = computeUserOpHash(built.op, entryPoint, MAINNET.identity.chainId);
+    return built;
+  };
+  const signedHashes = [];
+  for (let i = 0; i < 3; i++) {
+    const [review] = (await f.service.reviewReplacement(id, true)).records;
+    await f.service.replace(id, password, digest(review));
+    signedHashes.unshift(review.replacement.userOpHash);
+  }
+  const [draft] = (await f.service.reviewReplacement(id, true)).records;
+  const [latest, , winner] = signedHashes;
+  const transactionHash = `0x${"ab".repeat(32)}`;
+  const laneNonce = f.chain.laneNonce;
+  f.chain.laneNonce = async (...args) => (await laneNonce(...args)) + 1n;
+  f.chain.receipt = async record => record.userOpHash === winner
+    ? { success: true, actualGasCost: 5n, transactionHash }
+    : undefined;
+  assert.equal((await f.service.operation(id)).settled_replacement_user_op_hash, winner);
+  await f.store.session(async session => {
+    const journal = await Journal.open(session);
+    journal.data.records[0].updatedAt -= 3 * 86_400_000;
+    await journal.save();
+  });
+
+  const archived = await f.service.operation(id);
+  assert.equal(archived.archived, true);
+  assert.equal(archived.status, "superseded");
+  assert.equal(archived.transaction_hash, transactionHash);
+  assert.equal(archived.replacement_user_op_hash, latest);
+  assert.equal(archived.settled_replacement_user_op_hash, winner);
+  assert.deepEqual(archived.prior_native_replacement_hashes, signedHashes);
+  for (const hash of [payment.user_op_hash, ...signedHashes]) assert.deepEqual(await f.service.operation(hash), archived);
+  await assert.rejects(f.service.operation(draft.replacement.userOpHash), { code: "operation_not_found" });
 });
 
 test("a payment the seller may still settle is never archived, however old", async t => {
