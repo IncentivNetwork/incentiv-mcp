@@ -39,6 +39,7 @@ import {
 import { buildSwapCalls, planRoute, quoteRoute, DEFAULT_FEE_TIER } from "./swap.js";
 import { buildUnsignedTx, broadcastRawTx } from "./eoa.js";
 import {
+  assertBridgeChainNames,
   getBridgeConfig,
   findRoute,
   remoteClient,
@@ -213,9 +214,7 @@ export interface ToolDoc {
 /** Register the keyless public tool surface and return its documentation catalog. */
 export function registerPublicTools(server: McpServer, ctx: Ctx, screening = WormholeScreening.load()): ToolDoc[] {
   const cfg = ctx.config;
-  // These tools name the local chain "incentiv". Earlier releases accepted the name for a remote chain, so the wallet CLI
-  // still loads such a configuration to settle its operations and approve the renamed one.
-  if (Object.hasOwn(cfg.manifest.bridge.remoteChains, "incentiv")) throw new Error("A remote bridge chain cannot be named incentiv");
+  assertBridgeChainNames(cfg);
   const { routes: ROUTES, remoteChains: REMOTE_CHAINS, domain: INCENTIV_DOMAIN, note: NON_EVM_NOTE } = getBridgeConfig(cfg);
   const catalog: ToolDoc[] = [];
 

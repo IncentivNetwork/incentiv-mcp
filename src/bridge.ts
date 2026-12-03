@@ -42,6 +42,15 @@ export function getBridgeConfig(cfg: Config) {
   return { routes, remoteChains, domain: bridge.incentivDomain, mailbox: bridge.mailbox?.address, note: bridge.note };
 }
 
+/**
+ * The bridge and broadcast tools name the local chain "incentiv", so an enabled bridge cannot use it for a remote chain.
+ * Earlier releases accepted the name, so the wallet CLI still loads such a configuration to settle its operations and
+ * approve the renamed one.
+ */
+export function assertBridgeChainNames(cfg: Config): void {
+  if (Object.hasOwn(getBridgeConfig(cfg).remoteChains, "incentiv")) throw new Error("A remote bridge chain cannot be named incentiv");
+}
+
 export const warpAbi = parseAbi([
   "function transferRemote(uint32 destination, bytes32 recipient, uint256 amountOrId) payable returns (bytes32 messageId)",
   "function quoteGasPayment(uint32 destinationDomain) view returns (uint256)",

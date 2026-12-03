@@ -134,6 +134,9 @@ test("partial overrides, incomplete files, stale IDs and inconsistent capabiliti
     const loaded = loadConfig({ INCENTIV_NETWORK_CONFIG: file });
     assert.equal(loaded.manifest.manifestId, reserved.manifest.manifestId);
     assert.throws(() => makeServer(new Ctx(loaded), () => []), /remote bridge chain cannot be named incentiv/);
+    // A disabled bridge gives the tools no remote chains, so the name collides with nothing.
+    reserved.manifest.bridge.enabled = false;
+    assert.doesNotThrow(() => makeServer(new Ctx(parseConfig(identify(reserved))), () => []));
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
