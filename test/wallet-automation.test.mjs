@@ -214,6 +214,31 @@ test("expiry before original relay retains signed evidence and permits reviewed 
   assert.equal(f.submissions.length, 1);
 });
 
+test("a signed exception kept from relay by expiry names its replacement after renewal", async t => {
+  const f = await fixture(t), id = randomUUID(), other = "0x0000000000000000000000000000000000000003";
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const expiresAt = now + 60_000;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt } }));
+  const request = { ...args(id), to: other };
+  assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+  await f.service.approve(id, password, digest((await f.service.review(id)).records[0]));
+  const relay = f.chain.relay;
+  f.chain.relay = async (wire, beforeSubmit) => {
+    now = expiresAt;
+    return relay(wire, beforeSubmit);
+  };
+  await assert.rejects(f.service.send("transfer", request), { code: "policy_expired" });
+  f.chain.relay = relay;
+  assert.equal((await f.service.review(id)).records[0].status, "signed");
+  // A renewed policy that now permits the transfer still cannot approve the signed bytes again.
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, recipients: { mode: "allowlist", addresses: [recipient, other] }, expiresAt: now + 60_000 } }));
+  await assert.rejects(f.service.send("transfer", request), { code: "approval_required", message: new RegExp(`cannot be approved again, so review a same-nonce replacement with wallet operation resolve ${id} --replace in your local terminal$`) });
+  assert.equal(f.submissions.length, 0);
+  const [replacement] = (await f.service.reviewReplacement(id)).records;
+  assert.equal((await f.service.replace(id, password, digest(replacement))).status, "superseding");
+});
+
 test("a gas token the paymaster cannot take reaches the agent with its reason, not a generic failure", async t => {
   const f = await fixture(t), id = randomUUID();
   f.chain.build = async () => { throw new WalletError("gas_token_unavailable", "Could not price gas in USDT: no USDT/WCENT pool at the paymaster's 0.3% fee quotes it. Use a new request ID with gas in CENT or USDC"); };
