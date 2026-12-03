@@ -35,6 +35,7 @@ import {
   requiredPaymentUsdc,
   userOpFromJson,
   userOpToJson,
+  USER_OP_BROADCAST_TIMEOUT_MS,
   waitForUserOp,
   type Call,
 } from "./userop.js";
@@ -1030,6 +1031,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
     wrap(async (args: { user_operation: Record<string, unknown>; signature?: string; wait?: boolean }) => {
+      const deadline = performance.now() + USER_OP_BROADCAST_TIMEOUT_MS;
       const raw = { ...args.user_operation };
       if (args.signature) raw.signature = args.signature;
       const op = userOpFromJson(raw);
@@ -1039,14 +1041,15 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         returnedHash = await broadcastUserOp(ctx, op);
       } catch (e) {
         if (e instanceof BundlerUnavailableError) {
-          return err(`The bundler did not confirm submission. The operation may already have been submitted. Check ${userOpHash} before retrying.`);
+          // The warning and hash are local. Only the bundler's own error text below needs screening.
+          return { ...ok(`The bundler did not confirm submission. The operation may already have been submitted. Check ${userOpHash} before retrying.`), isError: true };
         }
         return err(`Bundler rejected the operation: ${describeEstimationError(e)}`);
       }
-      if (typeof returnedHash !== "string" || returnedHash.toLowerCase() !== userOpHash.toLowerCase()) {
-        return err(`The bundler returned an unexpected operation hash. It may still have submitted the operation. Check ${userOpHash} before retrying.`);
+      if (typeof returnedHash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(returnedHash) || returnedHash.toLowerCase() !== userOpHash.toLowerCase()) {
+        return { ...ok(`The bundler returned an unexpected operation hash. It may still have submitted the operation. Check ${userOpHash} before retrying.`), isError: true };
       }
-      const receipt = args.wait === false ? undefined : await waitForUserOp(ctx, op, userOpHash);
+      const receipt = args.wait === false ? undefined : await waitForUserOp(ctx, op, userOpHash, deadline - performance.now());
       return ok({
         action: "USER OPERATION BROADCAST",
         user_op_hash: userOpHash,
