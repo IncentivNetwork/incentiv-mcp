@@ -266,8 +266,9 @@ if (!home.startsWith(path.join(root, "incentiv-codex-"))) {
   if (process.getuid?.() !== 0) scenarios.push("kept-copy");
   for (const scenario of scenarios) {
     process.env.INCENTIV_TEST_CODEX_CASE = scenario;
-    // Without CODEX_HOME, Codex uses .codex in the home directory, which a first run may not have yet.
-    if (scenario === "fresh-linked") { delete process.env.CODEX_HOME; process.env.HOME = linkedHome; }
+    // HOME stays inside root. Without CODEX_HOME, Codex uses .codex in HOME, which a first run may not have yet.
+    process.env.HOME = scenario === "fresh-linked" ? linkedHome : root;
+    if (scenario === "fresh-linked") delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = scenario === "linked" ? linkedHome : scenario === "moved" ? movingHome : root;
     if (scenario === "moved") await symlink(root, movingHome);
     const target = scenario === "fresh-linked" ? join(root, ".codex", "config.toml") : config;
