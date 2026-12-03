@@ -1793,3 +1793,121 @@ test("a bundler's HTTP 400 keeps its RPC error's reason", async t => {
   await assert.rejects(bundlerRpc(ctx, "eth_estimateUserOperationGas", []), e => !(e instanceof BundlerUnavailableError) && /Bundler HTTP 400/.test(e.message));
   t.mock.restoreAll();
 });
+
+test("agent consent is recorded without the signature and revocation needs terminal authorization", async t => {
+  const writes = [];
+  const f = await signedLinkFixture(t, true, {}, {}, { checkpoint: async point => {
+    if (point.startsWith("journal_")) writes.push(point);
+  } });
+  const state = f.chain.state;
+  f.chain.state = async () => ({ ...await state(), deployed: true });
+  let nonce = 4n;
+  f.chain.registryConsentNonce = async () => nonce;
+  const signed = await f.service.signAgentLink(parent);
+  assert.ok(new URL(signed.portal_url).searchParams.get("agent_signature"));
+  await f.store.session(async s => {
+    const [consent] = (await Journal.open(s)).data.agentConsents;
+    assert.deepEqual(consent, { registry: cap.proxy.address.toLowerCase(), parent, nonce: "4", deadline: "1900000000", digest: digestToSign });
+  });
+  assert.deepEqual(await f.service.agentConsentsRemovedBy(limits), [parent]);
+  const recovery = Buffer.from("PUBLIC_REGISTRY_CONSENT_RECOVERY");
+  const output = join(f.parent, "agent-consent-backup.json");
+  await backupWallet(MAINNET, f.store, output, password, recovery);
+  const other = new WalletStore(MAINNET, { ...f.deps, root: join(f.parent, "consent-restore") });
+  await restoreWallet(MAINNET, other, output, recovery);
+  await other.session(async s => assert.equal((await Journal.open(s)).data.agentConsents[0].digest, digestToSign));
+
+  // Expiry stops original wallet operations. An explicit revocation can still protect an issued consent.
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...s.envelope.policy.limits, expiresAt: Date.now() - 1000 } }));
+  const review = await f.service.reviewAgentConsentRevocation();
+  assert.equal(review.outstanding.length, 1);
+  await assert.rejects(f.service.revokeAgentConsent(review, Buffer.from("incorrect-password")));
+  assert.equal(f.submissions.length, 0);
+  nonce++;
+  await assert.rejects(f.service.revokeAgentConsent(review, password), { code: "approval_required" });
+  assert.equal(f.submissions.length, 0);
+  nonce--;
+  const result = await f.service.revokeAgentConsent(review, password);
+  assert.equal(result.status, "submitted");
+  assert.ok(writes.includes("journal_signed:directory_flushed"));
+  assert.ok(!writes.some(point => point.startsWith("journal_preparing")));
+  const { args } = decodeFunctionData({ abi: (await import("../src/abi.ts")).accountAbi, data: f.submissions[0].callData });
+  assert.equal(decodeFunctionData({ abi: agentRegistryAbi, data: args[2][0] }).functionName, "invalidateNonce");
+  assert.deepEqual(args[1], [0n]);
+  assert.equal((await f.service.signAgentLink(parent)).link_blocked, "policy_expired");
+});
+
+test("consent at an earlier registry nonce stays in the review after a rollback", async t => {
+  const f = await signedLinkFixture(t), state = f.chain.state, consent = f.chain.agentLinkConsent;
+  f.chain.state = async () => ({ ...await state(), deployed: true });
+  let nonce = 4n;
+  f.chain.registryConsentNonce = async () => nonce;
+  f.chain.agentLinkConsent = async (...args) => {
+    const result = await consent(...args);
+    return { ...result, consent: { ...result.consent, nonce, digest: nonce === 4n ? digestToSign : digest("new consent") } };
+  };
+  assert.equal((await f.service.signAgentLink(parent)).agent_signed, true);
+  nonce = 5n;
+  assert.equal((await f.service.signAgentLink(parent)).agent_signed, true);
+  nonce = 4n;
+  const { outstanding } = await f.service.reviewAgentConsentRevocation();
+  assert.deepEqual(outstanding.map(item => item.digest), [digestToSign]);
+});
+
+test("registry revocation verifies the voided nonce, registry, and agent in the receipt", () => {
+  const revocation = intentSchema.parse({ intentSchemaVersion: 1, kind: "revoke_agent_consent", token: "native",
+    amount: "0", gasToken: "native", slippageBps: 0, feeTier: 3000, registryNonce: "4" });
+  const log = (account, nonce) => ({
+    address: cap.proxy.address,
+    topics: encodeEventTopics({ abi: agentRegistryAbi, eventName: "NonceInvalidated", args: { account } }),
+    data: encodeAbiParameters([{ type: "uint256" }], [nonce]),
+  });
+  assert.equal(hasRegistryEvent(MAINNET, revocation, agent, [log(agent, 4n)]), true);
+  assert.equal(hasRegistryEvent(MAINNET, revocation, agent, [log(agent, 5n)]), false);
+  assert.equal(hasRegistryEvent(MAINNET, revocation, agent, [log(parent, 4n)]), false);
+  assert.equal(hasRegistryEvent(MAINNET, revocation, agent, [{ ...log(agent, 4n), address: parent }]), false);
+});
+
+test("a policy change requires fresh review if consent is issued for a removed parent", async t => {
+  const f = await signedLinkFixture(t);
+  const reviewed = await f.service.agentConsentsRemovedBy(limits);
+  assert.deepEqual(reviewed, []);
+  const pending = digest((await f.service.review()).records);
+  await f.service.signAgentLink(parent);
+
+  await assert.rejects(f.service.configure(limits, password, false, pending, true, reviewed), { code: "approval_required" });
+  const updated = await f.service.agentConsentsRemovedBy(limits);
+  assert.deepEqual(updated, [parent]);
+  await f.service.configure(limits, password, false, pending, true, updated);
+  assert.equal((await f.service.signAgentLink(parent)).link_blocked, "registry_parent_not_allowed");
+});
+
+test("consent revocation reads and verifies the nonce only at a fresh block", async () => {
+  const revocation = intentSchema.parse({ intentSchemaVersion: 1, kind: "revoke_agent_consent", token: "native",
+    amount: "0", gasToken: "native", slippageBps: 0, feeTier: 3000, registryNonce: "4" });
+  const chain = new WalletChain(new Ctx(MAINNET));
+  const rpc = client();
+  const read = rpc.readContract;
+  rpc.readContract = args => args.functionName === "nonces" ? Promise.resolve(4n) : read(args);
+  chain.clients.splice(0, chain.clients.length, rpc);
+  const wallet = { account: agent, approvedCapabilityManifestId: MAINNET.manifest.manifestId };
+  const fresh = { ...state(), deployed: true };
+  const stale = { ...fresh, timestamp: fresh.timestamp - 301 };
+  assert.equal(await chain.registryConsentNonce(wallet, fresh), 4n);
+  await verifyRegistryIntent(rpc, MAINNET, wallet, revocation, fresh);
+  await assert.rejects(chain.registryConsentNonce(wallet, stale), { code: "registry_rpc_unavailable" });
+  await assert.rejects(verifyRegistryIntent(rpc, MAINNET, wallet, revocation, stale), { code: "registry_rpc_unavailable" });
+});
+
+test("an unconfirmed consent revocation that holds the nonce points to the terminal resend", async t => {
+  const f = await signedLinkFixture(t), state = f.chain.state;
+  f.chain.state = async () => ({ ...await state(), deployed: true });
+  f.chain.registryConsentNonce = async () => 4n;
+  await f.service.signAgentLink(parent);
+  const review = await f.service.reviewAgentConsentRevocation();
+  f.chain.relay = async () => { throw new Error("lost response"); };
+  const revoked = await f.service.revokeAgentConsent(review, password);
+  assert.equal(revoked.status, "submission_unknown");
+  await assert.rejects(f.service.reviewAgentConsentRevocation(),
+    e => e.code === "operation_pending" && e.message.includes(`wallet operation resolve ${revoked.request_id} in your local terminal`));
+});
