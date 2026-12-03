@@ -202,7 +202,7 @@ test("automatic Codex setup verifies its staged launch and always removes the pr
   const name = "incentiv-wallet-fresh";
   const entry = `\n[mcp_servers.${name}]\ncommand = ${JSON.stringify(connection.command)}\nargs = ${JSON.stringify(connection.args)}\n`;
   const envTable = `\n[mcp_servers."${name}".env]\n${Object.entries(endpointCanaries).map(([key, value]) => `${JSON.stringify(key)} = ${JSON.stringify(value)}`).join("\n")}\n`;
-  const expected = original + entry + envTable;
+  const expected = original + entry + envTable, freshExpected = entry + envTable;
   const list = ["mcp", "list", "--json"], add = ["mcp", "add", name, "--", connection.command, ...connection.args];
   await writeFile(executable, `#!${process.execPath}
 const fs = require("node:fs");
@@ -222,17 +222,17 @@ if (fs.realpathSync(home) === root) {
   const file = path.join(home, "config.toml");
   if (args[1] === "add") {
     if (JSON.stringify(args) !== ${JSON.stringify(JSON.stringify(add))}) process.exit(5);
-    if (scenario !== "no-write") fs.appendFileSync(file, ${JSON.stringify(entry)});
+    if (!scenario.endsWith("no-write")) fs.appendFileSync(file, ${JSON.stringify(entry)});
     if (scenario === "duplicate") fs.appendFileSync(file, ${JSON.stringify(envTable)});
     if (scenario === "kept-copy") {
       fs.mkdirSync(path.join(home, "held"));
       fs.writeFileSync(path.join(home, "held", "file"), "");
       fs.chmodSync(path.join(home, "held"), 0o500);
     }
-    fs.chmodSync(file, 0o644);
+    if (fs.existsSync(file)) fs.chmodSync(file, 0o644);
   } else if (args[1] === "list") {
     if ((fs.statSync(file).mode & 0o777) !== 0o600) process.exit(8);
-    if (fs.readFileSync(file, "utf8") !== ${JSON.stringify(expected)}) {
+    if (fs.readFileSync(file, "utf8") !== (scenario === "fresh" ? ${JSON.stringify(freshExpected)} : ${JSON.stringify(expected)})) {
       console.error("UNRELATED_SECRET_CANARY");
       process.exit(6);
     }
@@ -245,18 +245,21 @@ if (fs.realpathSync(home) === root) {
 `);
   await chmod(executable, 0o700);
 
-  const scenarios = ["duplicate", "no-write", "wrong-env", "wrong-launch", "success", "linked"];
+  const scenarios = ["duplicate", "no-write", "wrong-env", "wrong-launch", "success", "linked", "fresh", "fresh-no-write"];
   // Root ignores directory permissions, so only another user can keep a staged copy this way.
   if (process.getuid?.() !== 0) scenarios.push("kept-copy");
   for (const scenario of scenarios) {
     process.env.INCENTIV_TEST_CODEX_CASE = scenario;
     process.env.CODEX_HOME = scenario === "linked" ? linkedHome : root;
-    await writeFile(config, original);
+    // A first-time setup starts without config.toml.
+    const fresh = scenario.startsWith("fresh");
+    if (fresh) await rm(config, { force: true }); else await writeFile(config, original);
     await writeFile(argv, "");
-    const messages = [], success = ["success", "linked", "kept-copy"].includes(scenario);
+    const messages = [], success = ["success", "linked", "kept-copy", "fresh"].includes(scenario);
     assert.equal(await connectClient("codex", "fresh", connection, async () => "y", message => messages.push(message)), success, scenario);
-    assert.deepEqual((await readFile(argv, "utf8")).trim().split("\n").map(line => JSON.parse(line)), [list, add, list], scenario);
-    assert.equal(await readFile(config, "utf8"), success ? expected : original, scenario);
+    assert.deepEqual((await readFile(argv, "utf8")).trim().split("\n").map(line => JSON.parse(line)), scenario === "fresh-no-write" ? [list, add] : [list, add, list], scenario);
+    const saved = await readFile(config, "utf8").catch(() => undefined);
+    assert.equal(saved, success ? (fresh ? freshExpected : expected) : (fresh ? undefined : original), scenario);
     if (scenario === "kept-copy") {
       const kept = (await readdir(root)).filter(file => file.startsWith("incentiv-codex-"));
       assert.equal(kept.length, 1, scenario);
@@ -267,12 +270,13 @@ if (fs.realpathSync(home) === root) {
     const files = await readdir(root);
     assert.ok(!files.some(file => file.startsWith("incentiv-codex-")), scenario);
     const backups = files.filter(file => file.endsWith(".bak"));
-    assert.equal(backups.length, success ? 1 : 0, scenario);
-    if (success) assert.equal(await readFile(join(root, backups[0]), "utf8"), original);
+    assert.equal(backups.length, success && !fresh ? 1 : 0, scenario);
+    if (success && !fresh) assert.equal(await readFile(join(root, backups[0]), "utf8"), original);
     for (const backup of backups) await rm(join(root, backup));
     const output = messages.join("\n");
     for (const value of [...Object.values(endpointCanaries), "UNRELATED_SECRET_CANARY"]) assert.ok(!output.includes(value), scenario);
     if (!success) assert.match(output, /Manual connection/, scenario);
+    if (scenario === "fresh-no-write") assert.match(output, /Codex did not write the staged app configuration/, scenario);
   }
 });
 
