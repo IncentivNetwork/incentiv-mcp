@@ -113,11 +113,15 @@ test("expiry caps approvals and blocks an approved transfer while it is being pr
   assert.equal(interrupted.status, "approval_required");
   assert.equal(interrupted.operation.signature, "0x");
   assert.equal(interrupted.approval, undefined);
+  assert.equal(interrupted.reasons, undefined);
 
   f.chain.simulate = async () => {};
   await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt: now + 60_000 } }));
+  // The renewed policy may find other reasons, so the request is reviewed again before it can be approved.
+  await assert.rejects(f.service.approve(id, password, digest(interrupted)), { code: "validation_failed" });
   assert.equal((await f.service.send("transfer", request)).status, "approval_required");
   const [renewed] = (await f.service.review(id)).records;
+  assert.deepEqual(renewed.reasons, ["recipient_not_allowed"]);
   await f.service.approve(id, password, digest(renewed));
   assert.equal((await f.service.send("transfer", request)).status, "submitted");
   assert.equal(f.submissions.length, 1);

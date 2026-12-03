@@ -439,7 +439,9 @@ export class WalletService {
         // A draft is dropped: a retry of its request ID is evaluated afresh.
         if (!journal.saved(r)) { /* nothing journaled */ }
         else if (r.status === "preparing" && failure?.code === "policy_expired") {
+          // Only a retry under the renewed policy can continue it, so reasons found under the expired one are dropped.
           delete r.approval;
+          delete r.reasons;
           r.lastError = "policy_expired";
           await journal.transition(r, "approval_required");
         }
