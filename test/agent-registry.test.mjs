@@ -305,7 +305,7 @@ test("expiry during a saved registry review leaves the same request retryable af
   const waiting = await f.service.operation(request.request_id);
   assert.equal(waiting.status, "approval_required");
   assert.equal(waiting.last_error, "policy_expired");
-  assert.match(waiting.next_action, /renew the local wallet policy with incentiv-mcp setup, then retry with the same request ID/);
+  assert.match(waiting.next_action, /renew the local wallet policy with incentiv-mcp setup, then retry with the same request ID while the Portal approval is still valid\.$/);
 
   f.chain.simulate = simulate;
   await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...s.envelope.policy.limits, expiresAt: now + 120_000 } }));

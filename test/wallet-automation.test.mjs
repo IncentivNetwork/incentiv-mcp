@@ -114,6 +114,7 @@ test("expiry caps approvals and blocks an approved transfer while it is being pr
   assert.equal(interrupted.operation.signature, "0x");
   assert.equal(interrupted.approval, undefined);
   assert.equal(interrupted.reasons, undefined);
+  assert.equal((await f.service.operation(id)).next_action, "Have the user renew the local wallet policy with incentiv-mcp setup, then retry with the same request ID.");
 
   f.chain.simulate = async () => {};
   await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt: now + 60_000 } }));
