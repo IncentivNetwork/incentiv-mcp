@@ -309,6 +309,7 @@ test("expiry during a saved registry review leaves the same request retryable af
 
   f.chain.simulate = simulate;
   await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...s.envelope.policy.limits, expiresAt: now + 120_000 } }));
+  await assert.rejects(f.service.approve(request.request_id, password, digest((await f.service.review(request.request_id)).records[0])), { code: "validation_failed", message: /then retry with the same request ID while the Portal approval is still valid$/ });
   const renewed = await f.service.send("link_agent", request);
   assert.equal(renewed.status, "approval_required");
   assert.equal(renewed.last_error, undefined);

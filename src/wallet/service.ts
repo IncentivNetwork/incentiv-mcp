@@ -1449,7 +1449,7 @@ function assertReviewCurrent(r: OperationRecord, now: number) {
 export function assertNeedsApproval(r: OperationRecord) {
   assertReviewCurrent(r, Date.now());
   if (r.status === "approval_required" && !r.reasons?.length) throw new WalletError("validation_failed", r.lastError === "policy_expired"
-    ? "This request was set aside when the wallet policy expired, so it has nothing to approve until a retry reviews it again. Renew the policy with incentiv-mcp setup if it is still expired, then retry with the same request ID"
+    ? `This request was set aside when the wallet policy expired, so it has nothing to approve until a retry reviews it again. Renew the policy with incentiv-mcp setup if it is still expired, then retry with the same request ID${r.intent.kind === "link_agent" ? " while the Portal approval is still valid" : ""}`
     : "This request does not need terminal approval; retry it with the same request ID");
 }
 
