@@ -9,7 +9,7 @@ The built-in network configuration in `src/mainnet.json` has four parts:
 
 RPC, bundler and explorer API requests reject redirects. Configure the final endpoint URL, including its path.
 
-All objects are validated strictly. Unknown fields, missing pins, inconsistent bridge routes/endpoints, conflicting hashes for the same contract, unsupported algorithms, and stale IDs are rejected. The MCP server also refuses to start when an enabled bridge names a remote chain `incentiv`, because that name selects the local chain in the bridge and broadcast tools. Wallet CLI commands still load such a configuration, so a wallet approved under it can settle pending operations and then approve the renamed configuration. All core capabilities are required in schema v1; bridge support can be disabled. Disabled bridge configuration is never used for remote reads or broadcasts.
+All objects are validated strictly. Unknown fields, missing pins, inconsistent bridge routes/endpoints, conflicting hashes for the same contract, unsupported algorithms, and stale IDs are rejected. The MCP server also refuses to start when an enabled bridge names a remote chain `incentiv`, because that name selects the local chain in the bridge and broadcast tools, and setup refuses such a configuration before it changes the wallet or the app connection. Wallet CLI commands still load such a configuration, so a wallet approved under it can settle pending operations and then approve the renamed configuration. All core capabilities are required in schema v1; bridge support can be disabled. Disabled bridge configuration is never used for remote reads or broadcasts.
 
 ## Custom configuration
 
