@@ -334,3 +334,44 @@ test("a different canonical operation at the same nonce releases a main-lane req
   f.chain.relay = relay;
   assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
 });
+
+/** Makes `chain` see one EntryPoint event for `sender`, mined in block 10, and the account's lane nonce as `lane`. */
+function entryPointEvent(f, { sender, userOpHash, eventNonce, lane = 1n, head = 12n, paymaster = zeroAddress }) {
+  const blockHash = `0x${"55".repeat(32)}`, tx = `0x${"66".repeat(32)}`;
+  const log = () => ({
+    address: MAINNET.identity.entryPoint.address,
+    transactionHash: tx,
+    blockNumber: 10n,
+    blockHash,
+    args: { userOpHash, nonce: eventNonce, sender },
+    topics: encodeEventTopics({ abi: [operationEvent], eventName: "UserOperationEvent", args: { userOpHash, sender, paymaster } }),
+    data: encodeAbiParameters([{ type: "uint256" }, { type: "bool" }, { type: "uint256" }, { type: "uint256" }], [eventNonce, true, 30n, 5n]),
+  });
+  f.chain.canonicalBlockHash = async () => blockHash;
+  f.chain.clients.splice(0, f.chain.clients.length, {
+    getBlockNumber: async () => head,
+    getBlock: async () => ({ hash: blockHash }),
+    readContract: async () => lane,
+    getLogs: async () => [log()],
+    getTransactionReceipt: async () => ({ status: "success", transactionHash: tx, blockHash, blockNumber: 10n, logs: [log()] }),
+  });
+  return { blockHash, tx };
+}
+
+test("an external operation keeps only the largest candidate's reservation in the budget, not every replacement's gas", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state;
+  let nonce = 0n;
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  await f.service.send("transfer", args(id));
+  const [review] = (await f.service.reviewReplacement(id)).records;
+  await f.service.replace(id, password, digest(review));
+  const [saved] = (await f.service.review(id)).records;
+  const used = () => f.store.session(async s => (await Journal.open(s)).used());
+  // The original holds 1300 and the replacement's gas adds 600, but only one of them could have landed.
+  assert.deepEqual(saved.reservation, { native: "1900" });
+  assert.deepEqual(await used(), { native: "1300" });
+  entryPointEvent(f, { sender: saved.operation.sender, userOpHash: `0x${"44".repeat(32)}`, eventNonce: 0n });
+  nonce = 1n;
+  assert.equal((await f.service.operation(id)).status, "superseded");
+  assert.deepEqual(await used(), { native: "1300" });
+});

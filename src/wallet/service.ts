@@ -307,8 +307,9 @@ export class WalletService {
     r.consumedAt = sameSettlement(r, blockHash) ? r.consumedAt : Date.now();
     r.settledBlockHash = blockHash;
     r.externalUserOpHash = receipt.externalUserOpHash;
-    // The other operation's authorization is unknown. Keep this request's full reservation in the daily budget.
-    r.consumed = { ...r.reservation };
+    // The other operation's authorization is unknown. Keep what this request held in the daily budget: the most any
+    // one signed candidate could spend, not the historical sum of every replacement's gas.
+    r.consumed = { ...pendingReservation(r) };
     delete r.lastError;
     await journal.transition(r, "superseded");
     return true;
