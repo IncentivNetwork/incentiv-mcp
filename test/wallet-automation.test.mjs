@@ -209,6 +209,9 @@ test("expiry before original relay retains signed evidence and permits reviewed 
   assert.equal(signed.attempts, 0);
   assert.equal(f.submissions.length, 0);
   f.chain.relay = relay;
+  // These bytes were never approved, so a later policy change could still permit them and no replacement is named.
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, recipients: { mode: "allowlist", addresses: ["0x0000000000000000000000000000000000000003"] }, expiresAt: now + 60_000 } }));
+  await assert.rejects(f.service.send("transfer", args(id)), { code: "policy_denied", message: "policy_denied: Current policy does not permit this signed operation; reservation preserved" });
   const [replacement] = (await f.service.reviewReplacement(id)).records;
   assert.equal((await f.service.replace(id, password, digest(replacement))).status, "superseding");
   assert.equal(f.submissions.length, 1);
@@ -231,9 +234,13 @@ test("a signed exception kept from relay by expiry names its replacement after r
   await assert.rejects(f.service.send("transfer", request), { code: "policy_expired" });
   f.chain.relay = relay;
   assert.equal((await f.service.review(id)).records[0].status, "signed");
+  const replace = new RegExp(`cannot be approved again, so review a same-nonce replacement with wallet operation resolve ${id} --replace in your local terminal$`);
+  // Renewed with the same limits, the policy still refuses the transfer, and its approval has lapsed for good.
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt: now + 60_000 } }));
+  await assert.rejects(f.service.send("transfer", request), { code: "policy_denied", message: replace });
   // A renewed policy that now permits the transfer still cannot approve the signed bytes again.
   await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, recipients: { mode: "allowlist", addresses: [recipient, other] }, expiresAt: now + 60_000 } }));
-  await assert.rejects(f.service.send("transfer", request), { code: "approval_required", message: new RegExp(`cannot be approved again, so review a same-nonce replacement with wallet operation resolve ${id} --replace in your local terminal$`) });
+  await assert.rejects(f.service.send("transfer", request), { code: "approval_required", message: replace });
   assert.equal(f.submissions.length, 0);
   const [replacement] = (await f.service.reviewReplacement(id)).records;
   assert.equal((await f.service.replace(id, password, digest(replacement))).status, "superseding");

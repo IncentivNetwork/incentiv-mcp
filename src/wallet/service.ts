@@ -92,10 +92,11 @@ export class WalletService {
     if (ownsNonce(r.status)) for (const [token, amount] of Object.entries(pendingReservation(r))) addSpend(used, token, -BigInt(amount));
     const policyInput = { ...this.registryPolicy(r.intent), token: r.intent.token, tokenOut: r.intent.tokenOut, amount: r.intent.amount, to: r.intent.to, swap: r.intent.kind === "swap", slippage: r.intent.slippageBps, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: r.intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls };
     const permitted = () => {
-      const violations = policyViolations(limits, policyInput);
-      if (violations.includes("exposure_limit") || (violations.length && (!this.approved(s, r) || r.approval?.liveTest))) throw new WalletError("policy_denied", "Current policy does not permit this signed operation; reservation preserved");
-      // Only a funded test can be approved again once signed; any other signed request is cleared by a same-nonce replacement.
-      if (r.approval && !this.approved(s, r)) throw new WalletError("approval_required", `Exact-operation approval expired or policy changed; reservation preserved${r.approval.liveTest ? "" : `. A signed request cannot be approved again, so review a same-nonce replacement with wallet operation resolve ${r.requestId} --replace in your local terminal`}`);
+      const violations = policyViolations(limits, policyInput), approved = this.approved(s, r);
+      // Only a funded test can be approved again once signed; any other signed request whose approval lapsed is cleared by a same-nonce replacement.
+      const replace = r.approval && !approved && !r.approval.liveTest ? `. A signed request cannot be approved again, so review a same-nonce replacement with wallet operation resolve ${r.requestId} --replace in your local terminal` : "";
+      if (violations.includes("exposure_limit") || (violations.length && (!approved || r.approval?.liveTest))) throw new WalletError("policy_denied", `Current policy does not permit this signed operation; reservation preserved${replace}`);
+      if (r.approval && !approved) throw new WalletError("approval_required", `Exact-operation approval expired or policy changed; reservation preserved${replace}`);
     };
     permitted();
     if (!covers(balances, journal, validated.spend, r)) throw new WalletError("policy_denied", "Balance cannot cover input plus maximum gas beside other pending operations");
