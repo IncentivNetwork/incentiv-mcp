@@ -122,8 +122,15 @@ function sameCodexConnection(server: CodexServer | undefined, connection: Connec
 
 // Codex follows a linked home directory. Save where it resolves; saveClientConfig checks that directory again before writing.
 async function resolvedConfigPath(path: string): Promise<string> {
-  try { return join(await realpath(dirname(path)), basename(path)); }
-  catch (error) { if (isMissing(error)) return path; throw error; }
+  // The first run may come before Codex creates its directory; resolve the nearest existing parent then.
+  const missing = [basename(path)];
+  for (let directory = dirname(path); ; directory = dirname(directory)) {
+    try { return join(await realpath(directory), ...missing); }
+    catch (error) {
+      if (!isMissing(error) || dirname(directory) === directory) throw error;
+      missing.unshift(basename(directory));
+    }
+  }
 }
 
 // A scanner can hold a staged file briefly on Windows. Node's own rm retries repeat at every directory level, so bound the wait to 3 s here.

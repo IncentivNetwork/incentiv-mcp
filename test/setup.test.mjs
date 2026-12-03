@@ -186,7 +186,7 @@ test("automatic Codex setup verifies its staged launch and always removes the pr
     ...endpointCanaries, incentiv_rpc_url: endpointCanaries.INCENTIV_RPC_URL, codex_home: root,
     INCENTIV_NETWORK_CONFIG: join(root, "unforwarded-network.json"),
   };
-  const keys = ["CODEX_HOME", "PATH", "TMPDIR", "INCENTIV_TEST_CODEX_CASE", ...Object.keys(inputEnv)];
+  const keys = ["CODEX_HOME", "HOME", "PATH", "TMPDIR", "INCENTIV_TEST_CODEX_CASE", ...Object.keys(inputEnv)];
   const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
   t.after(() => {
     for (const [key, value] of Object.entries(previous)) {
@@ -209,12 +209,12 @@ const fs = require("node:fs");
 const path = require("node:path");
 const args = process.argv.slice(2);
 const root = ${JSON.stringify(root)};
-const home = process.env.CODEX_HOME;
+const home = process.env.CODEX_HOME || path.join(require("node:os").homedir(), ".codex");
 const scenario = process.env.INCENTIV_TEST_CODEX_CASE;
 const excluded = new Set(${JSON.stringify([...Object.keys(endpointCanaries), "INCENTIV_NETWORK_CONFIG"])});
 if (Object.keys(process.env).some(key => excluded.has(key.toUpperCase()))) process.exit(2);
 fs.appendFileSync(${JSON.stringify(argv)}, JSON.stringify(args) + "\\n");
-if (fs.realpathSync(home) === root) {
+if (!home.startsWith(path.join(root, "incentiv-codex-"))) {
   if (args[1] !== "list") process.exit(3);
   console.log("[]");
 } else {
@@ -232,7 +232,7 @@ if (fs.realpathSync(home) === root) {
     if (fs.existsSync(file)) fs.chmodSync(file, 0o644);
   } else if (args[1] === "list") {
     if ((fs.statSync(file).mode & 0o777) !== 0o600) process.exit(8);
-    if (fs.readFileSync(file, "utf8") !== (scenario === "fresh" ? ${JSON.stringify(freshExpected)} : ${JSON.stringify(expected)})) {
+    if (fs.readFileSync(file, "utf8") !== (scenario.startsWith("fresh") ? ${JSON.stringify(freshExpected)} : ${JSON.stringify(expected)})) {
       console.error("UNRELATED_SECRET_CANARY");
       process.exit(6);
     }
@@ -245,20 +245,23 @@ if (fs.realpathSync(home) === root) {
 `);
   await chmod(executable, 0o700);
 
-  const scenarios = ["duplicate", "no-write", "wrong-env", "wrong-launch", "success", "linked", "fresh", "fresh-no-write"];
+  const scenarios = ["duplicate", "no-write", "wrong-env", "wrong-launch", "success", "linked", "fresh", "fresh-no-write", "fresh-linked"];
   // Root ignores directory permissions, so only another user can keep a staged copy this way.
   if (process.getuid?.() !== 0) scenarios.push("kept-copy");
   for (const scenario of scenarios) {
     process.env.INCENTIV_TEST_CODEX_CASE = scenario;
-    process.env.CODEX_HOME = scenario === "linked" ? linkedHome : root;
+    // Without CODEX_HOME, Codex uses .codex in the home directory, which a first run may not have yet.
+    if (scenario === "fresh-linked") { delete process.env.CODEX_HOME; process.env.HOME = linkedHome; }
+    else process.env.CODEX_HOME = scenario === "linked" ? linkedHome : root;
+    const target = scenario === "fresh-linked" ? join(root, ".codex", "config.toml") : config;
     // A first-time setup starts without config.toml.
     const fresh = scenario.startsWith("fresh");
     if (fresh) await rm(config, { force: true }); else await writeFile(config, original);
     await writeFile(argv, "");
-    const messages = [], success = ["success", "linked", "kept-copy", "fresh"].includes(scenario);
+    const messages = [], success = ["success", "linked", "kept-copy", "fresh", "fresh-linked"].includes(scenario);
     assert.equal(await connectClient("codex", "fresh", connection, async () => "y", message => messages.push(message)), success, scenario);
     assert.deepEqual((await readFile(argv, "utf8")).trim().split("\n").map(line => JSON.parse(line)), scenario === "fresh-no-write" ? [list, add] : [list, add, list], scenario);
-    const saved = await readFile(config, "utf8").catch(() => undefined);
+    const saved = await readFile(target, "utf8").catch(() => undefined);
     assert.equal(saved, success ? (fresh ? freshExpected : expected) : (fresh ? undefined : original), scenario);
     if (scenario === "kept-copy") {
       const kept = (await readdir(root)).filter(file => file.startsWith("incentiv-codex-"));
@@ -273,6 +276,7 @@ if (fs.realpathSync(home) === root) {
     assert.equal(backups.length, success && !fresh ? 1 : 0, scenario);
     if (success && !fresh) assert.equal(await readFile(join(root, backups[0]), "utf8"), original);
     for (const backup of backups) await rm(join(root, backup));
+    await rm(join(root, ".codex"), { recursive: true, force: true });
     const output = messages.join("\n");
     for (const value of [...Object.values(endpointCanaries), "UNRELATED_SECRET_CANARY"]) assert.ok(!output.includes(value), scenario);
     if (!success) assert.match(output, /Manual connection/, scenario);
