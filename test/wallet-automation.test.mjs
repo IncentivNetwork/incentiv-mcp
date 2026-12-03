@@ -117,12 +117,13 @@ test("expiry caps approvals and blocks an approved transfer while it is being pr
   assert.equal((await f.service.operation(id)).next_action, "Have the user renew the local wallet policy with incentiv-mcp setup, then retry with the same request ID.");
 
   f.chain.simulate = async () => {};
-  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt: now + 60_000 } }));
-  // The renewed policy may find other reasons, so the request is reviewed again before it can be approved.
+  const tighter = { native: { ...limits.tokens.native, perTransaction: "500" } };
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, tokens: tighter, expiresAt: now + 60_000 } }));
+  // The renewed policy also caps the amount, so approving the reasons found before expiry would hide that violation.
   await assert.rejects(f.service.approve(id, password, digest(interrupted)), { code: "validation_failed" });
   assert.equal((await f.service.send("transfer", request)).status, "approval_required");
   const [renewed] = (await f.service.review(id)).records;
-  assert.deepEqual(renewed.reasons, ["recipient_not_allowed"]);
+  assert.deepEqual(renewed.reasons, ["per_transaction_limit", "recipient_not_allowed"]);
   await f.service.approve(id, password, digest(renewed));
   assert.equal((await f.service.send("transfer", request)).status, "submitted");
   assert.equal(f.submissions.length, 1);
