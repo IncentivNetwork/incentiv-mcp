@@ -109,7 +109,7 @@ export function renderMarkdown(cfg: Config, tools: ToolDoc[]): string {
     `Configure policy once in your own terminal. Permitted transfers and swaps then execute automatically within those limits. New and restored wallets start disabled. \`wallet disable\` stops new signing and rebroadcast.`,
     `Wallet sends require a stable request UUID. They enforce policy, validate locally, journal before submission, and retry identical signed bytes. Never ask the user for passwords in chat; the administration passphrase never enters MCP.`,
     ``,
-    `Chain tools that do not hold keys work the same way: a \`build_*\` tool returns a complete unsigned operation and \`sign_hash\`, which an external signer may sign before a \`broadcast_*\` tool relays it.`,
+    `For a smart-account build, sign \`sign_hash\` as an EIP-191 personal message with the owner key and relay it with \`broadcast_user_operation\`. Sign plain transactions with the source-chain EOA key and relay them with \`broadcast_transaction\`.`,
     ``,
     `Accounts deploy on first use: an Incentiv smart account address exists and can receive funds before it is deployed. Pass \`owner\` to a build tool and the operation creates the account as it runs. Signing is by an ordinary EOA key; passkeys are not used.`,
     ``,
@@ -117,6 +117,7 @@ export function renderMarkdown(cfg: Config, tools: ToolDoc[]): string {
       `## Bridge`,
       ``,
       `Tokens: ${bridgeTokens.join(", ")}. Chains: ${Object.values(REMOTE_CHAINS).map((c) => c.name).join(", ")}.`,
+      `Call \`get_bridge_routes\` for offline route information and set \`include_gas: true\` for live fees. Send the inbound steps in order on the source chain and wait for each confirmation. Ethereum USDT may require an allowance reset, then approval, then the transfer.`,
       `Bridging in costs a small amount of source-chain gas. Bridging out attaches the interchain fee as value in ${cfg.identity.nativeSymbol}, which a paymaster cannot sponsor — the account must hold it.`,
     ] : [`Bridge capability is disabled in this network configuration.`]),
     ``,
@@ -223,7 +224,7 @@ ${cfg.manifest.bridge.enabled ? `<section>
     </div></div>
     <div class="si"><div class="n">2</div><div>
       <h3>Bridge funds to that address <span class="tag">server</span></h3>
-      <p><span class="tool">build_bridge_transfer</span> constructs the source-chain transactions — an approval where the route escrows collateral, then the transfer. The destination is the address from step 1, even though nothing is deployed there yet.</p>
+      <p><span class="tool">build_bridge_transfer</span> constructs the source-chain transactions — an allowance reset for Ethereum USDT when required, an approval where the route escrows collateral, then the transfer. Wait for each confirmation before submitting the next step. The destination is the address from step 1, even though nothing is deployed there yet.</p>
     </div></div>
     <div class="si you"><div class="n">3</div><div>
       <h3>Sign and send on the source chain <span class="tag">you</span></h3>
@@ -311,7 +312,7 @@ ${cfg.manifest.bridge.enabled ? `<section>
 ${cfg.manifest.bridge.enabled ? `<section>
   <p class="kicker">Bridge</p>
   <h2>What moves, and where</h2>
-  <p class="intro">The official Incentiv Bridge, over Hyperlane warp routes, connecting ${esc(chainNames.join(", "))}. Interchain fees are quoted live by <code>get_bridge_routes</code>.</p>
+  <p class="intro">The official Incentiv Bridge, over Hyperlane warp routes, connecting ${esc(chainNames.join(", "))}. Use <code>get_bridge_routes</code> with <code>include_gas: true</code> for live interchain fees.</p>
   <div class="tscroll"><table>
     <thead><tr><th>Token</th><th>Chains</th><th class="mono">Approval to bridge in?</th><th>Notes</th></tr></thead>
     <tbody>${routeRows}

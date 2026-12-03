@@ -1,11 +1,13 @@
 import { z } from "zod";
 import { publicErrorMessage, publicServiceUrl } from "./public-output.js";
 import { WormholeScreening, type WormholeReport } from "./wormhole-screening.js";
-import { networkStatusFields, verifyNetwork } from "./network.js";
+import { NetworkError, networkStatusFields, verifyNetwork } from "./network.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
+  createPublicClient,
   encodeFunctionData,
   formatUnits,
+  http,
   isAddress,
   getAddress,
   parseUnits,
@@ -14,6 +16,7 @@ import {
 } from "viem";
 import type { Ctx, TokenInfo } from "./context.js";
 import { NATIVE } from "./context.js";
+import { isTransportFailure } from "./agent-registry.js";
 import {
   bulkBalanceReaderAbi,
   erc20Abi,
@@ -36,6 +39,7 @@ import {
 import { buildSwapCalls, planRoute, quoteRoute, DEFAULT_FEE_TIER } from "./swap.js";
 import { buildUnsignedTx, broadcastRawTx } from "./eoa.js";
 import {
+  assertBridgeChainNames,
   getBridgeConfig,
   findRoute,
   remoteClient,
@@ -210,6 +214,7 @@ export interface ToolDoc {
 /** Register the keyless public tool surface and return its documentation catalog. */
 export function registerPublicTools(server: McpServer, ctx: Ctx, screening = WormholeScreening.load()): ToolDoc[] {
   const cfg = ctx.config;
+  assertBridgeChainNames(cfg);
   const { routes: ROUTES, remoteChains: REMOTE_CHAINS, domain: INCENTIV_DOMAIN, note: NON_EVM_NOTE } = getBridgeConfig(cfg);
   const catalog: ToolDoc[] = [];
 
@@ -262,16 +267,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       })),
       readOnly: (config.annotations as { readOnlyHint?: boolean } | undefined)?.readOnlyHint === true,
     });
-    const guarded = async (args: Record<string, unknown>, extra: unknown) => {
-      // Local startup/custody does not depend on unrelated remote RPCs. Every
-      // bridge tool and remote broadcast must verify those pins before use.
-      if (name.includes("bridge") || (name === "broadcast_transaction" && String(args.chain ?? "incentiv").trim().toLowerCase() !== "incentiv")) {
-        try { await verifyNetwork(cfg); }
-        catch (error) { return err(publicErrorMessage(error)); }
-      }
-      return (handler as (args: unknown, extra: unknown) => Promise<ToolResult>)(args, extra);
-    };
-    return passthrough(name as never, config as never, guarded as never);
+    return passthrough(name as never, config as never, handler as never);
   }) as typeof server.registerTool;
   server = new Proxy(server, {
     get: (t, prop, r) => (prop === "registerTool" ? record : Reflect.get(t, prop, r)),
@@ -594,7 +590,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     {
       title: "Get gas payment options",
       description:
-        "Which tokens can pay gas via the Unified Token Paymaster (Incentiv lets you pay gas in any supported token), with estimated cost per token for a typical transfer. Pass an account address to also show that account's balance and sufficiency per token.",
+        "Estimate gas payment costs for a typical transfer in native CENT, configured tokens, and a bounded sample of other tokens. Pass an account address to also show its balance and sufficiency per token.",
       inputSchema: {
         address: z.string().optional().describe("Account address (0x...) to show balances/sufficiency for"),
       },
@@ -602,40 +598,74 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     },
     wrap(async (args: { address?: string }) => {
       const account = args.address ? ctx.resolveAccount(args.address) : undefined;
-      const [pmCfg, fees, known] = await Promise.all([getPaymasterConfig(ctx), getFees(ctx), ctx.knownTokens()]);
-      // Representative gas for a sponsored token transfer.
+      const maxAdditionalTokens = 24;
+      const configuredTokens = Object.values(cfg.manifest.canonicalTokens).map(pin => pin.address);
       const sample = { callGasLimit: 350_000n, verificationGasLimit: 400_000n, preVerificationGas: 60_000n };
-      const requiredUsdc = await requiredPaymentUsdc(ctx, pmCfg, sample);
-      const options: Record<string, unknown>[] = [
-        {
+      const [pricing, fees, discovery] = await Promise.all([
+        getPaymasterConfig(ctx).then(async pmCfg => ({ pmCfg, requiredUsdc: await requiredPaymentUsdc(ctx, pmCfg, sample) }))
+          .catch(error => { if (!isTransportFailure(error)) throw error; return undefined; }),
+        getFees(ctx).catch(error => { if (!isTransportFailure(error)) throw error; return undefined; }),
+        // Allow space for samples that duplicate the canonical tokens, WCENT or the paymaster's USDC.
+        ctx.indexer.sampleAssetAddresses(maxAdditionalTokens + configuredTokens.length + 2).catch(() => undefined),
+      ]);
+      const addresses = new Map<string, Address>();
+      for (const address of [
+        pricing?.pmCfg.usdcToken, cfg.manifest.contracts.wcent.address,
+        ...configuredTokens,
+      ]) {
+        if (typeof address === "string" && isAddress(address) && !/^0x0{40}$/i.test(address)) addresses.set(address.toLowerCase(), getAddress(address));
+      }
+      const additional = discovery?.addresses.filter(address => !addresses.has(address.toLowerCase())) ?? [];
+      for (const address of additional.slice(0, maxAdditionalTokens)) addresses.set(address.toLowerCase(), getAddress(address));
+      const readBalance = (token: TokenInfo) => account ? tokenBalance(ctx, token, account).catch(() => undefined) : undefined;
+      const options: Record<string, unknown>[] = [];
+      if (fees) {
+        const cost = (sample.callGasLimit + sample.verificationGasLimit + sample.preVerificationGas) * fees.maxFeePerGas;
+        const balance = await readBalance(ctx.nativeToken());
+        options.push({
           token: cfg.identity.nativeSymbol,
           method: "native (no paymaster)",
-          estimated_cost: `${formatUnits((sample.callGasLimit + sample.verificationGasLimit + sample.preVerificationGas) * fees.maxFeePerGas, 18)} ${cfg.identity.nativeSymbol} (max)`,
-          balance: account ? formatUnits(await ctx.client.getBalance({ address: account }), 18) : undefined,
-        },
-      ];
-      for (const listed of known) {
-        if (listed.address === NATIVE || listed.address.toLowerCase() === cfg.manifest.contracts.wcent.address.toLowerCase()) continue;
-        try {
-          const t = await ctx.resolveToken(listed.address);
-          const amount = await computeGasTokenAmount(ctx, pmCfg, t, requiredUsdc);
-          const balance = account ? await tokenBalance(ctx, t, account) : undefined;
-          const report = screening.report();
-          options.push(report.output({
-            token: displaySymbol(t, report, "token"),
-            address: t.address,
-            method: "Unified Token Paymaster",
-            estimated_cost: `${formatUnits(amount, t.decimals)} ${displaySymbol(t, report, "estimated_cost")}`,
-            balance: balance !== undefined ? formatUnits(balance, t.decimals) : undefined,
-            sufficient: balance !== undefined ? balance >= amount : undefined,
-          }));
-        } catch {
-          // Not on the paymaster's allowlist, or no WCENT pool, so this token cannot pay gas.
+          estimated_cost: `${formatUnits(cost, 18)} ${cfg.identity.nativeSymbol} (max)`,
+          balance: balance !== undefined ? formatUnits(balance, 18) : undefined,
+          balance_available: account ? balance !== undefined : undefined,
+          sufficient: balance !== undefined ? balance >= cost : undefined,
+        });
+      }
+      const temporarilyUnavailable: Address[] = [];
+      const candidates = [...addresses.values()];
+      for (let start = 0; pricing && start < candidates.length; start += 4) {
+        const batch = await Promise.all(candidates.slice(start, start + 4).map(async address => {
+          try {
+            const t = await ctx.resolveToken(address, { loadExplorer: false });
+            const amount = await computeGasTokenAmount(ctx, pricing.pmCfg, t, pricing.requiredUsdc);
+            const balance = await readBalance(t);
+            const report = screening.report();
+            return { option: report.output({
+              token: displaySymbol(t, report, "token"),
+              address: t.address,
+              method: "Unified Token Paymaster",
+              estimated_cost: `${formatUnits(amount, t.decimals)} ${displaySymbol(t, report, "estimated_cost")}`,
+              balance: balance !== undefined ? formatUnits(balance, t.decimals) : undefined,
+              balance_available: account ? balance !== undefined : undefined,
+              sufficient: balance !== undefined ? balance >= amount : undefined,
+            }) };
+          } catch (error) {
+            return isTransportFailure(error) ? { unavailable: address } : {};
+          }
+        }));
+        for (const result of batch) {
+          if (result.option) options.push(result.option);
+          if (result.unavailable) temporarilyUnavailable.push(result.unavailable);
         }
       }
       return ok({
         account,
-        note: "Estimates assume a typical single-transfer user operation. Pass gas_token to send_transfer, send_swap or link_agent to use one.",
+        discovery_available: discovery !== undefined,
+        discovery_truncated: discovery === undefined ? undefined : discovery.truncated || additional.length > maxAdditionalTokens,
+        native_pricing_available: fees !== undefined,
+        token_pricing_available: pricing !== undefined,
+        temporarily_unavailable: temporarilyUnavailable,
+        note: "Estimates assume a typical single-transfer user operation. Explorer discovery samples one page. A missing token may be outside the sample. Pass gas_token to send_transfer, send_swap or link_agent to use one.",
         options,
       });
     }),
@@ -1057,39 +1087,49 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     {
       title: "List Incentiv Bridge routes",
       description:
-        "Which tokens the official Incentiv Bridge (Hyperlane warp routes) moves, between which chains, and the current interchain gas cost each way. Use this before build_bridge_transfer.",
+        "Which tokens the official Incentiv Bridge (Hyperlane warp routes) moves, between which chains, with optional live interchain gas quotes. Use this before build_bridge_transfer.",
       inputSchema: {
         token: z.string().optional().describe("Filter by token symbol, e.g. USDC"),
         chain: z.string().optional().describe("Filter by remote chain, e.g. base"),
+        include_gas: z.boolean().optional().describe("Request live interchain gas quotes (default false)"),
       },
       annotations: { readOnlyHint: true },
     },
-    wrap(async (args: { token?: string; chain?: string }) => {
+    wrap(async (args: { token?: string; chain?: string; include_gas?: boolean }) => {
       let rows = ROUTES;
       const tokenFilter = args.token?.trim().toUpperCase();
       const chainFilter = args.chain?.trim().toLowerCase();
       if (tokenFilter) rows = rows.filter((r) => r.token === tokenFilter);
       if (chainFilter) rows = rows.filter((r) => r.chain === chainFilter);
 
+      const quoteChains = args.include_gas && rows.length
+        ? ["incentiv", ...new Set(rows.filter(route => !route.inboundNote).map(route => route.chain))] : [];
+      const deadline = quoteChains.length ? AbortSignal.timeout(8_000) : undefined;
+      const checks = new Map(quoteChains.map(chain => [chain, (async () => {
+        const local = chain === "incentiv";
+        try {
+          await verifyNetwork(cfg, undefined, local ? "local" : { remoteChain: chain, includeLocal: false }, deadline);
+          const url = local ? cfg.endpoints.rpcUrls[0] : cfg.endpoints.remoteChains[chain].rpcUrls[0];
+          return { client: createPublicClient({ transport: http(url, { fetchOptions: { redirect: "error", signal: deadline }, retryCount: 0 }) }) };
+        } catch (error) {
+          return error instanceof NetworkError && error.pinMismatch ? { mismatch: { chain, reason: error.message } } : {};
+        }
+      })()]));
+      const quote = async (chain: string, router: Address, domain: number, symbol: string) => {
+        const client = (await checks.get(chain))?.client;
+        if (client && !deadline?.aborted) try {
+          const value = await client.readContract({ address: router, abi: warpAbi, functionName: "quoteGasPayment", args: [domain] });
+          return `${formatUnits(value, 18)} ${symbol}`;
+        } catch { /* This direction's live quote is unavailable. */ }
+        return "unavailable";
+      };
       const routes = await Promise.all(
         rows.map(async (r) => {
           const chain = REMOTE_CHAINS[r.chain];
-          let intoIncentiv: string | undefined;
-          let outOfIncentiv: string | undefined;
-          if (!r.inboundNote) {
-            try {
-              const q = await remoteClient(cfg, r.chain).readContract({
-                address: r.remoteRouter, abi: warpAbi, functionName: "quoteGasPayment", args: [INCENTIV_DOMAIN],
-              });
-              intoIncentiv = `${formatUnits(q, 18)} ${chain.nativeSymbol}`;
-            } catch { intoIncentiv = "unavailable"; }
-          }
-          try {
-            const q = await ctx.client.readContract({
-              address: r.localRouter, abi: warpAbi, functionName: "quoteGasPayment", args: [chain.domain],
-            });
-            outOfIncentiv = `${formatUnits(q, 18)} ${cfg.identity.nativeSymbol}`;
-          } catch { outOfIncentiv = "unavailable"; }
+          const [intoIncentiv, outOfIncentiv] = await Promise.all([
+            args.include_gas && !r.inboundNote ? quote(r.chain, r.remoteRouter, INCENTIV_DOMAIN, chain.nativeSymbol) : undefined,
+            args.include_gas ? quote("incentiv", r.localRouter, chain.domain, cfg.identity.nativeSymbol) : undefined,
+          ]);
 
           return {
             token: r.token,
@@ -1105,9 +1145,11 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           };
         }),
       );
+      const unverified = (await Promise.all(checks.values())).flatMap(result => result.mismatch ? [result.mismatch] : []);
       return ok({
         bridge: "Incentiv Bridge (Hyperlane warp routes)",
         routes,
+        network_unverified: unverified.length ? unverified : undefined,
         note: NON_EVM_NOTE,
         how: "build_bridge_transfer constructs the unsigned transaction(s); you sign them and submit with broadcast_transaction (pass the same `chain`).",
       });
@@ -1119,7 +1161,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     {
       title: "Build a bridge transfer (unsigned)",
       description:
-        "Construct the UNSIGNED transaction(s) to move a token across the official Incentiv Bridge. Into Incentiv: returns up to two source-chain transactions (approve, then transferRemote) to sign and broadcast in order. Out of Incentiv: returns one Incentiv transaction. You sign; this build tool never accesses wallet keys.",
+        "Construct the UNSIGNED transaction(s) to move a token across the official Incentiv Bridge. Into Incentiv: returns the source-chain transactions to sign and broadcast in order (optional allowance reset and approval, then transferRemote). Out of Incentiv: returns one Incentiv transaction. You sign; this build tool never accesses wallet keys.",
       inputSchema: {
         token: z.string().describe("Token symbol to bridge, e.g. USDC"),
         from_chain: z.string().describe('Source chain: "incentiv", or a remote chain such as "base", "ethereum", "arbitrum", "optimism"'),
@@ -1142,6 +1184,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const route = findRoute(cfg, args.token, from);
       const raw = parseAmount(args.amount, route.decimals);
       const chain = REMOTE_CHAINS[route.chain];
+      await verifyNetwork(cfg, undefined, { remoteChain: route.chain, includeLocal: true });
 
       const { steps, gasPayment, balance, allowance } = await buildInboundBridge(cfg, route, sender, recipient, raw);
       const warnings: string[] = [];
@@ -1162,7 +1205,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         current_allowance: formatUnits(allowance, route.decimals),
         unsigned_transactions: steps,
         warnings: warnings.length ? warnings : undefined,
-        next_step: `Sign each transaction in order with the ${sender} key on ${chain.name}, submitting each via broadcast_transaction with chain="${route.chain}" before signing the next (the second depends on the first). Then poll get_bridge_status.`,
+        next_step: `Sign each transaction in order with the ${sender} key on ${chain.name}, submitting each via broadcast_transaction with chain="${route.chain}" before signing the next and waiting for its confirmation before proceeding. Then poll get_bridge_status.`,
       });
     }),
   );
@@ -1194,6 +1237,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const route = findRoute(cfg, args.token, args.to_chain);
       const raw = parseAmount(args.amount, route.decimals);
       const chain = REMOTE_CHAINS[route.chain];
+      await verifyNetwork(cfg, undefined, { remoteChain: route.chain, includeLocal: true });
 
       const { to, value, data, gasPayment } = await buildOutboundBridge(ctx, route, recipient, raw);
       const gasToken = args.gas_token ? await ctx.resolveToken(args.gas_token) : undefined;
@@ -1252,6 +1296,8 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     },
     wrap(async (args: { message_id: string; destination: string }) => {
       const dest = args.destination.trim().toLowerCase();
+      if (dest !== "incentiv" && !Object.hasOwn(REMOTE_CHAINS, dest)) return err("Unknown bridge destination");
+      await verifyNetwork(cfg, undefined, dest === "incentiv" ? "local" : { remoteChain: dest, includeLocal: false });
       const r = await checkDelivered(args.message_id as Hex, dest, ctx);
       return ok({
         message_id: args.message_id,
@@ -1279,10 +1325,11 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     },
     wrap(async (args: { signed_transaction: string; chain?: string; wait?: boolean }) => {
       const chainName = (args.chain ?? "incentiv").trim().toLowerCase();
-      const remote = chainName === "incentiv" ? undefined : REMOTE_CHAINS[chainName];
+      const remote = Object.hasOwn(REMOTE_CHAINS, chainName) ? REMOTE_CHAINS[chainName] : undefined;
       if (chainName !== "incentiv" && !remote) {
         return err(`Unknown chain "${args.chain}". Use "incentiv" or one of: ${Object.keys(REMOTE_CHAINS).join(", ")}.`);
       }
+      if (remote) await verifyNetwork(cfg, undefined, { remoteChain: chainName, includeLocal: false });
       const client = remote ? remoteClient(cfg, chainName) : ctx.client;
 
       let hash: Hex;
