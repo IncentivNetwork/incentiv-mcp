@@ -40,7 +40,7 @@ export interface ChainReceipt { success: boolean; actualGasCost: bigint; transac
 /**
  * Fees for a same-nonce replacement of `original`: at least 20% above the highest fees among the operations already
  * signed at that nonce, which bundlers require to replace one in their pool, or the current fees when they are higher.
- * A native replacement can follow a signed token-paid one that the bundler may still hold, so it must outbid both.
+ * A new replacement must outbid the original operation and every signed replacement the bundler may still hold.
  */
 export function replacementFees<T extends { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }>(fees: T, original: OperationRecord): T {
   const signed = [original.operation!, ...signedReplacements(original).map(c => c.operation)].map(userOpFromWire);

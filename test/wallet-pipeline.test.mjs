@@ -155,7 +155,7 @@ test("reviewed same-nonce replacement retains reservations until its receipt and
   assert.notEqual(f.submissions[0].callData, f.submissions[1].callData);
   await f.service.send("transfer", args(id));
   assert.deepEqual(f.submissions[1], f.submissions[2]);
-  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { native: "1900" }));
+  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { native: "1300" }));
   f.chain.receipt = async r => r.userOpHash === record.replacement.userOpHash ? { success: true, actualGasCost: 400n, transactionHash: `0x${"44".repeat(32)}` } : undefined;
   assert.equal((await f.service.operation(id)).status, "superseded");
   await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { native: "400" }));

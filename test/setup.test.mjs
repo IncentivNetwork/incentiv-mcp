@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, readFile, realpath, rm, writeFile, mkdir, readdir } from "node:fs/promises";
+import fsp, { mkdtemp, readFile, realpath, rm, writeFile, mkdir, readdir, chmod, symlink } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { encodeFunctionData, toFunctionSelector } from "viem";
@@ -116,6 +117,8 @@ test("app connection cancellation, repeat runs, malformed files and missing Code
     const connection = connectionFor("default", {}, join(root, "node path"), join(root, "index.js"));
     const messages = [];
     assert.equal(await connectClient("cursor", "default", connection, async () => "n", value => messages.push(value)), false);
+    const manualCursor = JSON.parse(messages.find(message => message.startsWith("{")));
+    assert.deepEqual(manualCursor.mcpServers["incentiv-wallet"], { ...connection, type: "stdio" });
     assert.equal(await readFile(path, "utf8"), original);
     assert.equal(await connectClient("cursor", "default", connection, async () => "y", value => messages.push(value)), true);
     assert.equal(JSON.parse(await readFile(path, "utf8")).mcpServers.other.env.TOKEN, "UNRELATED_SECRET_CANARY");
@@ -129,6 +132,196 @@ test("app connection cancellation, repeat runs, malformed files and missing Code
     assert.ok(messages.some(value => value.includes("[mcp_servers.incentiv-wallet]")));
     assert.ok(!messages.join("\n").includes("UNRELATED_SECRET_CANARY"));
   } finally { for (const key of keys) { if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key]; } }
+});
+
+const endpointCanaries = {
+  INCENTIV_RPC_URL: "https://rpc.example.test/?key=rpc-canary",
+  INCENTIV_BUNDLER_URL: "https://bundler.example.test/?key=bundler-canary",
+  INCENTIV_EXPLORER_API_URL: "https://explorer-api.example.test/?key=api-canary",
+  INCENTIV_EXPLORER_URL: "https://explorer.example.test/?key=explorer-canary",
+  INCENTIV_PORTAL_URL: "https://portal.example.test/?key=portal-canary",
+  INCENTIV_X402_FACILITATOR_URL: "https://facilitator.example.test",
+};
+
+test("manual JSON and Codex TOML replace every endpoint with a placeholder", async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "incentiv-manual-endpoints-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { PATH: path, CODEX_HOME: codexHome } = process.env;
+  t.after(() => {
+    if (path === undefined) delete process.env.PATH; else process.env.PATH = path;
+    if (codexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = codexHome;
+  });
+  process.env.PATH = root;
+  process.env.CODEX_HOME = root;
+  const connection = connectionFor("default", endpointCanaries);
+  const env = Object.fromEntries(Object.keys(endpointCanaries).map(key => [key, `<YOUR_${key}>`]));
+
+  for (const client of ["manual", "codex"]) {
+    const messages = [];
+    assert.equal(await connectClient(client, "default", connection, async () => assert.fail("Unexpected prompt"), message => messages.push(message)), false);
+    const output = messages.join("\n");
+    assert.match(output, /Replace each endpoint placeholder with your URL/);
+    for (const value of Object.values(endpointCanaries)) assert.ok(!output.includes(value));
+    if (client === "manual") {
+      const config = JSON.parse(messages.find(message => message.startsWith("{")));
+      assert.deepEqual(config.mcpServers["incentiv-wallet"], { ...connection, env });
+    } else {
+      const toml = messages.find(message => message.startsWith("[mcp_servers.incentiv-wallet]"));
+      assert.equal(toml, [
+        "[mcp_servers.incentiv-wallet]",
+        `command = ${JSON.stringify(connection.command)}`,
+        `args = ${JSON.stringify(connection.args)}`,
+        "",
+        '[mcp_servers."incentiv-wallet".env]',
+        ...Object.entries(env).map(([key, value]) => `${JSON.stringify(key)} = ${JSON.stringify(value)}`),
+        "",
+      ].join("\n"));
+    }
+  }
+});
+
+test("automatic Codex setup verifies its staged launch and always removes the private copy", { skip: process.platform === "win32" }, async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "incentiv-codex-config-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const inputEnv = {
+    ...endpointCanaries, incentiv_rpc_url: endpointCanaries.INCENTIV_RPC_URL, codex_home: root,
+    INCENTIV_NETWORK_CONFIG: join(root, "unforwarded-network.json"),
+  };
+  const keys = ["CODEX_HOME", "HOME", "PATH", "TMPDIR", "INCENTIV_TEST_CODEX_CASE", ...Object.keys(inputEnv)];
+  const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  });
+  Object.assign(process.env, inputEnv, { CODEX_HOME: root, PATH: root, TMPDIR: root });
+  const argv = join(root, "argv.jsonl"), config = join(root, "config.toml"), executable = join(root, "codex");
+  const linkedHome = join(root, "linked-home"), movingHome = join(root, "moving-home"), otherHome = join(root, "other-home");
+  await symlink(root, linkedHome);
+  const other = '[mcp_servers.other]\ncommand = "other"\n';
+  await mkdir(otherHome);
+  await writeFile(join(otherHome, "config.toml"), other);
+  const original = '[mcp_servers.unrelated]\ncommand = "keep-me"\n[mcp_servers.unrelated.env]\nTOKEN = "UNRELATED_SECRET_CANARY"\n';
+  const connection = connectionFor("fresh", endpointCanaries, join(root, "node path"), join(root, "package path", "index.js"));
+  const name = "incentiv-wallet-fresh";
+  const entry = `\n[mcp_servers.${name}]\ncommand = ${JSON.stringify(connection.command)}\nargs = ${JSON.stringify(connection.args)}\n`;
+  const envTable = `\n[mcp_servers."${name}".env]\n${Object.entries(endpointCanaries).map(([key, value]) => `${JSON.stringify(key)} = ${JSON.stringify(value)}`).join("\n")}\n`;
+  const expected = original + entry + envTable, freshExpected = entry + envTable;
+  const list = ["mcp", "list", "--json"], add = ["mcp", "add", name, "--", connection.command, ...connection.args];
+  await writeFile(executable, `#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const root = ${JSON.stringify(root)};
+const home = process.env.CODEX_HOME || path.join(require("node:os").homedir(), ".codex");
+const scenario = process.env.INCENTIV_TEST_CODEX_CASE;
+const excluded = new Set(${JSON.stringify([...Object.keys(endpointCanaries), "INCENTIV_NETWORK_CONFIG"])});
+if (Object.keys(process.env).some(key => excluded.has(key.toUpperCase()))) process.exit(2);
+fs.appendFileSync(${JSON.stringify(argv)}, JSON.stringify(args) + "\\n");
+if (!home.startsWith(path.join(root, "incentiv-codex-"))) {
+  if (args[1] !== "list") process.exit(3);
+  console.log("[]");
+} else {
+  if (process.env.codex_home || (fs.statSync(home).mode & 0o777) !== 0o700) process.exit(4);
+  const file = path.join(home, "config.toml");
+  if (args[1] === "add") {
+    if (JSON.stringify(args) !== ${JSON.stringify(JSON.stringify(add))}) process.exit(5);
+    if (!scenario.endsWith("no-write")) fs.appendFileSync(file, ${JSON.stringify(entry)});
+    if (scenario === "duplicate") fs.appendFileSync(file, ${JSON.stringify(envTable)});
+    if (scenario === "kept-copy") {
+      fs.mkdirSync(path.join(home, "held"));
+      fs.writeFileSync(path.join(home, "held", "file"), "");
+      fs.chmodSync(path.join(home, "held"), 0o500);
+    }
+    if (fs.existsSync(file)) fs.chmodSync(file, 0o644);
+  } else if (args[1] === "list") {
+    if ((fs.statSync(file).mode & 0o777) !== 0o600) process.exit(8);
+    if (fs.readFileSync(file, "utf8") !== (scenario.startsWith("fresh") ? ${JSON.stringify(freshExpected)} : ${JSON.stringify(expected)})) {
+      console.error("UNRELATED_SECRET_CANARY");
+      process.exit(6);
+    }
+    const transport = { type: "stdio", ...${JSON.stringify(connection)} };
+    if (scenario === "wrong-env") delete transport.env.INCENTIV_RPC_URL;
+    if (scenario === "wrong-launch") transport.args = [];
+    console.log(JSON.stringify([{ name: ${JSON.stringify(name)}, enabled: true, transport }]));
+  } else process.exit(7);
+}
+`);
+  await chmod(executable, 0o700);
+
+  // Count removals of the staged copy. In "busy-copy" a scanner holds it during the first two attempts.
+  const removeFiles = fsp.rm, openFile = fsp.open, removals = [];
+  t.mock.method(fsp, "rm", async (file, options) => {
+    if (String(file).startsWith(join(root, "incentiv-codex-"))) {
+      removals.push(file);
+      if (process.env.INCENTIV_TEST_CODEX_CASE === "busy-copy" && removals.length < 3) throw Object.assign(new Error("resource busy"), { code: "EBUSY" });
+    }
+    return removeFiles(file, options);
+  });
+  // In "moved-late", the link changes target while setup writes the backup.
+  t.mock.method(fsp, "open", async (file, ...rest) => {
+    if (process.env.INCENTIV_TEST_CODEX_CASE === "moved-late" && String(file).endsWith(".bak")) { await rm(movingHome); await symlink(otherHome, movingHome); }
+    return openFile(file, ...rest);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { fsp.rm.mock.restore(); fsp.open.mock.restore(); syncBuiltinESMExports(); });
+
+  const scenarios = ["duplicate", "no-write", "wrong-env", "wrong-launch", "success", "busy-copy", "linked", "moved", "moved-late", "fresh", "fresh-no-write", "fresh-linked"];
+  // Root ignores directory permissions, so only another user can keep a staged copy this way.
+  if (process.getuid?.() !== 0) scenarios.push("kept-copy");
+  for (const scenario of scenarios) {
+    process.env.INCENTIV_TEST_CODEX_CASE = scenario;
+    // HOME stays inside root. Without CODEX_HOME, Codex uses .codex in HOME, which a first run may not have yet.
+    process.env.HOME = scenario === "fresh-linked" ? linkedHome : root;
+    if (scenario === "fresh-linked") delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = scenario === "linked" ? linkedHome : scenario.startsWith("moved") ? movingHome : root;
+    if (scenario.startsWith("moved")) await symlink(root, movingHome);
+    const target = scenario === "fresh-linked" ? join(root, ".codex", "config.toml") : config;
+    // A first-time setup starts without config.toml.
+    const fresh = scenario.startsWith("fresh");
+    if (fresh) await rm(config, { force: true }); else await writeFile(config, original);
+    await writeFile(argv, "");
+    removals.length = 0;
+    const messages = [], success = ["success", "busy-copy", "linked", "kept-copy", "fresh", "fresh-linked"].includes(scenario);
+    // In "moved", the link changes target while setup waits for the answer.
+    const ask = async () => {
+      if (scenario === "moved") { await rm(movingHome); await symlink(otherHome, movingHome); }
+      return "y";
+    };
+    assert.equal(await connectClient("codex", "fresh", connection, ask, message => messages.push(message)), success, scenario);
+    // Only a held file is retried; the read-only directory in "kept-copy" is not.
+    assert.equal(removals.length, scenario === "busy-copy" ? 3 : 1, scenario);
+    assert.deepEqual((await readFile(argv, "utf8")).trim().split("\n").map(line => JSON.parse(line)), scenario === "fresh-no-write" ? [list, add] : [list, add, list], scenario);
+    const saved = await readFile(target, "utf8").catch(() => undefined);
+    assert.equal(saved, success ? (fresh ? freshExpected : expected) : (fresh ? undefined : original), scenario);
+    if (scenario === "kept-copy") {
+      const kept = (await readdir(root)).filter(file => file.startsWith("incentiv-codex-"));
+      assert.equal(kept.length, 1, scenario);
+      assert.ok(messages.some(message => message.includes(`Delete ${join(root, kept[0])}.`)), scenario);
+      await chmod(join(root, kept[0], "home", "held"), 0o700);
+      await rm(join(root, kept[0]), { recursive: true });
+    }
+    const files = await readdir(root);
+    assert.ok(!files.some(file => file.startsWith("incentiv-codex-")), scenario);
+    const backups = files.filter(file => file.endsWith(".bak"));
+    // "moved-late" stops after writing the backup.
+    const backedUp = (success && !fresh) || scenario === "moved-late";
+    assert.equal(backups.length, backedUp ? 1 : 0, scenario);
+    if (backedUp) assert.equal(await readFile(join(root, backups[0]), "utf8"), original);
+    for (const backup of backups) await rm(join(root, backup));
+    await rm(join(root, ".codex"), { recursive: true, force: true });
+    const output = messages.join("\n");
+    for (const value of [...Object.values(endpointCanaries), "UNRELATED_SECRET_CANARY"]) assert.ok(!output.includes(value), scenario);
+    if (!success) assert.match(output, /Manual connection/, scenario);
+    if (scenario !== "kept-copy") assert.ok(!output.includes("could not remove its temporary copy"), scenario);
+    if (scenario === "fresh-no-write") assert.match(output, /Codex did not write the staged app configuration/, scenario);
+    if (scenario.startsWith("moved")) {
+      assert.match(output, /App configuration changed during setup/, scenario);
+      assert.deepEqual(await readdir(otherHome), ["config.toml"], scenario);
+      assert.equal(await readFile(join(otherHome, "config.toml"), "utf8"), other, scenario);
+      await rm(movingHome);
+    }
+  }
 });
 
 test("fresh setup verifies a backup before activation, does not send, and repeat setup preserves the account", async t => {
