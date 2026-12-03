@@ -687,11 +687,11 @@ test("a revert reported as -32603 is not a transport failure", async () => {
   // A lagging node's -32000 is temporary; a -32000 revert without data is the contract's answer.
   for (const message of ["header not found", "missing trie node"]) assert.equal(isTransportFailure(await read(() => { throw Object.assign(new Error(message), { code: -32000 }); })), true, message);
   assert.equal(isTransportFailure(await read(() => { throw Object.assign(new Error("execution reverted"), { code: -32000 }); })), false);
-  // viem sets `status` only for a non-2xx response. A rate limit counts by its code or its status alone.
-  const answer = (code, status, message = "request failed") => () => { throw new RpcRequestError({ url: "https://rpc.example.test", status, body: {}, error: { code, message, data: code === 3 ? "0x08c379a0" : undefined } }); };
-  for (const [code, status, expected] of [[-32007, undefined, true], [429, undefined, true], [-32099, 429, true], [-32099, 500, true], [-32099, 502, true],
-    [-32099, undefined, false], [-32099, 400, false], [-32099, 403, false], [3, 500, false]]) {
-    assert.equal(isTransportFailure(await read(answer(code, status, code === 3 ? "execution reverted" : undefined))), expected, `${code} at HTTP ${status ?? 200}`);
+  // viem sets `status` only for a non-2xx response. A rate limit counts by its code or its status alone, and a revert stays the contract's answer at any status.
+  const answer = (code, status, message) => () => { throw new RpcRequestError({ url: "https://rpc.example.test", status, body: {}, error: { code, message, data: code === 3 ? "0x08c379a0" : undefined } }); };
+  for (const [code, status, expected, message = "request failed"] of [[-32007, undefined, true], [429, undefined, true], [-32099, 429, true], [-32099, 500, true], [-32099, 502, true],
+    [-32099, undefined, false], [-32099, 400, false], [-32099, 403, false], [3, 500, false, "execution reverted"], [-32603, 503, false, "execution reverted"], [-32000, 500, false, "execution reverted"]]) {
+    assert.equal(isTransportFailure(await read(answer(code, status, message))), expected, `${code} ${message} at HTTP ${status ?? 200}`);
   }
 });
 
