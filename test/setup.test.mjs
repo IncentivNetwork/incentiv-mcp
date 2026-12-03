@@ -250,7 +250,7 @@ if (!home.startsWith(path.join(root, "incentiv-codex-"))) {
   await chmod(executable, 0o700);
 
   // Count removals of the staged copy. In "busy-copy" a scanner holds it during the first two attempts.
-  const removeFiles = fsp.rm, removals = [];
+  const removeFiles = fsp.rm, openFile = fsp.open, removals = [];
   t.mock.method(fsp, "rm", async (file, options) => {
     if (String(file).startsWith(join(root, "incentiv-codex-"))) {
       removals.push(file);
@@ -258,10 +258,15 @@ if (!home.startsWith(path.join(root, "incentiv-codex-"))) {
     }
     return removeFiles(file, options);
   });
+  // In "moved-late", the link changes target while setup writes the backup.
+  t.mock.method(fsp, "open", async (file, ...rest) => {
+    if (process.env.INCENTIV_TEST_CODEX_CASE === "moved-late" && String(file).endsWith(".bak")) { await rm(movingHome); await symlink(otherHome, movingHome); }
+    return openFile(file, ...rest);
+  });
   syncBuiltinESMExports();
-  t.after(() => { fsp.rm.mock.restore(); syncBuiltinESMExports(); });
+  t.after(() => { fsp.rm.mock.restore(); fsp.open.mock.restore(); syncBuiltinESMExports(); });
 
-  const scenarios = ["duplicate", "no-write", "wrong-env", "wrong-launch", "success", "busy-copy", "linked", "moved", "fresh", "fresh-no-write", "fresh-linked"];
+  const scenarios = ["duplicate", "no-write", "wrong-env", "wrong-launch", "success", "busy-copy", "linked", "moved", "moved-late", "fresh", "fresh-no-write", "fresh-linked"];
   // Root ignores directory permissions, so only another user can keep a staged copy this way.
   if (process.getuid?.() !== 0) scenarios.push("kept-copy");
   for (const scenario of scenarios) {
@@ -269,8 +274,8 @@ if (!home.startsWith(path.join(root, "incentiv-codex-"))) {
     // HOME stays inside root. Without CODEX_HOME, Codex uses .codex in HOME, which a first run may not have yet.
     process.env.HOME = scenario === "fresh-linked" ? linkedHome : root;
     if (scenario === "fresh-linked") delete process.env.CODEX_HOME;
-    else process.env.CODEX_HOME = scenario === "linked" ? linkedHome : scenario === "moved" ? movingHome : root;
-    if (scenario === "moved") await symlink(root, movingHome);
+    else process.env.CODEX_HOME = scenario === "linked" ? linkedHome : scenario.startsWith("moved") ? movingHome : root;
+    if (scenario.startsWith("moved")) await symlink(root, movingHome);
     const target = scenario === "fresh-linked" ? join(root, ".codex", "config.toml") : config;
     // A first-time setup starts without config.toml.
     const fresh = scenario.startsWith("fresh");
@@ -299,8 +304,10 @@ if (!home.startsWith(path.join(root, "incentiv-codex-"))) {
     const files = await readdir(root);
     assert.ok(!files.some(file => file.startsWith("incentiv-codex-")), scenario);
     const backups = files.filter(file => file.endsWith(".bak"));
-    assert.equal(backups.length, success && !fresh ? 1 : 0, scenario);
-    if (success && !fresh) assert.equal(await readFile(join(root, backups[0]), "utf8"), original);
+    // "moved-late" stops after writing the backup.
+    const backedUp = (success && !fresh) || scenario === "moved-late";
+    assert.equal(backups.length, backedUp ? 1 : 0, scenario);
+    if (backedUp) assert.equal(await readFile(join(root, backups[0]), "utf8"), original);
     for (const backup of backups) await rm(join(root, backup));
     await rm(join(root, ".codex"), { recursive: true, force: true });
     const output = messages.join("\n");
@@ -308,7 +315,7 @@ if (!home.startsWith(path.join(root, "incentiv-codex-"))) {
     if (!success) assert.match(output, /Manual connection/, scenario);
     if (scenario !== "kept-copy") assert.ok(!output.includes("could not remove its temporary copy"), scenario);
     if (scenario === "fresh-no-write") assert.match(output, /Codex did not write the staged app configuration/, scenario);
-    if (scenario === "moved") {
+    if (scenario.startsWith("moved")) {
       assert.match(output, /App configuration changed during setup/, scenario);
       assert.deepEqual(await readdir(otherHome), ["config.toml"], scenario);
       assert.equal(await readFile(join(otherHome, "config.toml"), "utf8"), other, scenario);

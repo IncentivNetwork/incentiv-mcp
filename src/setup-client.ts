@@ -62,7 +62,7 @@ async function readConfig(path: string): Promise<string | undefined> {
   } catch (error) { if (isMissing(error)) return undefined; throw error; }
 }
 
-export async function saveClientConfig(path: string, before: string | undefined, content: string): Promise<string | undefined> {
+export async function saveClientConfig(path: string, before: string | undefined, content: string, resolvedFrom?: string): Promise<string | undefined> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const actual = await realpath(dirname(path));
   const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
@@ -73,7 +73,10 @@ export async function saveClientConfig(path: string, before: string | undefined,
   const temporary = `${path}.incentiv-${randomUUID()}.tmp`;
   await writeNew(temporary, content);
   try {
-    if (await readConfig(path) !== before) throw new WalletError("validation_failed", "App configuration changed during setup. Original file preserved.");
+    // The backup and temporary file take time to write. Check again that the file is unchanged and that a linked path still leads here.
+    if (await readConfig(path) !== before || (resolvedFrom !== undefined && normalize(await resolvedConfigPath(resolvedFrom)) !== normalize(path))) {
+      throw new WalletError("validation_failed", "App configuration changed during setup. Original file preserved.");
+    }
     await rename(temporary, path);
   } finally { await unlink(temporary).catch(() => {}); }
   return backup;
@@ -120,7 +123,7 @@ function sameCodexConnection(server: CodexServer | undefined, connection: Connec
     && canonicalJson(server.transport?.env ?? {}) === canonicalJson(connection.env);
 }
 
-// Codex follows a linked home when it starts, so resolve the link only when saving. saveClientConfig then checks the file it reaches against the one setup read.
+// Codex follows a linked home when it starts, so resolve the link only when saving. saveClientConfig then checks the file it reaches against the one setup read, and the link again before its rename.
 async function resolvedConfigPath(path: string): Promise<string> {
   // The first run may come before Codex creates its directory; resolve the nearest existing parent then.
   const missing = [basename(path)];
@@ -166,7 +169,7 @@ async function saveCodexConnection(path: string, before: string | undefined, nam
     if (!sameCodexConnection(parsed, connection)) {
       throw new WalletError("validation_failed", "Codex did not load the expected staged connection. Original configuration preserved.");
     }
-    return await saveClientConfig(await resolvedConfigPath(path), before, content);
+    return await saveClientConfig(await resolvedConfigPath(path), before, content, path);
   } finally {
     if (!await removeStaging(staging)) tell(`Setup could not remove its temporary copy of the Codex configuration. Delete ${staging}.`);
   }
