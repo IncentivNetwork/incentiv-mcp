@@ -224,8 +224,8 @@ export async function bundlerRpc(ctx: Ctx, method: string, params: unknown[], si
     const revert = bundlerRejection(code, error.message, "data" in error ? error.data : undefined);
     const message = `Bundler error ${code}: ${error.message}${data}`;
     if (sending) {
-      // Generic server errors (including "already known") can follow successful submission.
-      if (!BUNDLER_REJECTION_CODES.includes(code) && code !== -32602 && !revert) {
+      // Rundler returns "already known" as invalid params (-32602) even though it has the operation.
+      if (/\balready known\b/i.test(error.message) || (!BUNDLER_REJECTION_CODES.includes(code) && code !== -32602 && !revert)) {
         throw new BundlerUnavailableError(message);
       }
     } else if (BUNDLER_RETRYABLE_CODES.includes(code) && !revert) {
@@ -247,13 +247,6 @@ export async function estimateUserOpGas(ctx: Ctx, op: UserOp) {
     throw new BundlerUnavailableError("Bundler answer has an invalid or missing gas estimate field");
   };
   return { callGasLimit: gas(fields.callGasLimit), verificationGasLimit: gas(fields.verificationGasLimit ?? fields.verificationGas), preVerificationGas: gas(fields.preVerificationGas) };
-}
-
-function asBigInt(v: unknown): bigint {
-  if (typeof v === "bigint") return v;
-  if (typeof v === "number") return BigInt(v);
-  if (typeof v === "string") return BigInt(v);
-  throw new Error(`Cannot parse gas value: ${String(v)}`);
 }
 
 export interface FeeData {
@@ -599,8 +592,11 @@ export async function broadcastUserOp(ctx: Ctx, op: UserOp): Promise<Hex> {
   return result as Hex;
 }
 
+/** Keep the public broadcast tool's total budget below the MCP SDK's 60-second request timeout. */
+export const USER_OP_BROADCAST_TIMEOUT_MS = 45_000;
+
 /** Use provider data only to locate a bundle. Its outcome comes from the canonical EntryPoint event. */
-export async function waitForUserOp(ctx: Ctx, op: UserOp, userOpHash: Hex, timeoutMs = 90_000) {
+export async function waitForUserOp(ctx: Ctx, op: UserOp, userOpHash: Hex, timeoutMs = USER_OP_BROADCAST_TIMEOUT_MS) {
   if (timeoutMs <= 0) return;
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
