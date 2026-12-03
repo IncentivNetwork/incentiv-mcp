@@ -192,9 +192,5 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): Config
   ] as const) {
     if (environment[name]) e[property] = environment[name];
   }
-  const config = parseConfig(cfg);
-  // "incentiv" names the local chain in every bridge and broadcast tool. Earlier releases accepted it for a remote chain,
-  // so parseConfig still reads such a file as the previous configuration of a capability approval.
-  if (Object.hasOwn(config.manifest.bridge.remoteChains, "incentiv")) throw new Error("A remote bridge chain cannot be named incentiv");
-  return config;
+  return parseConfig(cfg);
 }

@@ -125,13 +125,15 @@ test("partial overrides, incomplete files, stale IDs and inconsistent capabiliti
   bridge.remoteChains.incentiv = bridge.remoteChains.base; delete bridge.remoteChains.base;
   reserved.endpoints.remoteChains.incentiv = reserved.endpoints.remoteChains.base; delete reserved.endpoints.remoteChains.base;
   for (const route of bridge.routes) if (route.remoteChain === "base") route.remoteChain = "incentiv";
-  // A previous configuration may still carry the name; the loaded one may not.
+  // The wallet CLI still loads the name, so a wallet approved under it can migrate; the public tools refuse it.
   assert.equal(parseConfig(identify(reserved)).manifest.manifestId, reserved.manifest.manifestId);
   const directory = mkdtempSync(join(tmpdir(), "incentiv-network-test-"));
   try {
     const file = join(directory, "network.json");
     writeFileSync(file, JSON.stringify(reserved));
-    assert.throws(() => loadConfig({ INCENTIV_NETWORK_CONFIG: file }), /remote bridge chain cannot be named incentiv/);
+    const loaded = loadConfig({ INCENTIV_NETWORK_CONFIG: file });
+    assert.equal(loaded.manifest.manifestId, reserved.manifest.manifestId);
+    assert.throws(() => makeServer(new Ctx(loaded), () => []), /remote bridge chain cannot be named incentiv/);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
