@@ -224,6 +224,11 @@ if (fs.realpathSync(home) === root) {
     if (JSON.stringify(args) !== ${JSON.stringify(JSON.stringify(add))}) process.exit(5);
     if (scenario !== "no-write") fs.appendFileSync(file, ${JSON.stringify(entry)});
     if (scenario === "duplicate") fs.appendFileSync(file, ${JSON.stringify(envTable)});
+    if (scenario === "kept-copy") {
+      fs.mkdirSync(path.join(home, "held"));
+      fs.writeFileSync(path.join(home, "held", "file"), "");
+      fs.chmodSync(path.join(home, "held"), 0o500);
+    }
     fs.chmodSync(file, 0o644);
   } else if (args[1] === "list") {
     if ((fs.statSync(file).mode & 0o777) !== 0o600) process.exit(8);
@@ -240,15 +245,25 @@ if (fs.realpathSync(home) === root) {
 `);
   await chmod(executable, 0o700);
 
-  for (const scenario of ["duplicate", "no-write", "wrong-env", "wrong-launch", "success", "linked"]) {
+  const scenarios = ["duplicate", "no-write", "wrong-env", "wrong-launch", "success", "linked"];
+  // Root ignores directory permissions, so only another user can keep a staged copy this way.
+  if (process.getuid?.() !== 0) scenarios.push("kept-copy");
+  for (const scenario of scenarios) {
     process.env.INCENTIV_TEST_CODEX_CASE = scenario;
     process.env.CODEX_HOME = scenario === "linked" ? linkedHome : root;
     await writeFile(config, original);
     await writeFile(argv, "");
-    const messages = [], success = scenario === "success" || scenario === "linked";
+    const messages = [], success = ["success", "linked", "kept-copy"].includes(scenario);
     assert.equal(await connectClient("codex", "fresh", connection, async () => "y", message => messages.push(message)), success, scenario);
     assert.deepEqual((await readFile(argv, "utf8")).trim().split("\n").map(line => JSON.parse(line)), [list, add, list], scenario);
     assert.equal(await readFile(config, "utf8"), success ? expected : original, scenario);
+    if (scenario === "kept-copy") {
+      const kept = (await readdir(root)).filter(file => file.startsWith("incentiv-codex-"));
+      assert.equal(kept.length, 1, scenario);
+      assert.ok(messages.some(message => message.includes(`Delete ${join(root, kept[0])}.`)), scenario);
+      await chmod(join(root, kept[0], "home", "held"), 0o700);
+      await rm(join(root, kept[0]), { recursive: true });
+    }
     const files = await readdir(root);
     assert.ok(!files.some(file => file.startsWith("incentiv-codex-")), scenario);
     const backups = files.filter(file => file.endsWith(".bak"));

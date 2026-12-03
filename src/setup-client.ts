@@ -126,7 +126,18 @@ async function resolvedConfigPath(path: string): Promise<string> {
   catch (error) { if (isMissing(error)) return path; throw error; }
 }
 
-async function saveCodexConnection(path: string, before: string | undefined, name: string, connection: Connection) {
+// A scanner can hold a staged file briefly on Windows. Node's own rm retries repeat at every directory level, so bound the wait to 3 s here.
+async function removeStaging(staging: string): Promise<boolean> {
+  for (let attempt = 0; ; attempt++) {
+    try { await rm(staging, { recursive: true, force: true }); return true; }
+    catch (error) {
+      if (attempt === 5 || !["EBUSY", "ENOTEMPTY", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
+      await new Promise(resolve => setTimeout(resolve, 200 * (attempt + 1)));
+    }
+  }
+}
+
+async function saveCodexConnection(path: string, before: string | undefined, name: string, connection: Connection, tell: Tell) {
   const staging = await mkdtemp(join(tmpdir(), "incentiv-codex-"));
   try {
     // Codex may replace the copy itself. Its home directory must protect files created by the child, too.
@@ -150,7 +161,7 @@ async function saveCodexConnection(path: string, before: string | undefined, nam
     }
     return await saveClientConfig(path, before, content);
   } finally {
-    await rm(staging, { recursive: true, force: true }).catch(() => {});
+    if (!await removeStaging(staging)) tell(`Setup could not remove its temporary copy of the Codex configuration. Delete ${staging}.`);
   }
 }
 
@@ -185,7 +196,7 @@ export async function connectClient(client: SetupClient, profile: string, connec
         tell("This connection is already configured."); return true;
       }
       if (!await yesNo(ask, tell, existing ? "Replace the existing Incentiv connection? Other servers will be preserved." : "Add this connection to Codex?")) return manual();
-      const backup = await saveCodexConnection(target, before, name, connection);
+      const backup = await saveCodexConnection(target, before, name, connection, tell);
       if (backup) tell(`Protected configuration backup: ${backup}`);
     } else {
       const merged = mergeConnection(before, name, connection, client);
