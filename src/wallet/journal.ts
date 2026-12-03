@@ -69,6 +69,8 @@ const recordSchema = z.strictObject({
   fromBlock: uint.optional(), searchedBlock: uint.optional(), discoveredBlock: uint.optional(), retryLogs: retryLogsSchema.optional(), settledBlock: uint.optional(), settledBlockHash: hash.optional(), delivered: z.boolean().optional(),
   // The settlement is past the reorg margin, so reconciliation no longer rechecks it.
   settlementFinal: z.literal(true).optional(),
+  // A request another signer's operation superseded: that operation's hash, and how far the search for it has got
+  // (own cursors, as for the request's own receipt search, since it looks for a different operation).
   externalUserOpHash: hash.optional(),
   externalSearch: z.strictObject({ searchedBlock: uint.optional(), discoveredBlock: uint.optional(), retryLogs: retryLogsSchema.optional() }).optional(),
   replacement: replacementSchema.optional(),
