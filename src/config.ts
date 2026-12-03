@@ -116,8 +116,6 @@ export function parseConfig(input: unknown): Config {
   if (manifest.bridge.enabled && (!manifest.bridge.mailbox || !manifest.bridge.routes.length)) {
     throw new Error("Enabled bridge requires a mailbox and routes");
   }
-  // "incentiv" names the local chain in every bridge and broadcast tool.
-  if (Object.hasOwn(manifest.bridge.remoteChains, "incentiv")) throw new Error("A remote bridge chain cannot be named incentiv");
   const routeKeys = new Set<string>();
   for (const route of manifest.bridge.routes) {
     const id = `${route.symbol}:${route.remoteChain}`;
@@ -194,5 +192,9 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): Config
   ] as const) {
     if (environment[name]) e[property] = environment[name];
   }
-  return parseConfig(cfg);
+  const config = parseConfig(cfg);
+  // "incentiv" names the local chain in every bridge and broadcast tool. Earlier releases accepted it for a remote chain,
+  // so parseConfig still reads such a file as the previous configuration of a capability approval.
+  if (Object.hasOwn(config.manifest.bridge.remoteChains, "incentiv")) throw new Error("A remote bridge chain cannot be named incentiv");
+  return config;
 }

@@ -9,7 +9,7 @@ The built-in network configuration in `src/mainnet.json` has four parts:
 
 RPC, bundler and explorer API requests reject redirects. Configure the final endpoint URL, including its path.
 
-All objects are validated strictly. Unknown fields, missing pins, inconsistent bridge routes/endpoints, a remote chain named `incentiv`, conflicting hashes for the same contract, unsupported algorithms, and stale IDs are rejected. All core capabilities are required in schema v1; bridge support can be disabled. Disabled bridge configuration is never used for remote reads or broadcasts.
+All objects are validated strictly. Unknown fields, missing pins, inconsistent bridge routes/endpoints, conflicting hashes for the same contract, unsupported algorithms, and stale IDs are rejected. The loaded configuration also may not name a remote chain `incentiv`, because that name selects the local chain in the bridge and broadcast tools. All core capabilities are required in schema v1; bridge support can be disabled. Disabled bridge configuration is never used for remote reads or broadcasts.
 
 ## Custom configuration
 
@@ -42,7 +42,8 @@ To approve changed capabilities, keep the previous complete configuration, set
 both manifests, requires administration authentication and refuses pending signed
 operations or any immutable identity change. Approval preserves the account and
 history and disables policy until reviewed again. Ordinary startup never approves
-a manifest. 
+a manifest. The previous file only authenticates the earlier approval, so it may
+still name a remote chain `incentiv`, which earlier releases accepted.
 ## Account derivation clarification
 
 The verified factory uses:
