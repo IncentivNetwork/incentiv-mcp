@@ -94,6 +94,7 @@ export const journalSchema = z.strictObject({
   approvedManifestIds: z.array(hash).optional(),
   approvedNetworkIds: z.array(hash).optional(),
   implementationUpgrade: z.strictObject({ previousManifestId: hash, manifestId: hash }).optional(),
+  x402Flights: z.array(z.strictObject({ requestId: z.string().uuid(), token: z.string().uuid(), owner: z.string().uuid().optional(), pid: z.number().int().positive(), host: z.string().min(1) })).max(64).optional(),
   sequence: z.number().int().nonnegative(), records: z.array(recordSchema),
   probes: z.array(probeSchema).optional(),
   archived: z.array(archivedSchema).optional(),
@@ -111,7 +112,8 @@ const transitions: Record<OperationRecord["status"], string[]> = {
   // An x402 payment whose nonce lane was used needs receipt reconciliation even if it was recorded as unsent.
   signed: ["submitting", "superseding", "expired", "submission_unknown"],
   // Back to its earlier status only when the last check before the outbound request or broadcast refused it, so it never left.
-  submitting: ["submitted", "submission_unknown", "signed"],
+  // An x402 cancellation can also be reviewed and signed while the seller is responding.
+  submitting: ["submitted", "submission_unknown", "signed", "superseding"],
   submitted: ["confirmed", "reverted", "submission_unknown", "superseding"],
   submission_unknown: ["submitting", "submitted", "confirmed", "reverted", "superseding"],
   superseding: ["confirmed", "reverted", "superseded"],
@@ -120,7 +122,7 @@ const transitions: Record<OperationRecord["status"], string[]> = {
   failed: [], cancelled: [], expired: [], superseded: ["superseding"],
 };
 /** The moves above that only an x402 payment may make. */
-const X402_ONLY_TRANSITIONS = ["signed>expired", "signed>submission_unknown", "confirmed>submitted", "confirmed>superseding", "reverted>submission_unknown", "reverted>superseding", "superseded>superseding"];
+const X402_ONLY_TRANSITIONS = ["signed>expired", "signed>submission_unknown", "submitting>superseding", "confirmed>submitted", "confirmed>superseding", "reverted>submission_unknown", "reverted>superseding", "superseded>superseding"];
 
 /** A review nobody approves is dropped a day after it was first recorded. Retries do not extend this. */
 export const UNSIGNED_RETENTION_MS = 86_400_000;
@@ -172,6 +174,10 @@ export class Journal {
     if (data.walletId !== wallet.walletId || !journalApprovesNetwork(data, wallet.networkIdentity.networkId) || !journalApprovesManifest(data, wallet.approvedCapabilityManifestId)) throw new WalletError("wallet_recovery_required", "Journal identity mismatch");
     const upgrade = data.implementationUpgrade;
     if (upgrade && (data.networkId !== PREVIOUS_ACCOUNT_NETWORK_ID || !data.approvedNetworkIds?.includes(CURRENT_ACCOUNT_NETWORK_ID) || !journalApprovesManifest(data, upgrade.previousManifestId) || !journalApprovesManifest(data, upgrade.manifestId))) throw new WalletError("wallet_recovery_required", "Invalid implementation upgrade history");
+    const flights = data.x402Flights ?? [];
+    if (new Set(flights.map(flight => flight.requestId)).size !== flights.length || new Set(flights.map(flight => flight.token)).size !== flights.length) {
+      throw new WalletError("wallet_recovery_required", "Invalid x402 request ownership");
+    }
     const ids = new Set();
     for (const record of data.records) {
       const manifest = record.manifestId ?? data.manifestId;

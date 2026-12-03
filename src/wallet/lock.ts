@@ -48,7 +48,7 @@ export async function creationLock(root: string, timeoutMs = 10_000) {
       ? "A lock recovery is in progress on this wallet; retry shortly, or inspect recovery evidence if this persists"
       // Not refreshed for a minute, yet its recorded process is alive: a hung owner, or its PID was reused.
       : stale ? "The wallet lock has not been refreshed for over a minute, but the process that took it still appears to run. If no wallet process is running, inspect recovery evidence; nothing was changed"
-      : "Another wallet operation is in progress, such as an x402 payment waiting on its seller. Nothing was changed; retry shortly (reusing a request ID is safe)");
+      : "Another wallet operation is in progress. Nothing was changed; retry shortly (reusing a request ID is safe)");
     await delay(100);
   }
   let failure = false;
