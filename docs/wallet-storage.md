@@ -267,7 +267,9 @@ Previously transmitted signatures can still settle. Status checks and locally
 reviewed same-nonce cancellation remain available. While an approval is valid,
 retrying the same request ID consumes it. After policy renewal, retry a pending
 unsigned request with the same ID to have it evaluated under the renewed policy.
-The journal
+A signed request that was never sent is relayed on retry only if it needed no
+exception approval and the renewed policy permits it; otherwise cancel it with a
+same-nonce replacement. The journal
 keeps every signed request for the wallet's lifetime, except archived x402 payments
 you clear. Transfers and swaps are recorded only once they await review or are
 signed. New review requests are refused while 32 unsigned ones await review or were
