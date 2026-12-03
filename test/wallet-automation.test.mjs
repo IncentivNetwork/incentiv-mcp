@@ -425,3 +425,25 @@ test("the external receipt search accepts only another signer's canonical operat
   assert.equal(found.transactionHash, tx);
   assert.equal(found.blockHash, blockHash);
 });
+
+test("a main-lane settlement reopens when its block changes or the nonce falls back, and only then", async t => {
+  for (const [name, status, change] of [
+    ["the block hash changed", "submission_unknown", v => { v.canonical = `0x${"33".repeat(32)}`; }],
+    ["the nonce fell below the request's", "submission_unknown", v => { v.nonce = 0n; }],
+    ["nothing changed", "confirmed", () => {}],
+  ]) await t.test(name, async t => {
+    const f = await fixture(t), id = randomUUID(), state = f.chain.state;
+    const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
+    const v = { nonce: 1n, canonical: blockHash };
+    f.chain.state = async () => ({ ...await state(), nonce: v.nonce, block: 12n, deployed: true });
+    f.chain.canonicalBlockHash = async () => v.canonical;
+    f.chain.externalReceipt = async () => undefined;
+    await f.service.send("transfer", args(id));
+    v.nonce = 2n;
+    f.setReceipt({ transactionHash, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash });
+    assert.equal((await f.service.operation(id)).status, "confirmed");
+    f.setReceipt(undefined);
+    change(v);
+    assert.equal((await f.service.operation(id)).status, status);
+  });
+});
