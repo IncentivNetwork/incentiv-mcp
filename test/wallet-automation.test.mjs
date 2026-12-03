@@ -272,7 +272,7 @@ test("a main-lane replacement reorg clears the settled hash and restarts the rec
     : undefined;
   const settled = await f.service.operation(replacementHash);
   assert.equal(settled.status, "superseded");
-  if ("settled_replacement_user_op_hash" in settled) assert.equal(settled.settled_replacement_user_op_hash, replacementHash);
+  assert.equal(settled.settled_replacement_user_op_hash, replacementHash);
   await f.store.session(async session => {
     const journal = await Journal.open(session);
     journal.data.records[0].replacement.searchedBlock = "11";
