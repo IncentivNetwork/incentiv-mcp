@@ -120,7 +120,7 @@ function sameCodexConnection(server: CodexServer | undefined, connection: Connec
     && canonicalJson(server.transport?.env ?? {}) === canonicalJson(connection.env);
 }
 
-// Codex follows a linked home directory. Save where it resolves; saveClientConfig checks that directory again before writing.
+// Codex follows a linked home when it starts, so resolve the link only when saving. saveClientConfig then checks the file it reaches against the one setup read.
 async function resolvedConfigPath(path: string): Promise<string> {
   // The first run may come before Codex creates its directory; resolve the nearest existing parent then.
   const missing = [basename(path)];
@@ -166,7 +166,7 @@ async function saveCodexConnection(path: string, before: string | undefined, nam
     if (!sameCodexConnection(parsed, connection)) {
       throw new WalletError("validation_failed", "Codex did not load the expected staged connection. Original configuration preserved.");
     }
-    return await saveClientConfig(path, before, content);
+    return await saveClientConfig(await resolvedConfigPath(path), before, content);
   } finally {
     if (!await removeStaging(staging)) tell(`Setup could not remove its temporary copy of the Codex configuration. Delete ${staging}.`);
   }
@@ -193,8 +193,7 @@ export async function connectClient(client: SetupClient, profile: string, connec
   tell(`App: ${client}; server: ${name}; configuration: ${path}`);
   tell(`Command: ${connection.command}\nArguments: ${JSON.stringify(connection.args)}\nEnvironment keys: ${Object.keys(connection.env).join(", ")}`);
   try {
-    const target = client === "codex" ? await resolvedConfigPath(path) : path;
-    const before = await readConfig(target);
+    const before = await readConfig(path);
     if (client === "codex") {
       const servers = await listCodexServers(connection);
       const existing = servers.find(s => s.name === name) ?? servers.find(s => sameCodexLaunch(s, connection));
@@ -203,7 +202,7 @@ export async function connectClient(client: SetupClient, profile: string, connec
         tell("This connection is already configured."); return true;
       }
       if (!await yesNo(ask, tell, existing ? "Replace the existing Incentiv connection? Other servers will be preserved." : "Add this connection to Codex?")) return manual();
-      const backup = await saveCodexConnection(target, before, name, connection, tell);
+      const backup = await saveCodexConnection(path, before, name, connection, tell);
       if (backup) tell(`Protected configuration backup: ${backup}`);
     } else {
       const merged = mergeConnection(before, name, connection, client);

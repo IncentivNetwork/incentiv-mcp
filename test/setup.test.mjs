@@ -195,8 +195,11 @@ test("automatic Codex setup verifies its staged launch and always removes the pr
   });
   Object.assign(process.env, inputEnv, { CODEX_HOME: root, PATH: root, TMPDIR: root });
   const argv = join(root, "argv.jsonl"), config = join(root, "config.toml"), executable = join(root, "codex");
-  const linkedHome = join(root, "linked-home");
+  const linkedHome = join(root, "linked-home"), movingHome = join(root, "moving-home"), otherHome = join(root, "other-home");
   await symlink(root, linkedHome);
+  const other = '[mcp_servers.other]\ncommand = "other"\n';
+  await mkdir(otherHome);
+  await writeFile(join(otherHome, "config.toml"), other);
   const original = '[mcp_servers.unrelated]\ncommand = "keep-me"\n[mcp_servers.unrelated.env]\nTOKEN = "UNRELATED_SECRET_CANARY"\n';
   const connection = connectionFor("fresh", endpointCanaries, join(root, "node path"), join(root, "package path", "index.js"));
   const name = "incentiv-wallet-fresh";
@@ -245,21 +248,27 @@ if (!home.startsWith(path.join(root, "incentiv-codex-"))) {
 `);
   await chmod(executable, 0o700);
 
-  const scenarios = ["duplicate", "no-write", "wrong-env", "wrong-launch", "success", "linked", "fresh", "fresh-no-write", "fresh-linked"];
+  const scenarios = ["duplicate", "no-write", "wrong-env", "wrong-launch", "success", "linked", "moved", "fresh", "fresh-no-write", "fresh-linked"];
   // Root ignores directory permissions, so only another user can keep a staged copy this way.
   if (process.getuid?.() !== 0) scenarios.push("kept-copy");
   for (const scenario of scenarios) {
     process.env.INCENTIV_TEST_CODEX_CASE = scenario;
     // Without CODEX_HOME, Codex uses .codex in the home directory, which a first run may not have yet.
     if (scenario === "fresh-linked") { delete process.env.CODEX_HOME; process.env.HOME = linkedHome; }
-    else process.env.CODEX_HOME = scenario === "linked" ? linkedHome : root;
+    else process.env.CODEX_HOME = scenario === "linked" ? linkedHome : scenario === "moved" ? movingHome : root;
+    if (scenario === "moved") await symlink(root, movingHome);
     const target = scenario === "fresh-linked" ? join(root, ".codex", "config.toml") : config;
     // A first-time setup starts without config.toml.
     const fresh = scenario.startsWith("fresh");
     if (fresh) await rm(config, { force: true }); else await writeFile(config, original);
     await writeFile(argv, "");
     const messages = [], success = ["success", "linked", "kept-copy", "fresh", "fresh-linked"].includes(scenario);
-    assert.equal(await connectClient("codex", "fresh", connection, async () => "y", message => messages.push(message)), success, scenario);
+    // In "moved", the link changes target while setup waits for the answer.
+    const ask = async () => {
+      if (scenario === "moved") { await rm(movingHome); await symlink(otherHome, movingHome); }
+      return "y";
+    };
+    assert.equal(await connectClient("codex", "fresh", connection, ask, message => messages.push(message)), success, scenario);
     assert.deepEqual((await readFile(argv, "utf8")).trim().split("\n").map(line => JSON.parse(line)), scenario === "fresh-no-write" ? [list, add] : [list, add, list], scenario);
     const saved = await readFile(target, "utf8").catch(() => undefined);
     assert.equal(saved, success ? (fresh ? freshExpected : expected) : (fresh ? undefined : original), scenario);
@@ -281,6 +290,12 @@ if (!home.startsWith(path.join(root, "incentiv-codex-"))) {
     for (const value of [...Object.values(endpointCanaries), "UNRELATED_SECRET_CANARY"]) assert.ok(!output.includes(value), scenario);
     if (!success) assert.match(output, /Manual connection/, scenario);
     if (scenario === "fresh-no-write") assert.match(output, /Codex did not write the staged app configuration/, scenario);
+    if (scenario === "moved") {
+      assert.match(output, /App configuration changed during setup/, scenario);
+      assert.deepEqual(await readdir(otherHome), ["config.toml"], scenario);
+      assert.equal(await readFile(join(otherHome, "config.toml"), "utf8"), other, scenario);
+      await rm(movingHome);
+    }
   }
 });
 
