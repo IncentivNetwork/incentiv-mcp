@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, readFile, realpath, rm, writeFile, mkdir, readdir, chmod, symlink } from "node:fs/promises";
+import fsp, { mkdtemp, readFile, realpath, rm, writeFile, mkdir, readdir, chmod, symlink } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { encodeFunctionData, toFunctionSelector } from "viem";
@@ -248,7 +249,19 @@ if (!home.startsWith(path.join(root, "incentiv-codex-"))) {
 `);
   await chmod(executable, 0o700);
 
-  const scenarios = ["duplicate", "no-write", "wrong-env", "wrong-launch", "success", "linked", "moved", "fresh", "fresh-no-write", "fresh-linked"];
+  // Count removals of the staged copy. In "busy-copy" a scanner holds it during the first two attempts.
+  const removeFiles = fsp.rm, removals = [];
+  t.mock.method(fsp, "rm", async (file, options) => {
+    if (String(file).startsWith(join(root, "incentiv-codex-"))) {
+      removals.push(file);
+      if (process.env.INCENTIV_TEST_CODEX_CASE === "busy-copy" && removals.length < 3) throw Object.assign(new Error("resource busy"), { code: "EBUSY" });
+    }
+    return removeFiles(file, options);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { fsp.rm.mock.restore(); syncBuiltinESMExports(); });
+
+  const scenarios = ["duplicate", "no-write", "wrong-env", "wrong-launch", "success", "busy-copy", "linked", "moved", "fresh", "fresh-no-write", "fresh-linked"];
   // Root ignores directory permissions, so only another user can keep a staged copy this way.
   if (process.getuid?.() !== 0) scenarios.push("kept-copy");
   for (const scenario of scenarios) {
@@ -262,13 +275,16 @@ if (!home.startsWith(path.join(root, "incentiv-codex-"))) {
     const fresh = scenario.startsWith("fresh");
     if (fresh) await rm(config, { force: true }); else await writeFile(config, original);
     await writeFile(argv, "");
-    const messages = [], success = ["success", "linked", "kept-copy", "fresh", "fresh-linked"].includes(scenario);
+    removals.length = 0;
+    const messages = [], success = ["success", "busy-copy", "linked", "kept-copy", "fresh", "fresh-linked"].includes(scenario);
     // In "moved", the link changes target while setup waits for the answer.
     const ask = async () => {
       if (scenario === "moved") { await rm(movingHome); await symlink(otherHome, movingHome); }
       return "y";
     };
     assert.equal(await connectClient("codex", "fresh", connection, ask, message => messages.push(message)), success, scenario);
+    // Only a held file is retried; the read-only directory in "kept-copy" is not.
+    assert.equal(removals.length, scenario === "busy-copy" ? 3 : 1, scenario);
     assert.deepEqual((await readFile(argv, "utf8")).trim().split("\n").map(line => JSON.parse(line)), scenario === "fresh-no-write" ? [list, add] : [list, add, list], scenario);
     const saved = await readFile(target, "utf8").catch(() => undefined);
     assert.equal(saved, success ? (fresh ? freshExpected : expected) : (fresh ? undefined : original), scenario);
@@ -289,6 +305,7 @@ if (!home.startsWith(path.join(root, "incentiv-codex-"))) {
     const output = messages.join("\n");
     for (const value of [...Object.values(endpointCanaries), "UNRELATED_SECRET_CANARY"]) assert.ok(!output.includes(value), scenario);
     if (!success) assert.match(output, /Manual connection/, scenario);
+    if (scenario !== "kept-copy") assert.ok(!output.includes("could not remove its temporary copy"), scenario);
     if (scenario === "fresh-no-write") assert.match(output, /Codex did not write the staged app configuration/, scenario);
     if (scenario === "moved") {
       assert.match(output, /App configuration changed during setup/, scenario);
