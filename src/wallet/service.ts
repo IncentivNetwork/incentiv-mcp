@@ -598,6 +598,9 @@ export class WalletService {
     const { pending } = await authorized;
     const result = await pending;
     if ("error" in result && result.error instanceof WalletError) throw result.error;
+    const postActed = req.method === "POST" ? " The resource may already have acted on the POST. Check before sending it again." : "";
+    // Only a valid x402 challenge shows the resource did not act on a POST; a plain or cut-off 402 does not.
+    const unproven = (error: WalletError) => postActed ? new WalletError(error.code, `${error.detail}.${postActed}`) : error;
     // Use the same fresh policy for seller content and payment eligibility.
     const current = await this.store.session(async s => {
       const policy = s.envelope.policy;
@@ -607,7 +610,10 @@ export class WalletService {
     }).catch((error: unknown) => {
       // Keep a known non-payment HTTP outcome even if the wallet cannot reopen after transmission.
       if ("response" in result && result.response.status === 402 &&
-        error instanceof WalletError && WALLET_DAMAGE_CODES.includes(error.code)) throw error;
+        error instanceof WalletError && WALLET_DAMAGE_CODES.includes(error.code)) {
+        try { parsePaymentRequired(result.response); } catch { throw unproven(error); }
+        throw error;
+      }
       return { limits: undefined, reasons: ["wallet_unavailable"] };
     });
     const origins = current.limits?.x402?.origins;
@@ -616,7 +622,6 @@ export class WalletService {
     const withheld = !listedAtSend || !current.reasons.length ? undefined
       : current.reasons[0] === "wallet_disabled" ? "The answer is withheld because the wallet was disabled before processing it."
       : "The answer is withheld because the wallet could not verify its site policy after the request.";
-    const postActed = req.method === "POST" ? " The resource may already have acted on the POST. Check before sending it again." : "";
     if ("error" in result) {
       const unsent = neverSent(result.error);
       const outcome = unsent ? "The request was not sent" : "The resource did not return a complete response";
@@ -634,11 +639,7 @@ export class WalletService {
     }
     let required: ReturnType<typeof parsePaymentRequired>;
     try { required = parsePaymentRequired(response); }
-    catch (error) {
-      // Only a valid x402 challenge shows the resource did not act on a POST; a plain or cut-off 402 does not.
-      if (error instanceof WalletError && postActed) throw new WalletError(error.code, `${error.detail}.${postActed}`);
-      throw error;
-    }
+    catch (error) { throw error instanceof WalletError ? unproven(error) : error; }
     const usdc = x402Config(this.ctx.config).usdc;
     const violations = (o: PaymentRequirements) => current.limits ? x402QuoteViolations(current.limits, usdc, req.origin, o.payTo, o.amount) : [];
     let accepted: PaymentRequirements | undefined, unsupported: string | undefined;

@@ -3512,8 +3512,9 @@ test("x402 quote assessment preserves recovery errors and treats transient failu
   const recovery = new WalletError("wallet_recovery_required", "Wallet storage could not be authenticated");
   let assessmentFailure = recovery;
   let quoteReceived = false;
+  let answer;
   f.service.http = async req => {
-    const response = await http(req);
+    const response = answer ?? await http(req);
     quoteReceived = true;
     return response;
   };
@@ -3524,6 +3525,14 @@ test("x402 quote assessment preserves recovery errors and treats transient failu
   });
 
   await assert.rejects(f.service.x402Requirements({ url: URL_ }), error => error === recovery);
+  // A valid challenge shows a POST was left alone. A plain 402 does not, so the recovery error carries the warning.
+  const post = { url: URL_, method: "POST", body: "{}" };
+  await assert.rejects(f.service.x402Requirements(post), error => error === recovery);
+  answer = { status: 402, headers: { "content-type": "text/html" }, body: Buffer.from("<html>Payment Required</html>"), truncated: false };
+  await assert.rejects(f.service.x402Requirements(post), error => error.code === "wallet_recovery_required" &&
+    /^Wallet storage could not be authenticated\. The resource may already have acted on the POST/.test(error.detail));
+  await assert.rejects(f.service.x402Requirements({ url: URL_ }), error => error === recovery);
+  answer = undefined;
   assessmentFailure = new WalletError("wallet_locked", "Wallet lock is busy");
   const quote = await f.service.x402Requirements({ url: URL_ });
   assert.deepEqual(quote.policy, { allowed: false, reasons: ["wallet_unavailable"] });
