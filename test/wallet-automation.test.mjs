@@ -375,3 +375,23 @@ test("an external operation keeps only the largest candidate's reservation in th
   assert.equal((await f.service.operation(id)).status, "superseded");
   assert.deepEqual(await used(), { native: "1300" });
 });
+
+test("an unsent signed main-lane request is superseded once an outside operation uses its nonce", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state, userOpHash = `0x${"44".repeat(32)}`;
+  let nonce = 0n, simulations = 0;
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  // The first simulation is the one before signing. The check before broadcast fails, so the request stays signed.
+  f.chain.simulate = async () => { if (++simulations > 1) throw new WalletError("simulation_failed", "The paymaster no longer accepts this operation"); };
+  await assert.rejects(f.service.send("transfer", args(id)), { code: "simulation_failed" });
+  const [saved] = (await f.service.review(id)).records;
+  assert.equal(saved.status, "signed");
+  assert.equal(f.submissions.length, 0);
+
+  entryPointEvent(f, { sender: saved.operation.sender, userOpHash, eventNonce: 0n });
+  nonce = 1n;
+  const result = await f.service.operation(id);
+  assert.equal(result.status, "superseded");
+  assert.equal(result.external_user_op_hash, userOpHash);
+  f.chain.simulate = async () => {};
+  assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
+});
