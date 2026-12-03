@@ -359,7 +359,7 @@ test("public broadcast reports an unexpected or malformed bundler hash even when
   const { ctx } = context();
   const client = await connect(t, ctx, new WormholeScreening({ mode: "on", warn: () => {} }));
   const expected = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);
-  const results = [hash("77"), null, `0X${expected.slice(2)}`];
+  const results = [hash("77"), null, `0X${expected.slice(2)}`, [expected]];
   t.mock.method(globalThis, "fetch", async (url, options) => {
     assert.equal(url, MAINNET.endpoints.bundlerUrl);
     assert.equal(JSON.parse(options.body).method, "eth_sendUserOperation");
