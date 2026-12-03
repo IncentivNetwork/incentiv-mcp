@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, readFile, realpath, rm, writeFile, mkdir, readdir, chmod } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile, mkdir, readdir, chmod, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { encodeFunctionData, toFunctionSelector } from "viem";
@@ -195,6 +195,8 @@ test("automatic Codex setup verifies its staged launch and always removes the pr
   });
   Object.assign(process.env, inputEnv, { CODEX_HOME: root, PATH: root, TMPDIR: root });
   const argv = join(root, "argv.jsonl"), config = join(root, "config.toml"), executable = join(root, "codex");
+  const linkedHome = join(root, "linked-home");
+  await symlink(root, linkedHome);
   const original = '[mcp_servers.unrelated]\ncommand = "keep-me"\n[mcp_servers.unrelated.env]\nTOKEN = "UNRELATED_SECRET_CANARY"\n';
   const connection = connectionFor("fresh", endpointCanaries, join(root, "node path"), join(root, "package path", "index.js"));
   const name = "incentiv-wallet-fresh";
@@ -212,7 +214,7 @@ const scenario = process.env.INCENTIV_TEST_CODEX_CASE;
 const excluded = new Set(${JSON.stringify([...Object.keys(endpointCanaries), "INCENTIV_NETWORK_CONFIG"])});
 if (Object.keys(process.env).some(key => excluded.has(key.toUpperCase()))) process.exit(2);
 fs.appendFileSync(${JSON.stringify(argv)}, JSON.stringify(args) + "\\n");
-if (home === root) {
+if (fs.realpathSync(home) === root) {
   if (args[1] !== "list") process.exit(3);
   console.log("[]");
 } else {
@@ -238,11 +240,12 @@ if (home === root) {
 `);
   await chmod(executable, 0o700);
 
-  for (const scenario of ["duplicate", "no-write", "wrong-env", "wrong-launch", "success"]) {
+  for (const scenario of ["duplicate", "no-write", "wrong-env", "wrong-launch", "success", "linked"]) {
     process.env.INCENTIV_TEST_CODEX_CASE = scenario;
+    process.env.CODEX_HOME = scenario === "linked" ? linkedHome : root;
     await writeFile(config, original);
     await writeFile(argv, "");
-    const messages = [], success = scenario === "success";
+    const messages = [], success = scenario === "success" || scenario === "linked";
     assert.equal(await connectClient("codex", "fresh", connection, async () => "y", message => messages.push(message)), success, scenario);
     assert.deepEqual((await readFile(argv, "utf8")).trim().split("\n").map(line => JSON.parse(line)), [list, add, list], scenario);
     assert.equal(await readFile(config, "utf8"), success ? expected : original, scenario);
@@ -251,6 +254,7 @@ if (home === root) {
     const backups = files.filter(file => file.endsWith(".bak"));
     assert.equal(backups.length, success ? 1 : 0, scenario);
     if (success) assert.equal(await readFile(join(root, backups[0]), "utf8"), original);
+    for (const backup of backups) await rm(join(root, backup));
     const output = messages.join("\n");
     for (const value of [...Object.values(endpointCanaries), "UNRELATED_SECRET_CANARY"]) assert.ok(!output.includes(value), scenario);
     if (!success) assert.match(output, /Manual connection/, scenario);
