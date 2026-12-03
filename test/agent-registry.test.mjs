@@ -301,8 +301,11 @@ test("expiry during a saved registry review leaves the same request retryable af
 
   const simulate = f.chain.simulate;
   f.chain.simulate = async (...args) => { await simulate(...args); clock = expiresAt; };
-  await assert.rejects(f.service.send("link_agent", request), { code: "policy_denied" });
-  assert.equal((await f.service.operation(request.request_id)).status, "approval_required");
+  await assert.rejects(f.service.send("link_agent", request), { code: "policy_expired" });
+  const waiting = await f.service.operation(request.request_id);
+  assert.equal(waiting.status, "approval_required");
+  assert.equal(waiting.last_error, "policy_expired");
+  assert.match(waiting.next_action, /renew the local wallet policy with incentiv-mcp setup, then retry with the same request ID/);
 
   f.chain.simulate = simulate;
   await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...s.envelope.policy.limits, expiresAt: now + 120_000 } }));
@@ -1046,6 +1049,7 @@ test("sign_agent_link withholds a consent if policy expires during signature ver
   assert.equal(result.link_blocked, "policy_expired");
   assert.equal(result.portal_url, undefined);
   assert.equal(result.agent_signed, undefined);
+  assert.match(result.next_action, /Renew it with incentiv-mcp setup in your local terminal\. Do not ask the user to sign in Portal\.$/);
 });
 
 test("sign_agent_link signs nothing for a parent that local policy or the registry refuses", async t => {
@@ -1214,7 +1218,7 @@ test("a policy that expires during the last registry read stops the broadcast", 
   t.after(() => { Date.now = now; });
   // The fourth check is the one at the broadcast boundary; the policy expires while it reads.
   f.chain.verifyRegistry = async () => { if (++checks === 4) offset = 120_000; };
-  await assert.rejects(f.service.send("link_agent", { request_id: id, approval: f.approval }), { code: "policy_denied" });
+  await assert.rejects(f.service.send("link_agent", { request_id: id, approval: f.approval }), { code: "policy_expired" });
   assert.equal(checks, 4); assert.equal(f.submissions.length, 0);
   assert.equal((await f.service.operation(id)).status, "signed");
 });
@@ -1450,7 +1454,7 @@ test("prepare_agent_link refuses an expired local policy before and after readin
   const expiredDuringRead = await f.service.prepareAgentLink();
   assert.equal(expiredDuringRead.link_blocked, "policy_expired");
   assert.equal(expiredDuringRead.portal_url, undefined);
-  assert.match(expiredDuringRead.next_action, /Renew it with incentiv-mcp setup/);
+  assert.match(expiredDuringRead.next_action, /Renew it with incentiv-mcp setup in your local terminal\. Do not ask the user to sign in Portal\.$/);
 
   f.chain.registryStatus = async () => assert.fail("an expired policy needs no registry read");
   assert.deepEqual(await f.service.prepareAgentLink(), expiredDuringRead);

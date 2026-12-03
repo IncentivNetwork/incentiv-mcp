@@ -82,7 +82,12 @@ test("expired policies refuse new transfers and exact approvals", async t => {
   const request = { ...args(pending), to: "0x0000000000000000000000000000000000000003" };
   assert.equal((await f.service.send("transfer", request)).status, "approval_required");
   const [record] = (await f.service.review(pending)).records;
-  now = expiresAt;
+
+  f.chain.simulate = async () => { now = expiresAt; };
+  await assert.rejects(f.service.approve(pending, password, digest(record)), { code: "policy_expired" });
+  assert.deepEqual((await f.service.review(pending)).records, [record]);
+
+  f.chain.simulate = async () => assert.fail("an expired policy refuses approval before simulation");
   await assert.rejects(f.service.approve(pending, password, digest(record)), { code: "policy_expired" });
   await assert.rejects(f.service.send("transfer", args(fresh)), { code: "policy_expired" });
   assert.equal((await f.service.review(fresh)).records.length, 0);
@@ -128,9 +133,56 @@ test("policy renewal lets a pending request seek a fresh review after its capped
   await f.service.send("transfer", request);
   await f.service.approve(id, password, digest((await f.service.review(id)).records[0]));
   now = expiresAt;
+  await assert.rejects(f.service.send("transfer", request), { code: "policy_expired" });
+  assert.equal((await f.service.operation(id)).status, "approval_required");
+
   await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt: now + 60_000 } }));
   assert.equal((await f.service.send("transfer", request)).status, "approval_required");
   assert.equal((await f.service.review(id)).records[0].approval, undefined);
+  assert.equal(f.submissions.length, 0);
+});
+
+test("expiry during signing leaves the saved operation unsigned", async t => {
+  const f = await fixture(t), id = randomUUID();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const expiresAt = now + 60_000;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt } }));
+  const request = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+  await f.service.approve(id, password, digest((await f.service.review(id)).records[0]));
+
+  const signRaw = f.service.signRaw.bind(f.service);
+  f.service.signRaw = async (...input) => {
+    const signature = await signRaw(...input);
+    now = expiresAt;
+    return signature;
+  };
+  await assert.rejects(f.service.send("transfer", request), { code: "policy_expired" });
+  const [record] = (await f.service.review(id)).records;
+  assert.equal(record.status, "approval_required");
+  assert.equal(record.operation.signature, "0x");
+  assert.equal(record.approval, undefined);
+  assert.equal(f.submissions.length, 0);
+});
+
+test("a new transfer that expires during the final balance read leaves no review", async t => {
+  const f = await fixture(t), id = randomUUID();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const expiresAt = now + 60_000;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt } }));
+
+  const balances = f.chain.balances;
+  f.chain.simulate = async () => {
+    f.chain.balances = async (...input) => {
+      const result = await balances(...input);
+      now = expiresAt;
+      return result;
+    };
+  };
+  await assert.rejects(f.service.send("transfer", args(id)), { code: "policy_expired" });
+  assert.deepEqual((await f.service.review(id)).records, []);
   assert.equal(f.submissions.length, 0);
 });
 
