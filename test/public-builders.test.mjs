@@ -209,6 +209,25 @@ test("gas options survive explorer errors and bound optional token discovery", a
   }
 });
 
+test("the deadline client retries a rate-limited read and stops retrying once its deadline passes", async t => {
+  const ctx = new Ctx(structuredClone(MAINNET));
+  let requests = 0, limited = 1;
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    requests++;
+    if (init.signal?.aborted) throw init.signal.reason;
+    if (limited-- > 0) return new Response("rate limited", { status: 429 });
+    const { id } = JSON.parse(init.body);
+    return Response.json({ jsonrpc: "2.0", id, result: "0x10" });
+  });
+  assert.equal(await ctx.deadlineClient(new AbortController().signal).getBlockNumber(), 16n);
+  assert.equal(requests, 2);
+  const expired = new AbortController();
+  expired.abort();
+  requests = 0; limited = 10;
+  await assert.rejects(ctx.deadlineClient(expired.signal).getBlockNumber());
+  assert.equal(requests, 1);
+});
+
 test("gas options abort a hanging fee or paymaster read and keep the priced options", { timeout: 2_000 }, async t => {
   const ctx = new Ctx(structuredClone(MAINNET));
   const wcent = ctx.config.manifest.contracts.wcent.address;

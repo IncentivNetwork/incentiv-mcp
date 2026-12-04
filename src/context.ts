@@ -42,10 +42,14 @@ export class Ctx {
     this.indexer = makeIndexer(config);
   }
 
+  /**
+   * A read-only client whose requests end with `signal`. It keeps the shared client's retries and timeout: viem stops
+   * retrying once the signal aborts, so a rate limit or a brief 5xx is retried without outliving the deadline.
+   */
   deadlineClient(signal: AbortSignal): PublicClient {
     return createPublicClient({
       transport: http(this.config.endpoints.rpcUrls[0], {
-        fetchOptions: { redirect: "error", signal }, retryCount: 0,
+        fetchOptions: { redirect: "error", signal }, timeout: 20_000,
       }),
     });
   }
