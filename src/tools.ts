@@ -233,10 +233,10 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     return { content: [{ type: "text", text }], isError: true, ...(wormhole ? { _meta: { wormhole } } : {}) };
   }
 
-  function wrap(fn: (args: never) => Promise<ToolResult>): (args: unknown) => Promise<ToolResult> {
-    return async (args: unknown) => {
+  function wrap(fn: (args: never, signal?: AbortSignal) => Promise<ToolResult>) {
+    return async (args: unknown, extra?: { signal: AbortSignal }) => {
       try {
-        return await fn(args as never);
+        return await fn(args as never, extra?.signal);
       } catch (error) {
         return err(publicErrorMessage(error));
       }
@@ -599,25 +599,33 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       },
       annotations: { readOnlyHint: true },
     },
-    wrap(async (args: { address?: string }) => {
+    wrap(async (args: { address?: string }, requestSignal) => {
       const account = args.address ? ctx.resolveAccount(args.address) : undefined;
       const maxAdditionalTokens = 24;
       const configuredTokens = Object.values(cfg.manifest.canonicalTokens).map(pin => pin.address);
       const sample = { callGasLimit: 350_000n, verificationGasLimit: 400_000n, preVerificationGas: 60_000n };
-      const signal = AbortSignal.timeout(45_000);
+      const controller = new AbortController();
+      const deadline = AbortSignal.timeout(45_000);
+      const signal = AbortSignal.any([controller.signal, deadline, ...(requestSignal ? [requestSignal] : [])]);
+      const expired = new Promise<undefined>(resolve => {
+        signal.addEventListener("abort", () => resolve(undefined), { once: true });
+      });
+      const withinDeadline = <T>(read: () => Promise<T>) => signal.aborted
+        ? Promise.resolve(undefined)
+        : Promise.race([read(), expired]);
       const rpc = { config: cfg, client: ctx.deadlineClient(signal) };
       const transportFallback = (error: unknown) => {
         if (!signal.aborted && !isTransportFailure(error)) throw error;
         return undefined;
       };
       // Allow space for samples that duplicate the canonical tokens, WCENT or the paymaster's USDC.
-      const discover = ctx.indexer.sampleAssetAddresses(maxAdditionalTokens + configuredTokens.length + 2, signal)
+      const discover = withinDeadline(() => ctx.indexer.sampleAssetAddresses(maxAdditionalTokens + configuredTokens.length + 2, signal))
         .catch(() => undefined);
       const readBalance = (token: TokenInfo) => account
-        ? tokenBalance(rpc, token, account).catch(() => undefined)
+        ? withinDeadline(() => tokenBalance(rpc, token, account)).catch(() => undefined)
         : undefined;
       const priceNative = async () => {
-        const fees = await getFees(rpc).catch(transportFallback);
+        const fees = await withinDeadline(() => getFees(rpc)).catch(transportFallback);
         if (!fees) return undefined;
         const cost = (sample.callGasLimit + sample.verificationGasLimit + sample.preVerificationGas) * fees.maxFeePerGas;
         const balance = await readBalance(ctx.nativeToken());
@@ -631,9 +639,11 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         };
       };
       const priceTokens = async () => {
-        const pricing = await getPaymasterConfig(rpc)
-          .then(async pmCfg => ({ pmCfg, requiredUsdc: await requiredPaymentUsdc(rpc, pmCfg, sample) }))
-          .catch(transportFallback);
+        const pricing = await withinDeadline(async () => {
+          const pmCfg = await getPaymasterConfig(rpc);
+          signal.throwIfAborted();
+          return { pmCfg, requiredUsdc: await requiredPaymentUsdc(rpc, pmCfg, sample) };
+        }).catch(transportFallback);
         const addresses = new Map<string, Address>();
         for (const address of [pricing?.pmCfg.usdcToken, cfg.manifest.contracts.wcent.address, ...configuredTokens]) {
           if (typeof address === "string" && isAddress(address) && !/^0x0{40}$/i.test(address)) addresses.set(address.toLowerCase(), getAddress(address));
@@ -649,8 +659,13 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
             }
             const batch = await Promise.all(candidates.slice(start, start + 4).map(async address => {
               try {
-                const t = await ctx.resolveToken(address, { loadExplorer: false, client: rpc.client });
-                const amount = await computeGasTokenAmount(rpc, pricing.pmCfg, t, pricing.requiredUsdc);
+                const priced = await withinDeadline(async () => {
+                  const token = await ctx.resolveToken(address, { loadExplorer: false, client: rpc.client });
+                  signal.throwIfAborted();
+                  return { token, amount: await computeGasTokenAmount(rpc, pricing.pmCfg, token, pricing.requiredUsdc) };
+                });
+                if (!priced) return { unavailable: address };
+                const { token: t, amount } = priced;
                 const balance = await readBalance(t);
                 const report = screening.report();
                 return { option: report.output({
@@ -679,7 +694,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         return { pricing, options, temporarilyUnavailable, discovery, additional };
       };
       const [native, { pricing, options, temporarilyUnavailable, discovery, additional }] =
-        await Promise.all([priceNative(), priceTokens()]);
+        await Promise.all([priceNative(), priceTokens()]).finally(() => controller.abort());
       if (native) options.unshift(native);
       return ok({
         account,
