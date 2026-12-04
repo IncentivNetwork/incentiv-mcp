@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { decodeFunctionData, encodeAbiParameters, encodeEventTopics, formatUnits, getAddress, HttpRequestError, RpcRequestError, zeroAddress } from "viem";
+import { keccak256, serializeTransaction, decodeFunctionData, encodeAbiParameters, encodeEventTopics, formatUnits, getAddress, HttpRequestError, RpcRequestError, zeroAddress } from "viem";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { MAINNET } from "../src/config.ts";
@@ -552,6 +552,41 @@ test("broadcast_transaction returns the hash and aborts a stalled receipt within
   assert.equal(result.transaction_hash, transactionHash);
   assert.equal(signal.aborted, true);
   assert.equal(fetch.mock.callCount(), 2);
+});
+
+test("broadcast_transaction reports the local hash when the RPC cannot acknowledge the send", async t => {
+  const client = await connect(t, new Ctx(MAINNET));
+  const signature = { r: hash("11"), s: hash("22"), yParity: 0 };
+  const raw = serializeTransaction({
+    type: "eip1559", chainId: MAINNET.identity.chainId, nonce: 0, gas: 21_000n, to: recipient,
+    maxFeePerGas: 10n, maxPriorityFeePerGas: 1n,
+  }, signature);
+  const blobTx = {
+    type: "eip4844", chainId: 1, nonce: 0, gas: 21_000n, to: recipient, maxFeePerGas: 10n,
+    maxPriorityFeePerGas: 1n, maxFeePerBlobGas: 10n, blobVersionedHashes: [`0x01${"00".repeat(31)}`],
+  };
+  const wrapper = serializeTransaction({
+    ...blobTx, sidecars: [{ blob: "0x00", commitment: "0x00", proof: "0x00" }],
+  }, signature);
+  let answer;
+  t.mock.method(globalThis, "fetch", async (_url, { body }) => {
+    assert.equal(JSON.parse(body).method, "eth_sendRawTransaction");
+    return answer;
+  });
+
+  for (const [transaction, expected, reply] of [
+    [raw, keccak256(raw), new Response("Unavailable", { status: 503 })],
+    [raw, keccak256(raw), Response.json({ result: hash("33") })],
+    [wrapper, keccak256(serializeTransaction(blobTx, signature)), Response.json({ result: null })],
+  ]) {
+    answer = reply;
+    const response = await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: transaction } });
+    assert.equal(response.isError, true);
+    const result = JSON.parse(response.content[0].text);
+    assert.match(result.status, /submission unknown/);
+    assert.equal(result.transaction_hash, expected);
+    assert.equal(result.explorer, new Ctx(MAINNET).explorerTx(expected));
+  }
 });
 
 test("receipt verification requires one matching EntryPoint event in a canonical successful bundle", async t => {

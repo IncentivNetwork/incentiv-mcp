@@ -42,7 +42,7 @@ import {
   type Call,
 } from "./userop.js";
 import { buildSwapCalls, planRoute, quoteRoute, DEFAULT_FEE_TIER } from "./swap.js";
-import { buildUnsignedTx, broadcastRawTx } from "./eoa.js";
+import { buildUnsignedTx, broadcastRawTx, signedTransactionHash } from "./eoa.js";
 import {
   assertBridgeChainNames,
   getBridgeConfig,
@@ -1337,29 +1337,44 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       if (chainName !== "incentiv" && !remote) {
         return err(`Unknown chain "${args.chain}". Use "incentiv" or one of: ${Object.keys(REMOTE_CHAINS).join(", ")}.`);
       }
+      const expected = signedTransactionHash(args.signed_transaction);
+      const explorerTx = (hash: Hex) => remote ? remote.explorerTx(hash) : ctx.explorerTx(hash);
+      let attempted = false;
       let hash: Hex | undefined;
       const receipt = await withBroadcastDeadline(async signal => {
         if (remote) await verifyNetwork(cfg, undefined, { remoteChain: chainName, includeLocal: false }, signal);
         signal.throwIfAborted();
         const url = remote ? cfg.endpoints.remoteChains[chainName].rpcUrls[0] : cfg.endpoints.rpcUrls[0];
         const client = broadcastRpcClient(url, signal);
+        attempted = true;
         try {
-          hash = await broadcastRawTx({ client }, args.signed_transaction as Hex);
+          const returned = await broadcastRawTx({ client }, args.signed_transaction as Hex);
+          if (typeof returned !== "string" || !/^0x[0-9a-f]{64}$/i.test(returned) || (expected && returned.toLowerCase() !== expected)) return;
+          hash = returned;
         } catch (error) {
+          if (signal.aborted || isTransportFailure(error)) return;
           throw new Error(`Broadcast rejected: ${describeEstimationError(error)}`);
         }
         if (args.wait !== false && !signal.aborted) {
           return client.waitForTransactionReceipt({ hash, signal, timeout: 0 }).catch(() => undefined);
         }
       });
-      if (!hash) return err("The RPC did not confirm broadcast before the deadline. Check the signed transaction's hash before retrying.");
+      if (!hash) {
+        if (!attempted) return { ...ok("The broadcast deadline expired before submission started."), isError: true };
+        return { ...ok({
+          status: "submission unknown (check the explorer)",
+          transaction_hash: expected,
+          explorer: expected ? explorerTx(expected) : undefined,
+          next_step: "The RPC did not acknowledge this signed transaction. Check its status before retrying.",
+        }), isError: true };
+      }
       return ok({
         action: "TRANSACTION BROADCAST",
         chain: remote ? remote.name : cfg.identity.name,
         transaction_hash: hash,
         status: receipt ? (receipt.status === "success" ? "confirmed" : "reverted") : "submitted (confirmation pending — check the explorer)",
         block_number: receipt ? Number(receipt.blockNumber) : undefined,
-        explorer: remote ? remote.explorerTx(hash) : ctx.explorerTx(hash),
+        explorer: explorerTx(hash),
         next_step: remote
           ? "If this was a transferRemote, take the Hyperlane message id from the logs and poll get_bridge_status with destination=\"incentiv\"."
           : undefined,
