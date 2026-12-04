@@ -74,6 +74,20 @@ test("the final relay callback prevents a policy change during connection from b
   assert.deepEqual(record.reservation, { native: "1300" });
 });
 
+test("a policy that expires during approval's chain reads is refused as expired, not as an outdated review", async t => {
+  const f = await fixture(t), id = randomUUID();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const expiresAt = now + 60_000;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt } }));
+  const request = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+  const [record] = (await f.service.review(id)).records;
+  const balances = f.chain.balances;
+  f.chain.balances = async (...rest) => { now = expiresAt; return balances(...rest); };
+  await assert.rejects(f.service.approve(id, password, digest(record)), { code: "policy_expired" });
+});
+
 test("expired policies refuse new transfers and exact approvals", async t => {
   const f = await fixture(t), pending = randomUUID(), fresh = randomUUID();
   let now = Date.now();
