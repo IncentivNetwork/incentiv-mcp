@@ -745,3 +745,49 @@ test("a main-lane request pending under an earlier manifest opens only if this b
     else await assert.rejects(status(), { code: "wallet_recovery_required" });
   });
 });
+
+test("after a reorg reopens two main-lane requests, the earlier one can use the balance the later one reserves", async t => {
+  for (const path of ["retry", "replacement"]) await t.test(path, async t => {
+    const f = await fixture(t), earlier = randomUUID(), later = randomUUID(), state = f.chain.state;
+    const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
+    let nonce = 0n, canonical = blockHash, balance = 1_000_000n;
+    const settled = new Set();
+    f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+    f.chain.canonicalBlockHash = async () => canonical;
+    f.chain.externalReceipt = async () => undefined;
+    f.chain.balances = async (_wallet, tokens) => Object.fromEntries(tokens.map(token => [token.toLowerCase(), token === "native" ? balance.toString() : "0"]));
+    f.chain.receipt = async record => settled.has(record.userOpHash) ? { transactionHash, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash: canonical } : undefined;
+    const hash = async id => (await f.service.review(id)).records[0].userOpHash;
+
+    for (const id of [earlier, later]) {
+      assert.equal((await f.service.send("transfer", args(id))).status, "submitted");
+      nonce++; settled.add(await hash(id));
+      assert.equal((await f.service.operation(id)).status, "confirmed");
+    }
+    // A reorg removes both, and the balance is back to what it was before the earlier one: it covers only one request.
+    nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled.clear();
+    for (const id of [earlier, later]) assert.equal((await f.service.operation(id)).status, "submission_unknown");
+    // 1300 covers either request (1300) or a replacement's gas (600), but not one of them beside the other request.
+    balance = 1300n;
+    const submissions = f.submissions.length;
+
+    if (path === "retry") assert.equal((await f.service.send("transfer", args(earlier))).status, "submitted");
+    else {
+      const [review] = (await f.service.reviewReplacement(earlier)).records;
+      assert.equal((await f.service.replace(earlier, password, digest(review))).status, "superseding");
+    }
+    assert.equal(f.submissions.length, submissions + 1);
+    // The later request's reservation still counts in the daily budget, and a replacement adds only its largest candidate.
+    const used = await f.store.session(async s => (await Journal.open(s)).used());
+    assert.deepEqual(used, { native: "2600" });
+
+    // Once the earlier nonce settles, the later request is refused until the balance covers it.
+    nonce = 1n; settled.add(await hash(earlier));
+    assert.equal((await f.service.operation(earlier)).status, "confirmed");
+    balance = 700n;
+    await assert.rejects(f.service.send("transfer", args(later)), { code: "policy_denied", message: /Balance cannot cover/ });
+    assert.equal(f.submissions.length, submissions + 1);
+    balance = 2000n;
+    assert.equal((await f.service.send("transfer", args(later))).status, "submitted");
+  });
+});
