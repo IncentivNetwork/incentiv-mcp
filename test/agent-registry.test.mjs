@@ -289,6 +289,33 @@ test("bad consent closes an existing link record on retry", async t => {
   assert.equal((await f.service.operation(crashed)).status, "failed");
 });
 
+test("expiry during a saved registry review leaves the same request retryable after renewal", async t => {
+  const f = await registryFixture(t, false);
+  const request = { request_id: randomUUID(), approval: f.approval };
+  const now = Date.now();
+  let clock = now;
+  t.mock.method(Date, "now", () => clock);
+  const expiresAt = now + 60_000;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...s.envelope.policy.limits, expiresAt } }));
+  assert.equal((await f.service.send("link_agent", request)).status, "approval_required");
+
+  const simulate = f.chain.simulate;
+  f.chain.simulate = async (...args) => { await simulate(...args); clock = expiresAt; };
+  await assert.rejects(f.service.send("link_agent", request), { code: "policy_expired" });
+  const waiting = await f.service.operation(request.request_id);
+  assert.equal(waiting.status, "approval_required");
+  assert.equal(waiting.last_error, "policy_expired");
+  assert.match(waiting.next_action, /renew the local wallet policy with incentiv-mcp setup, then retry with the same request ID while the Portal approval is still valid\.$/);
+
+  f.chain.simulate = simulate;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...s.envelope.policy.limits, expiresAt: now + 120_000 } }));
+  await assert.rejects(f.service.approve(request.request_id, password, digest((await f.service.review(request.request_id)).records[0])), { code: "validation_failed", message: /then retry with the same request ID while the Portal approval is still valid$/ });
+  const renewed = await f.service.send("link_agent", request);
+  assert.equal(renewed.status, "approval_required");
+  assert.equal(renewed.last_error, undefined);
+  assert.equal(f.submissions.length, 0);
+});
+
 test("an expired terminal approval still expires its link record", async t => {
   const f = await registryFixture(t, false), id = randomUUID(), args = { request_id: id, approval: f.approval }, now = Date.now();
   assert.equal((await f.service.send("link_agent", args)).status, "approval_required");
@@ -379,7 +406,7 @@ test("an RPC failure keeps a link request and its local approval retryable", asy
   assert.equal(permitted.status, "approval_required"); assert.equal(permitted.reasons, undefined); assert.equal(permitted.last_error, "registry_rpc_unavailable");
   assert.match(permitted.next_action, /same request ID.*not needed/);
   const review = await g.service.review(fresh);
-  await assert.rejects(g.service.approve(fresh, password, digest(review.records[0])), { code: "validation_failed" });
+  await assert.rejects(g.service.approve(fresh, password, digest(review.records[0])), { code: "validation_failed", message: /does not need terminal approval/ });
   const sent = await g.service.send("link_agent", freshArgs);
   assert.equal(sent.status, "submitted"); assert.equal(sent.last_error, undefined);
 });
@@ -1019,6 +1046,19 @@ test("a release with candidate signing disabled refuses to sign link consent bef
   assert.equal(prepared.link_blocked, "wallet_release_unreviewed"); assert.equal(prepared.portal_url, undefined);
 });
 
+test("sign_agent_link withholds a consent if policy expires during signature verification", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const expiresAt = now + 60 * 60 * 1000;
+  const f = await signedLinkFixture(t, true, {}, { expiresAt });
+  f.chain.verifyAgentLinkSignature = async () => { now = expiresAt; };
+  const result = await f.service.signAgentLink(parent);
+  assert.equal(result.link_blocked, "policy_expired");
+  assert.equal(result.portal_url, undefined);
+  assert.equal(result.agent_signed, undefined);
+  assert.match(result.next_action, /Renew it with incentiv-mcp setup in your local terminal\. Do not ask the user to sign in Portal\.$/);
+});
+
 test("sign_agent_link signs nothing for a parent that local policy or the registry refuses", async t => {
   const denied = await signedLinkFixture(t, false);
   const refused = await denied.service.signAgentLink(parent);
@@ -1185,7 +1225,7 @@ test("a policy that expires during the last registry read stops the broadcast", 
   t.after(() => { Date.now = now; });
   // The fourth check is the one at the broadcast boundary; the policy expires while it reads.
   f.chain.verifyRegistry = async () => { if (++checks === 4) offset = 120_000; };
-  await assert.rejects(f.service.send("link_agent", { request_id: id, approval: f.approval }), { code: "policy_denied" });
+  await assert.rejects(f.service.send("link_agent", { request_id: id, approval: f.approval }), { code: "policy_expired" });
   assert.equal(checks, 4); assert.equal(f.submissions.length, 0);
   assert.equal((await f.service.operation(id)).status, "signed");
 });
@@ -1421,7 +1461,7 @@ test("prepare_agent_link refuses an expired local policy before and after readin
   const expiredDuringRead = await f.service.prepareAgentLink();
   assert.equal(expiredDuringRead.link_blocked, "policy_expired");
   assert.equal(expiredDuringRead.portal_url, undefined);
-  assert.match(expiredDuringRead.next_action, /Renew it with incentiv-mcp setup/);
+  assert.match(expiredDuringRead.next_action, /Renew it with incentiv-mcp setup in your local terminal\. Do not ask the user to sign in Portal\.$/);
 
   f.chain.registryStatus = async () => assert.fail("an expired policy needs no registry read");
   assert.deepEqual(await f.service.prepareAgentLink(), expiredDuringRead);
