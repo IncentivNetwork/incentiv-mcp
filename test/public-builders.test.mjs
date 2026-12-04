@@ -291,6 +291,52 @@ test("gas options abort a hanging fee or paymaster read and keep the priced opti
   assert.equal(aborted, 4);
 });
 
+test("a stalled seed balance does not block pricing explorer tokens", { timeout: 2_000 }, async t => {
+  const ctx = new Ctx(structuredClone(MAINNET)), optional = indivisible;
+  const wcent = ctx.config.manifest.contracts.wcent.address;
+  const deadline = new AbortController(), timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => ms === 45_000 ? deadline.signal : timeout(ms));
+  ctx.indexer.sampleAssetAddresses = async () => ({ addresses: [optional], truncated: false });
+  const balanceStarted = Promise.withResolvers(), optionalBalance = Promise.withResolvers();
+  ctx.deadlineClient = () => ({
+    getBlock: async () => ({ baseFeePerGas: 1n }),
+    getBalance: async () => 1n,
+    readContract: async ({ address, functionName, args }) => {
+      switch (functionName) {
+        case "usdcToken": return usdc;
+        case "usdcPoolFee": return 3000;
+        case "overheadGas": return 50_000n;
+        case "maxVerificationGas": return 1_000_000n;
+        case "requiredPaymentUsdc": return 50_000n;
+        case "decimals": return 6;
+        case "symbol":
+        case "name": return address === wcent ? "WCENT" : address === usdc ? "USDC" : "OPTIONAL";
+        case "allowedPaymentToken": return args[0] === optional;
+        case "quoteExactOutputSingle": return [1_000_000n];
+        case "quoteExactInputSingle": return [args[0].tokenIn === usdc ? 500_000n : 1_000_000n];
+        case "balanceOf":
+          if (address === optional) optionalBalance.resolve();
+          if (address === usdc) {
+            balanceStarted.resolve();
+            return new Promise(() => {});
+          }
+          return 1_000_000n;
+        default: assert.fail(functionName);
+      }
+    },
+  });
+  const client = await connect(t, ctx);
+  const response = client.callTool({ name: "get_gas_payment_options", arguments: { address: account } });
+  await balanceStarted.promise;
+  await optionalBalance.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  deadline.abort();
+  const result = data(await response);
+  assert.deepEqual(result.options.map(option => option.token), ["CENT", "USDC", "WCENT", "OPTIONAL"]);
+  assert.equal(result.options.find(option => option.token === "USDC").balance_available, false);
+  assert.equal(result.options.find(option => option.token === "OPTIONAL").balance_available, true);
+});
+
 test("explorer token sampling reports a cut page or a following page as truncated", async t => {
   const page = {}, tokens = ["0x00000000000000000000000000000000000000a1", "0x00000000000000000000000000000000000000a2", "0x00000000000000000000000000000000000000a3"];
   t.mock.method(globalThis, "fetch", async () => Response.json(page));

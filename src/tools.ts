@@ -648,7 +648,17 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         for (const address of [pricing?.pmCfg.usdcToken, cfg.manifest.contracts.wcent.address, ...configuredTokens]) {
           if (typeof address === "string" && isAddress(address) && !/^0x0{40}$/i.test(address)) addresses.set(address.toLowerCase(), getAddress(address));
         }
-        const options: Record<string, unknown>[] = [];
+        const pricedOptions: { token: TokenInfo; amount: bigint; balance: Promise<bigint | undefined> }[] = [];
+        // Bound optional balance reads independently of pricing batches.
+        const activeBalances = new Set<Promise<bigint | undefined>>();
+        const queueBalance = async (token: TokenInfo) => {
+          while (activeBalances.size >= 4) await Promise.race(activeBalances);
+          const read = readBalance(token);
+          if (!read) return;
+          activeBalances.add(read);
+          try { return await read; }
+          finally { activeBalances.delete(read); }
+        };
         const temporarilyUnavailable: Address[] = [];
         const priceBatch = async (candidates: Address[]) => {
           if (!pricing) return;
@@ -665,24 +675,13 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
                   return { token, amount: await computeGasTokenAmount(rpc, pricing.pmCfg, token, pricing.requiredUsdc) };
                 });
                 if (!priced) return { unavailable: address };
-                const { token: t, amount } = priced;
-                const balance = await readBalance(t);
-                const report = screening.report();
-                return { option: report.output({
-                  token: displaySymbol(t, report, "token"),
-                  address: t.address,
-                  method: "Unified Token Paymaster",
-                  estimated_cost: `${formatUnits(amount, t.decimals)} ${displaySymbol(t, report, "estimated_cost")}`,
-                  balance: balance !== undefined ? formatUnits(balance, t.decimals) : undefined,
-                  balance_available: account ? balance !== undefined : undefined,
-                  sufficient: balance !== undefined ? balance >= amount : undefined,
-                }) };
+                return { option: { ...priced, balance: queueBalance(priced.token) } };
               } catch (error) {
                 return signal.aborted || isTransportFailure(error) ? { unavailable: address } : {};
               }
             }));
             for (const result of batch) {
-              if (result.option) options.push(result.option);
+              if (result.option) pricedOptions.push(result.option);
               if (result.unavailable) temporarilyUnavailable.push(result.unavailable);
             }
           }
@@ -691,6 +690,19 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         const discovery = await discover;
         const additional = discovery?.addresses.filter(address => !addresses.has(address.toLowerCase())) ?? [];
         await priceBatch(additional.slice(0, maxAdditionalTokens).map(address => getAddress(address)));
+        const options: Record<string, unknown>[] = await Promise.all(pricedOptions.map(async ({ token, amount, balance: pending }) => {
+          const balance = await pending;
+          const report = screening.report();
+          return report.output({
+            token: displaySymbol(token, report, "token"),
+            address: token.address,
+            method: "Unified Token Paymaster",
+            estimated_cost: `${formatUnits(amount, token.decimals)} ${displaySymbol(token, report, "estimated_cost")}`,
+            balance: balance !== undefined ? formatUnits(balance, token.decimals) : undefined,
+            balance_available: account ? balance !== undefined : undefined,
+            sufficient: balance !== undefined ? balance >= amount : undefined,
+          });
+        }));
         return { pricing, options, temporarilyUnavailable, discovery, additional };
       };
       const [native, { pricing, options, temporarilyUnavailable, discovery, additional }] =
