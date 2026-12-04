@@ -85,6 +85,26 @@ test("changing policy requires reviewing the same request under the new limits b
   assert.equal(signatures, 1);
 });
 
+test("terminal approval refuses policy exceptions that appeared after review", async t => {
+  const f = await fixture(t), id = randomUUID();
+  const transfer = { ...args(id), amount: "0.00000000000002" };
+  assert.deepEqual((await f.service.send("transfer", transfer)).reasons, ["per_transaction_limit"]);
+  const reviewed = (await f.service.review(id, { forApproval: true })).records[0];
+
+  const used = Journal.prototype.used;
+  t.mock.method(Journal.prototype, "used", function (...params) {
+    return { ...used.apply(this, params), native: limits.tokens.native.daily };
+  });
+  await assert.rejects(f.service.approve(id, password, digest(reviewed)),
+    { code: "approval_required", message: /New policy exceptions.*same request ID/ });
+  assert.equal((await f.service.review(id)).records[0].approval, undefined);
+  const retry = await f.service.send("transfer", transfer);
+  assert.deepEqual(new Set(retry.reasons), new Set(["per_transaction_limit", "daily_limit"]));
+  const refreshed = (await f.service.review(id, { forApproval: true })).records[0];
+  await f.service.approve(id, password, digest(refreshed));
+  assert.equal((await f.service.send("transfer", transfer)).status, "submitted");
+});
+
 test("a new daily limit violation under the same policy needs review before signing", async t => {
   const f = await fixture(t), id = randomUUID();
   const transfer = { ...args(id), amount: "0.00000000000002" };
