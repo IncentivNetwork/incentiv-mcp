@@ -210,7 +210,8 @@ test("journal pressure compacts final main-lane history and retains request bind
   }
   const archivedLegacy = await f.service.operation(legacyId);
   assert.equal(archivedLegacy.archived, true);
-  assert.equal(archivedLegacy.replacement_user_op_hash, undefined);
+  // As the live record shows it: the signed token-paid replacement is the one that could take the nonce.
+  assert.equal(archivedLegacy.replacement_user_op_hash, priorHash);
   assert.equal(archivedLegacy.prior_replacement_user_op_hash, priorHash);
   assert.equal((await f.service.operation(priorHash)).request_id, legacyId);
   assert.equal(archivedLegacy.registry_error, "registry_event_missing");
@@ -265,4 +266,58 @@ test("journal admission preserves room for a pending receipt when no completed r
   assert.equal(after.records.find(record => record.requestId === id).status, "confirmed");
   assert.equal(after.records.find(record => record.requestId === reviewed).status, "approval_required");
   assert.equal(f.submissions.length, 1);
+});
+
+test("compacted history keeps native replacements, superseded gas and reopenable settlements as the live record shows them", async t => {
+  const f = await fixture(t), id = randomUUID(), nativeId = randomUUID(), supersededId = randomUUID(), reopenable = randomUUID();
+  await f.service.send("transfer", args(id));
+  f.setReceipt({ success: true, actualGasCost: 150n, transactionHash: `0x${"77".repeat(32)}` });
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  const native = `0x${"c1".repeat(32)}`, review = `0x${"c2".repeat(32)}`, own = `0x${"c3".repeat(32)}`;
+  await f.store.session(async s => {
+    const journal = await Journal.open(s), [current] = journal.data.records;
+    current.settlementFinal = true;
+    // An earlier native replacement took the nonce; an unsigned review was left on top, so no current replacement is signed.
+    const nativeSettled = { ...structuredClone(current), requestId: nativeId, settledReplacementHash: native,
+      priorNativeReplacements: [{ operation: { signature: "0x01" }, userOpHash: native, maxGasCost: "300", signed: true, expiresAt: Date.now() }],
+      replacement: { operation: { signature: "0x" }, userOpHash: review, maxGasCost: "400", signed: false, expiresAt: Date.now() } };
+    // This wallet's own replacement superseded the original, so its gas is the request's cost.
+    const superseded = { ...structuredClone(current), requestId: supersededId, status: "superseded", consumed: { native: "420" },
+      replacement: { operation: { signature: "0x01" }, userOpHash: own, maxGasCost: "500", signed: true, expiresAt: Date.now() } };
+    journal.data.records.push(nativeSettled, superseded);
+    journal.data.sequence++; await journal.save();
+  });
+  const keys = ["request_id", "status", "transaction_hash", "replacement_user_op_hash", "settled_replacement_user_op_hash",
+    "prior_native_replacement_hashes", "prior_replacement_user_op_hash", "actual_native_gas_cost_wei"];
+  const view = o => Object.fromEntries(keys.map(k => [k, o[k]]));
+  const live = { native: view(await f.service.operation(native)), superseded: view(await f.service.operation(supersededId)) };
+  assert.equal(live.native.settled_replacement_user_op_hash, native);
+  assert.equal(live.superseded.actual_native_gas_cost_wei, "420");
+
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    const current = journal.data.records.find(r => r.requestId === id);
+    // A settlement with a recorded block can still be undone by a reorg, however old, until it is final.
+    const unsettled = { ...structuredClone(current), requestId: reopenable, settledBlock: "1",
+      settledBlockHash: `0x${"cc".repeat(32)}`, consumedAt: Date.now() - 2 * UNSIGNED_RETENTION_MS };
+    delete unsettled.settlementFinal;
+    journal.data.records.push(unsettled);
+    current.operation.padding = "0".repeat(9 * 1024 * 1024);
+    journal.data.sequence++; await journal.save();
+  });
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    await journal.save();
+    assert.deepEqual(journal.data.records.map(r => r.requestId), [reopenable]);
+    assert.deepEqual(journal.data.mainArchive.map(r => r.requestId).sort(), [id, nativeId, supersededId].sort());
+  });
+
+  const archivedNative = await f.service.operation(native);
+  assert.equal(archivedNative.archived, true);
+  assert.deepEqual(view(archivedNative), live.native);
+  const archivedSuperseded = await f.service.operation(supersededId);
+  assert.equal(archivedSuperseded.archived, true);
+  assert.deepEqual(view(archivedSuperseded), live.superseded);
+  assert.equal((await f.service.operation(own)).request_id, supersededId);
+  await assert.rejects(f.service.reviewReplacement(id), e => e.code === "operation_pending" && /already ended as confirmed and holds no nonce/.test(e.message));
 });

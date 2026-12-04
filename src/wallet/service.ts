@@ -898,7 +898,8 @@ export class WalletService {
     });
     if (!parsed.success) throw new WalletError("x402_invalid_response", "The resource's payment terms or URL are too large to record; nothing was paid");
     const intent = parsed.data;
-    await journal.reserveNewOperation();
+    // The unpaid request has already reached the resource here, so the refusal must not say nothing was sent.
+    await journal.reserveNewOperation(Date.now(), "Nothing was paid");
     assertX402Active(signal);
     // Save the payment and remove its probe in the same journal write.
     if (journal.data.probes) journal.data.probes = journal.data.probes.filter(p => p.requestId !== requestId);
@@ -1755,14 +1756,17 @@ function archivedMainResult(record: ArchivedMainOperation) {
   const { intent, status, lastError } = record;
   const registryError = lastError?.startsWith("registry_") ? lastError : undefined;
   const consumedNative = record.consumed?.native;
+  // The same rule as result(): an own replacement's gas is reported for a superseded request, an external one's is not.
   const nativeGas = intent.gasToken === "native" && status !== "superseded" && consumedNative !== undefined
-    ? (BigInt(consumedNative) - (status === "confirmed" && intent.token === "native" ? BigInt(intent.amount) : 0n)).toString() : undefined;
+    ? (BigInt(consumedNative) - (status === "confirmed" && intent.token === "native" ? BigInt(intent.amount) : 0n)).toString()
+    : status === "superseded" && !record.externalUserOpHash ? consumedNative : undefined;
   return {
     request_id: record.requestId, intent, status, archived: true, attempts: record.attempts,
     user_op_hash: record.userOpHash, transaction_hash: record.transactionHash,
     external_user_op_hash: record.externalUserOpHash,
-    replacement_user_op_hash: record.replacementUserOpHash ?? record.replacementHashes?.[0],
-    prior_replacement_user_op_hash: record.priorReplacementUserOpHash ?? record.replacementHashes?.[1],
+    replacement_user_op_hash: record.replacementUserOpHash ?? record.priorNativeReplacementHashes?.[0] ?? record.priorReplacementUserOpHash,
+    ...(record.settledReplacementHash ? { settled_replacement_user_op_hash: record.settledReplacementHash } : {}),
+    prior_replacement_user_op_hash: record.priorReplacementUserOpHash, prior_native_replacement_hashes: record.priorNativeReplacementHashes,
     actual_native_gas_cost_wei: nativeGas, registry_error: registryError,
     next_action: registryError === "registry_event_missing" ? REGISTRY_EVENT_MISSING_ACTION : registryError ? registryNextAction(intent.kind, registryError) : undefined,
   };

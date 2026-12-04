@@ -122,7 +122,8 @@ const mainArchiveSchema = z.strictObject({
   intent: z.strictObject({ ...archivedIntentFields, kind: kind.exclude(["x402_payment"]) }),
   status: z.enum(["confirmed", "reverted", "superseded"]),
   userOpHash: hash, transactionHash: hash, externalUserOpHash: hash.optional(),
-  replacementHashes: z.array(hash).optional(), replacementUserOpHash: hash.optional(), priorReplacementUserOpHash: hash.optional(),
+  replacementUserOpHash: hash.optional(), priorReplacementUserOpHash: hash.optional(),
+  priorNativeReplacementHashes: z.array(hash).optional(), settledReplacementHash: hash.optional(),
   registryApprovalHash: hash.optional(), attempts: z.number().int().nonnegative(),
   consumed: z.record(tokenId, uint).optional(), consumedAt: z.number().int().optional(),
   lastError: z.string().optional(),
@@ -145,6 +146,8 @@ function archiveMainOperation(record: OperationRecord, now: number): ArchivedMai
     userOpHash, transactionHash, attempts: record.attempts,
     ...(record.replacement?.signed ? { replacementUserOpHash: record.replacement.userOpHash } : {}),
     ...(record.priorReplacement ? { priorReplacementUserOpHash: record.priorReplacement.userOpHash } : {}),
+    ...(record.priorNativeReplacements ? { priorNativeReplacementHashes: record.priorNativeReplacements.map(candidate => candidate.userOpHash) } : {}),
+    ...(record.settledReplacementHash ? { settledReplacementHash: record.settledReplacementHash } : {}),
     ...(registryApproval ? { registryApprovalHash: digest(registryApproval) } : {}),
     ...(record.externalUserOpHash ? { externalUserOpHash: record.externalUserOpHash } : {}),
     ...(record.consumed ? { consumed: record.consumed } : {}),
@@ -280,19 +283,20 @@ export class Journal {
     this.data.sequence++;
     return true;
   }
-  async reserveNewOperation(now = Date.now()): Promise<void> {
+  /** `outcome` tells the caller what the refusal left undone; a caller that already sent something must not say "sent". */
+  async reserveNewOperation(now = Date.now(), outcome = "Nothing was sent or paid"): Promise<void> {
     if (this.bytes < JOURNAL_ADMISSION_BYTES) return;
     const count = this.data.records.length;
     this.pruneUnsigned(now);
     if (this.compactMainHistory() || this.data.records.length !== count) await this.save();
     if (this.bytes >= JOURNAL_ADMISSION_BYTES) {
-      throw new WalletError("policy_denied", "The wallet's operation history is nearly full. New operations are paused to keep room for settlement and recovery. Nothing was sent or paid. The user can free room by clearing old archived x402 payments with incentiv-mcp wallet x402 clear-archive in their own terminal");
+      throw new WalletError("policy_denied", `The wallet's operation history is nearly full. New operations are paused to keep room for settlement and recovery. ${outcome}. The user can free room by clearing old archived x402 payments with incentiv-mcp wallet x402 clear-archive in their own terminal`);
     }
   }
   archivedMainOperation(id: string): ArchivedMainOperation | undefined {
     return this.data.mainArchive?.find(record => record.requestId === id || record.userOpHash === id ||
       record.externalUserOpHash === id || record.replacementUserOpHash === id || record.priorReplacementUserOpHash === id ||
-      record.replacementHashes?.includes(id));
+      record.priorNativeReplacementHashes?.includes(id));
   }
   async transition(record: OperationRecord, status: OperationRecord["status"]): Promise<void> {
     if (!transitions[record.status].includes(status) || (record.intent.kind !== "x402_payment" && X402_ONLY_TRANSITIONS.includes(`${record.status}>${status}`))) throw new WalletError("wallet_recovery_required", "Invalid operation transition");
