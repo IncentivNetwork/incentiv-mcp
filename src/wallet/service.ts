@@ -1171,10 +1171,18 @@ export class WalletService {
       return operationResult(operation);
     });
   }
-  async review(id?: string) {
+  async review(id?: string, { forApproval = false } = {}) {
     return this.store.session(async s => {
       const journal = await Journal.open(s, !s.envelope.policy.configured); await this.reconcile(journal);
-      return { wallet: publicWallet(s.envelope), records: journal.data.records.filter(r => id ? r.requestId === id : !terminal(r.status)) };
+      const records = journal.data.records.filter(r => id ? r.requestId === id : !terminal(r.status));
+      if (forApproval) {
+        const [record] = records;
+        if (!id || !record) throw new WalletError("operation_not_found", "Unknown request ID");
+        if (record.status !== "approval_required") throw new WalletError("approval_required", "Review the current locally validated operation first");
+        assertApprovalReview(record, digest(s.envelope.policy));
+        if (!record.operation || !record.userOpHash) throw new WalletError("approval_required", "Review the current locally validated operation first");
+      }
+      return { wallet: publicWallet(s.envelope), records };
     });
   }
   async configure(limits: Limits, passphrase: Buffer, acknowledgedRestored: boolean, reviewedDigest: Hex, enabled = true) {
@@ -1199,12 +1207,10 @@ export class WalletService {
       const journal = await Journal.open(s); await this.reconcile(journal);
       const r = journal.data.records.find(r => r.requestId === id);
       const retry = liveTest && !!r?.approval?.liveTest && (r.status === "signed" || r.status === "submission_unknown");
-      if (!r || (r.status !== "approval_required" && !retry) || !r.operation || !r.userOpHash || digest(r) !== reviewedDigest) throw new WalletError("approval_required", "Review the current locally validated operation first");
-      assertNeedsApproval(r);
+      if (!r || (r.status !== "approval_required" && !retry) || !r.operation || !r.userOpHash) throw new WalletError("approval_required", "Review the current locally validated operation first");
       const policyDigest = digest(s.envelope.policy);
-      if (r.status === "approval_required" && r.reviewPolicyDigest !== policyDigest) {
-        throw new WalletError("approval_required", "This review does not match the current wallet policy. Retry with the same request ID to review it under the current policy");
-      }
+      assertApprovalReview(r, policyDigest);
+      if (digest(r) !== reviewedDigest) throw new WalletError("approval_required", "Review the current locally validated operation first");
       if (r.reasons?.includes("exposure_limit")) throw new WalletError("policy_denied", "Change exposure limits interactively or reduce wallet funding first");
       if (liveTest && (r.intent.kind !== "transfer" || r.intent.gasToken !== "native" || r.replacement)) throw new WalletError("policy_denied", "Funded test approval only permits a transfer with native gas and no replacement");
       const state = await this.chain.state(s.envelope);
@@ -1515,6 +1521,13 @@ export function assertNeedsApproval(r: OperationRecord) {
   if (r.status === "approval_required" && !r.reasons?.length) throw new WalletError("validation_failed", r.lastError === "policy_expired"
     ? `This request was set aside when the wallet policy expired, so it has nothing to approve until a retry reviews it again. Renew the policy with incentiv-mcp setup if it is still expired, then retry with the same request ID${r.intent.kind === "link_agent" ? " while the Portal approval is still valid" : ""}`
     : "This request does not need terminal approval; retry it with the same request ID");
+}
+
+function assertApprovalReview(record: OperationRecord, policyDigest: Hex) {
+  assertNeedsApproval(record);
+  if (record.status === "approval_required" && record.reviewPolicyDigest !== policyDigest) {
+    throw new WalletError("approval_required", "This review does not match the current wallet policy. Retry with the same request ID to review it under the current policy");
+  }
 }
 
 /** Whether a paid request may be sent again: a GET, or a POST the caller marked with an Idempotency-Key for the seller. */

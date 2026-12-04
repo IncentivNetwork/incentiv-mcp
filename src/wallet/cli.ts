@@ -7,7 +7,7 @@ import { z } from "zod";
 import { loadConfig, MAINNET, parseConfig, withoutAgentRegistry, type Config } from "../config.js";
 import { Ctx } from "../context.js";
 import { publicWallet, WalletError } from "./keystore.js";
-import { assertNeedsApproval, WALLET_CANDIDATE_SIGNING_ENABLED, WalletService } from "./service.js";
+import { WALLET_CANDIDATE_SIGNING_ENABLED, WalletService } from "./service.js";
 import { NetworkError, verifyNetwork } from "../network.js";
 import { bundlerRpc } from "../userop.js";
 import { address, authorize, limitsSchema } from "./policy.js";
@@ -280,10 +280,9 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
     return;
   }
   const id = approve ? args[1].toLowerCase() : resolveOperation ? args[2].toLowerCase() : undefined;
-  const review = resolveOperation && replacing ? await service.reviewReplacement(id!, nativeGas) : await service.review(id);
+  const review = resolveOperation && replacing ? await service.reviewReplacement(id!, nativeGas) : await service.review(id, { forApproval: approve });
   if (replacing) console.error("The displayed replacement sends zero value to this account at the SAME nonce and uses the displayed gas token and payment (native gas up to maxGasCost, or gasToken/gasCharge for token gas). The original and every signed replacement can win. Until a receipt is verified, the wallet reserves, for each asset, the most any one candidate can spend.");
   console.error(JSON.stringify(review, null, 2));
-  if (approve && review.records[0]) assertNeedsApproval(review.records[0]);
   if (configure) console.error(SAME_USER_LIMIT);
   let limits;
   if (configure) {
@@ -297,7 +296,7 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
       const acknowledged = await textPrompt("Type SINGLE ACTIVE INSTANCE to confirm every source/restored copy is disabled or destroyed: ") === "SINGLE ACTIVE INSTANCE";
       await service.configure(limits!, administration, acknowledged, digest(review.records));
       console.error(WALLET_CANDIDATE_SIGNING_ENABLED ? "Policy saved. Permitted MCP transfers and swaps execute automatically within these limits." : "Policy saved. Candidate signing is disabled in this build.");
-    } else if (approve) { if (review.records.length !== 1) throw new WalletError("operation_not_found", "Unknown request ID"); await service.approve(id!, administration, digest(review.records[0])); console.error("Exact operation approved for at most five minutes. Retry the same request ID."); }
+    } else if (approve) { await service.approve(id!, administration, digest(review.records[0])); console.error("Exact operation approved for at most five minutes. Retry the same request ID."); }
     else if (resolveOperation) console.error(JSON.stringify(replacing ? await service.replace(id!, administration, digest(review.records[0])) : await service.resolve(id!, administration), null, 2));
     else if (backup) {
       // Fail before asking for a new recovery secret when administration does not

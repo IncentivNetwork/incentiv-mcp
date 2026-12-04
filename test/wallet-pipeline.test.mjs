@@ -54,9 +54,11 @@ test("changing policy requires reviewing the same request under the new limits b
 
   const first = await f.service.send("transfer", transfer);
   assert.deepEqual(first.reasons, ["recipient_not_allowed"]);
-  const oldReview = await currentRecord();
+  const oldReview = (await f.service.review(id, { forApproval: true })).records[0];
   const tightened = { ...limits, tokens: { native: { ...limits.tokens.native, perTransaction: "999" } } };
   await f.service.configure(tightened, password, false, digest([oldReview]));
+  await assert.rejects(f.service.review(id, { forApproval: true }),
+    { code: "approval_required", message: /current wallet policy.*same request ID/ });
   await assert.rejects(f.service.approve(id, password, digest(await currentRecord())),
     { code: "approval_required", message: /current wallet policy.*same request ID/ });
 
