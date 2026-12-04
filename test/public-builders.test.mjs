@@ -142,6 +142,7 @@ test("gas options survive explorer errors and bound optional token discovery", a
       }
     },
   };
+  ctx.deadlineClient = () => ctx.client;
   const client = await connect(t, ctx);
   const call = async (args = {}) => data(await client.callTool({ name: "get_gas_payment_options", arguments: args }));
   const fallback = await call();
@@ -206,6 +207,52 @@ test("gas options survive explorer errors and bound optional token discovery", a
     pageSize = size; nextPage = next;
     assert.equal((await call()).discovery_truncated, truncated, `${size} additional tokens, next page ${next}`);
   }
+});
+
+test("gas options abort a hanging fee or paymaster read and keep the priced options", { timeout: 2_000 }, async t => {
+  const ctx = new Ctx(structuredClone(MAINNET));
+  const wcent = ctx.config.manifest.contracts.wcent.address;
+  const createClient = ctx.deadlineClient.bind(ctx);
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => timeout(ms === 45_000 ? 100 : ms));
+  ctx.indexer.sampleAssetAddresses = async () => ({ addresses: [], truncated: false });
+  let hang, requests = 0, aborted = 0;
+  t.mock.method(globalThis, "fetch", async (_url, { signal }) => {
+    requests++;
+    await new Promise((_, reject) => {
+      signal.addEventListener("abort", () => { aborted++; reject(signal.reason); }, { once: true });
+    });
+  });
+  ctx.deadlineClient = signal => {
+    const rpc = createClient(signal);
+    return {
+      getBlock: () => hang === "fees" ? rpc.getBlock() : Promise.resolve({ baseFeePerGas: 1n }),
+      readContract: async call => {
+        switch (call.functionName) {
+          case "usdcToken": return usdc;
+          case "usdcPoolFee": return 3000;
+          case "overheadGas": return 50_000n;
+          case "maxVerificationGas": return 1_000_000n;
+          case "requiredPaymentUsdc": return hang === "paymaster" ? rpc.readContract(call) : 50_000n;
+          case "decimals": return 6;
+          case "symbol":
+          case "name": return call.address === wcent ? "WCENT" : "USDC";
+          case "quoteExactInputSingle": return [1_000_000n];
+          default: assert.fail(call.functionName);
+        }
+      },
+    };
+  };
+  const client = await connect(t, ctx);
+  for (const [part, options] of [["fees", ["USDC", "WCENT"]], ["paymaster", ["CENT"]]]) {
+    hang = part;
+    const result = data(await client.callTool({ name: "get_gas_payment_options", arguments: {} }));
+    assert.equal(result.native_pricing_available, part !== "fees");
+    assert.equal(result.token_pricing_available, part !== "paymaster");
+    assert.deepEqual(result.options.map(option => option.token), options);
+  }
+  assert.equal(requests, 2);
+  assert.equal(aborted, 2);
 });
 
 test("explorer token sampling reports a cut page or a following page as truncated", async t => {

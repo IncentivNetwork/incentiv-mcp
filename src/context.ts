@@ -42,6 +42,14 @@ export class Ctx {
     this.indexer = makeIndexer(config);
   }
 
+  deadlineClient(signal: AbortSignal): PublicClient {
+    return createPublicClient({
+      transport: http(this.config.endpoints.rpcUrls[0], {
+        fetchOptions: { redirect: "error", signal }, retryCount: 0,
+      }),
+    });
+  }
+
   async isDeployed(address: Address): Promise<boolean> {
     const code = await this.client.getCode({ address });
     return !!code && code !== "0x";
@@ -102,7 +110,7 @@ export class Ctx {
   }
 
   /** Resolve a symbol, address, or the native symbol to a token. */
-  async resolveToken(ref: string, { loadExplorer = true } = {}): Promise<TokenInfo> {
+  async resolveToken(ref: string, { loadExplorer = true, client = this.client } = {}): Promise<TokenInfo> {
     const trimmed = ref.trim();
     if (trimmed.toUpperCase() === this.config.identity.nativeSymbol || trimmed.toLowerCase() === "native") {
       return this.nativeToken();
@@ -113,9 +121,9 @@ export class Ctx {
       const listed = this.tokenCache.get(key);
       const address = getAddress(trimmed);
       const [symbol, name, decimals] = await Promise.all([
-        listed?.symbol ?? this.client.readContract({ address, abi: erc20Abi, functionName: "symbol" }).catch(() => undefined),
-        listed?.name ?? this.client.readContract({ address, abi: erc20Abi, functionName: "name" }).catch(() => undefined),
-        this.tokenDecimals.get(key) ?? this.client.readContract({ address, abi: erc20Abi, functionName: "decimals" }),
+        listed?.symbol ?? client.readContract({ address, abi: erc20Abi, functionName: "symbol" }).catch(() => undefined),
+        listed?.name ?? client.readContract({ address, abi: erc20Abi, functionName: "name" }).catch(() => undefined),
+        this.tokenDecimals.get(key) ?? client.readContract({ address, abi: erc20Abi, functionName: "decimals" }),
       ]);
       if (!Number.isInteger(decimals) || decimals < 0 || decimals > 255) throw new Error("Invalid on-chain token decimals");
       const info: TokenInfo = { ...listed, address, symbol: symbol ?? "?", name: name ?? "?", decimals };

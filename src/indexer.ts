@@ -102,8 +102,9 @@ export class IndexerClient {
   }
 
   /** Discover distinct token addresses from one ERC-20 page with a bounded decoded body. */
-  async sampleAssetAddresses(max: number) {
-    const page = await this.get("/tokens", { type: "ERC-20" }, { maxBytes: 256 * 1024, signal: AbortSignal.timeout(5_000) });
+  async sampleAssetAddresses(max: number, signal?: AbortSignal) {
+    const timeout = AbortSignal.timeout(5_000);
+    const page = await this.get("/tokens", { type: "ERC-20" }, { maxBytes: 256 * 1024, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
     if (!Array.isArray(page?.items)) throw new Error("Explorer response has no token list");
     const addresses = new Set<Address>();
     for (const item of page.items) {
