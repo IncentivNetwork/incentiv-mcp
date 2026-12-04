@@ -577,7 +577,6 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
   for (const [transaction, expected, reply] of [
     [raw, keccak256(raw), new Response("Unavailable", { status: 503 })],
     [raw, keccak256(raw), Response.json({ result: hash("33") })],
-    [raw, keccak256(raw), Response.json({ error: { code: -32602, message: "already known" } })],
     [wrapper, keccak256(serializeTransaction(blobTx, signature)), Response.json({ result: null })],
   ]) {
     answer = reply;
@@ -588,10 +587,47 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
     assert.equal(result.transaction_hash, expected);
     assert.equal(result.explorer, new Ctx(MAINNET).explorerTx(expected));
   }
-  answer = Response.json({ error: { code: -32000, message: "insufficient funds for gas * price + value" } });
-  const rejected = await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw } });
-  assert.equal(rejected.isError, true);
-  assert.match(rejected.content[0].text, /Broadcast rejected.*insufficient funds/);
+  // The node turned these down with a generic -32000, so the transaction never reaches the chain.
+  for (const message of ["insufficient funds for gas * price + value", "replacement transaction underpriced", "transaction underpriced", "nonce too high",
+    "max fee per gas less than block base fee", "exceeds block gas limit", "only replay-protected (EIP-155) transactions allowed over RPC"]) {
+    answer = Response.json({ error: { code: -32000, message } });
+    const rejected = await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw } });
+    assert.equal(rejected.isError, true, message);
+    assert.match(rejected.content[0].text, /Broadcast rejected/, message);
+  }
+  // A node that already holds this exact transaction leaves its local hash to follow.
+  answer = Response.json({ error: { code: -32602, message: "already known" } });
+  const known = data(await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw, wait: false } }));
+  assert.match(known.status, /submitted/);
+  assert.equal(known.transaction_hash, keccak256(raw));
+});
+
+test("broadcast_transaction keeps waiting for the receipt after a failed read", { timeout: 10_000 }, async t => {
+  const client = await connect(t, new Ctx(MAINNET));
+  const transactionHash = hash("11");
+  let receipts = 0;
+  t.mock.method(globalThis, "fetch", async (_url, { body }) => {
+    const { method, id } = JSON.parse(body);
+    switch (method) {
+      case "eth_sendRawTransaction": return Response.json({ jsonrpc: "2.0", id, result: transactionHash });
+      case "eth_blockNumber": return Response.json({ jsonrpc: "2.0", id, result: "0xa" });
+      // Not mined yet, then a provider failure, then the receipt.
+      case "eth_getTransactionReceipt":
+        if (++receipts === 1) return Response.json({ jsonrpc: "2.0", id, result: null });
+        if (receipts === 2) return new Response("Unavailable", { status: 503 });
+        return Response.json({ jsonrpc: "2.0", id, result: { transactionHash, blockNumber: "0xa", blockHash: hash("33"), status: "0x1", logs: [] } });
+      case "eth_getTransactionByHash": return Response.json({ jsonrpc: "2.0", id, result: {
+        hash: transactionHash, from: recipient, to: recipient, nonce: "0x0", value: "0x0", gas: "0x5208", input: "0x", type: "0x2",
+        maxFeePerGas: "0x1", maxPriorityFeePerGas: "0x1", chainId: "0x1", blockHash: null, blockNumber: null, transactionIndex: null,
+        v: "0x0", r: hash("44"), s: hash("55"),
+      } });
+      default: assert.fail(method);
+    }
+  });
+  const result = data(await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: "0x01" } }));
+  assert.equal(result.status, "confirmed");
+  assert.equal(result.transaction_hash, transactionHash);
+  assert.equal(receipts, 3);
 });
 
 test("broadcast_transaction distinguishes a mined replacement from an unrelated or incomplete receipt", { timeout: 2_000 }, async t => {
