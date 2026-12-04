@@ -390,10 +390,13 @@ export class WalletService {
         return result(r);
       }
       assertSpendPolicyLive(limits, r);
-      const holder = earliestMainNonce(journal);
-      if (holder) throw mainNoncePending(holder, "retry this request");
-      // Only x402 payments, on their own lanes, can be pending here. Read the chain only when one is.
-      if (journal.data.records.some(o => ownsNonce(o.status))) assertDeploysOnce((await this.chain.state(s.envelope).catch((error: unknown) => { throw rpcOutage(error); })).deployed, journal);
+      // Read the chain only when a request is pending: a main-lane one may wait above the account nonce, which this request then fills.
+      if (journal.data.records.some(o => ownsNonce(o.status))) {
+        const current = await this.chain.state(s.envelope).catch((error: unknown) => { throw rpcOutage(error); });
+        const holder = mainNonceHolder(journal, current.nonce);
+        if (holder) throw mainNoncePending(holder, "retry this request");
+        assertDeploysOnce(current.deployed, journal);
+      }
       // Rejected new registry requests must not consume journal capacity. An existing record is checked below, where a failure closes it.
       const existing = !!r;
       if (!existing && intent.kind === "link_agent") {
@@ -430,7 +433,7 @@ export class WalletService {
         if (existing && isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent);
         const state = await this.chain.state(s.envelope);
         const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state);
-        const previous = earliestMainNonce(journal);
+        const previous = mainNonceHolder(journal, state.nonce);
         if (previous) throw mainNoncePending(previous, "retry this request");
         assertDeploysOnce(state.deployed, journal);
         const used = journal.used();
@@ -465,7 +468,7 @@ export class WalletService {
         if (isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent, fresh);
         if (kind === "swap") await this.chain.verifySwap(s.envelope, intent, limits, fresh);
         const freshBalances = await this.spendingBalances(journal, this.balanceTokens(limits), fresh);
-        const reopened = earliestMainNonce(journal);
+        const reopened = mainNonceHolder(journal, fresh.nonce);
         if (reopened) throw mainNoncePending(reopened, "retry this request");
         assertDeploysOnce(fresh.deployed, journal);
         assertSpendPolicyLive(limits, r);
@@ -1641,6 +1644,16 @@ function earliestMainNonce(journal: Journal): OperationRecord | undefined {
     if (holdsMainNonce(record) && (!earliest || BigInt(record.nonce!) < BigInt(earliest.nonce!))) earliest = record;
   }
   return earliest;
+}
+
+/**
+ * The pending main-lane request a new request must wait for, given the account's main nonce. A reorg can reopen a
+ * request above that nonce, when another copy of the account used the nonce below it; this wallet cannot send the
+ * reopened request until that nonce is used, so a new request may fill it. Every pending reservation still counts.
+ */
+function mainNonceHolder(journal: Journal, nonce: bigint): OperationRecord | undefined {
+  const earliest = earliestMainNonce(journal);
+  return earliest && BigInt(earliest.nonce!) <= nonce ? earliest : undefined;
 }
 
 function assertCurrentNonce(journal: Journal, record: OperationRecord, state: ChainState, next: string): void {

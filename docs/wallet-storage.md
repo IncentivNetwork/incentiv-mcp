@@ -286,7 +286,10 @@ wallet searches the EntryPoint's events from the block the operation was signed 
 once its nonce has been used. Disabling prevents either from being rebroadcast by this wallet; an x402 payment the seller holds can still settle after its seller deadline if its nonce has yet to be consumed.
 For new settlements the wallet rechecks the receipt block and nonce until the
 settlement is 128 blocks deep. A reorg can reopen the request and restore its
-reservations. If a different canonical EntryPoint operation consumed the
+reservations. A reopened request can sit above the account's nonce, when another
+copy of the account used the nonce below it; a new request then signs at that
+nonce, with the reopened request's reservation still counted, and the reopened
+request is retried once the new one settles. If a different canonical EntryPoint operation consumed the
 account's exact main nonce, the request becomes superseded and reports that
 operation's hash as `external_user_op_hash`. The most one of its signed candidates
 could have spent counts against the daily budget for 24 hours, because the wallet
