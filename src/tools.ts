@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { setTimeout as sleep } from "node:timers/promises";
 import { publicErrorMessage, publicServiceUrl } from "./public-output.js";
 import { WormholeScreening, type WormholeReport } from "./wormhole-screening.js";
 import { NetworkError, networkStatusFields, verifyNetwork } from "./network.js";
@@ -15,6 +16,7 @@ import {
   RpcRequestError,
   type Address,
   type Hex,
+  type TransactionReceipt,
 } from "viem";
 import type { Ctx, TokenInfo } from "./context.js";
 import { NATIVE } from "./context.js";
@@ -1344,6 +1346,16 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       let attempted = false;
       let hash: Hex | undefined;
       let replacedBy: Hex | undefined;
+      /** A mined receipt of this transaction, or of the replacement viem saw. */
+      const settle = (receipt: TransactionReceipt, sent: Hex) => {
+        const mined = typeof receipt.blockNumber === "bigint" && /^0x[0-9a-f]{64}$/i.test(receipt.blockHash)
+          && (receipt.status === "success" || receipt.status === "reverted");
+        const receiptHash = mined && typeof receipt.transactionHash === "string" ? receipt.transactionHash.toLowerCase() : undefined;
+        if (!receiptHash) return undefined;
+        if (receiptHash === sent.toLowerCase()) return { confirmed: receipt, replacement: undefined };
+        if (replacedBy && /^0x[0-9a-f]{64}$/i.test(replacedBy) && receiptHash === replacedBy.toLowerCase()) return { confirmed: undefined, replacement: receipt };
+        return undefined;
+      };
       const receipt = await withBroadcastDeadline(async signal => {
         if (remote) await verifyNetwork(cfg, undefined, { remoteChain: chainName, includeLocal: false }, signal);
         signal.throwIfAborted();
@@ -1373,11 +1385,9 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
             hash: hash!, signal, timeout: 0,
             onReplaced: ({ transaction }) => { replacedBy = transaction.hash; },
           }).catch(() => undefined);
-          if (found) return found;
-          await new Promise<void>(resolve => {
-            const timer = setTimeout(resolve, RECEIPT_RETRY_MS);
-            signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
-          });
+          // A pending or unrelated receipt says nothing yet, so it is waited past like a failed read.
+          if (found && settle(found, hash!)) return found;
+          await sleep(RECEIPT_RETRY_MS, undefined, { signal }).catch(() => undefined);
         }
       });
       if (!hash) {
@@ -1389,12 +1399,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           next_step: "The RPC did not acknowledge this signed transaction. Check its status before retrying.",
         }), isError: true };
       }
-      const mined = receipt && typeof receipt.blockNumber === "bigint" && /^0x[0-9a-f]{64}$/i.test(receipt.blockHash)
-        && (receipt.status === "success" || receipt.status === "reverted") ? receipt : undefined;
-      const receiptHash = typeof mined?.transactionHash === "string" ? mined.transactionHash.toLowerCase() : undefined;
-      const confirmed = receiptHash === hash.toLowerCase() ? mined : undefined;
-      const replacement = receiptHash && replacedBy && /^0x[0-9a-f]{64}$/i.test(replacedBy)
-        && receiptHash === replacedBy.toLowerCase() && !confirmed ? mined : undefined;
+      const { confirmed, replacement } = (receipt && settle(receipt, hash)) || {};
       return ok({
         action: "TRANSACTION BROADCAST",
         chain: remote ? remote.name : cfg.identity.name,

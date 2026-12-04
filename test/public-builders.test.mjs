@@ -630,14 +630,18 @@ test("broadcast_transaction keeps waiting for the receipt after a failed read", 
   assert.equal(receipts, 3);
 });
 
-test("broadcast_transaction distinguishes a mined replacement from an unrelated or incomplete receipt", { timeout: 2_000 }, async t => {
+test("broadcast_transaction distinguishes a mined replacement from an unrelated or incomplete receipt", { timeout: 5_000 }, async t => {
   const ctx = new Ctx(MAINNET), client = await connect(t, ctx);
   const original = hash("11"), replacement = hash("22");
   const receipt = { transactionHash: replacement, blockNumber: "0xa", blockHash: hash("33"), status: "0x1", logs: [] };
   const transaction = { hash: original, nonce: "0x0", from: account, to: recipient, value: "0x1", input: "0x", blockNumber: null };
-  let immediateReceipt;
+  let immediateReceipt, receiptReads = 0, deadlineMs = 100;
+  // An incomplete or unrelated receipt is waited past until the deadline, so keep the deadline short.
+  const setTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => setTimeout(callback, ms === 45_000 ? deadlineMs : ms, ...args));
   t.mock.method(globalThis, "fetch", async (_url, { body }) => {
     const { method, params } = JSON.parse(body);
+    if (method === "eth_getTransactionReceipt") receiptReads++;
     switch (method) {
       case "eth_sendRawTransaction": return Response.json({ result: original });
       case "eth_getTransactionReceipt": return Response.json({ result: immediateReceipt ?? (params[0] === replacement ? receipt : null) });
@@ -665,7 +669,11 @@ test("broadcast_transaction distinguishes a mined replacement from an unrelated 
     { ...receipt, transactionHash: original, blockHash: null },
   ]) {
     immediateReceipt = invalid;
+    receiptReads = 0;
+    // One case outlasts the one-second pause, to show the wait goes on past an unsettled receipt.
+    deadlineMs = invalid === receipt ? 1_500 : 100;
     const pending = await call();
+    if (invalid === receipt) assert.ok(receiptReads > 1);
     assert.match(pending.status, /confirmation pending/);
     assert.equal(pending.transaction_hash, original);
     assert.equal(pending.block_number, undefined);
