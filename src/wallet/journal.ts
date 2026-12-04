@@ -202,8 +202,9 @@ export class Journal {
     const ids = new Set();
     for (const record of data.records) {
       const manifest = record.manifestId ?? data.manifestId;
-      // An x402 payment can hold its nonce lane again after a capability approval: a reorg can undo its confirmation.
-      // Every send checks it against the current configuration, so an earlier approved manifest is enough.
+      // An x402 payment, or a main-lane request this build settled, can hold its nonce again after a capability approval:
+      // a reorg can undo its settlement. Every send checks it against the current configuration, so an earlier approved
+      // manifest is enough.
       const compatiblePending = (wallet.networkIdentity.networkId === CURRENT_ACCOUNT_NETWORK_ID && upgrade?.manifestId === wallet.approvedCapabilityManifestId && upgrade.previousManifestId === manifest) || record.intent.kind === "x402_payment" || record.settledBlockHash !== undefined;
       if (ids.has(record.requestId) || record.intentHash !== digest(record.intent) || record.sequence > data.sequence || !journalApprovesManifest(data, manifest) || (ownsNonce(record.status) && (!record.operation || !record.userOpHash || record.nonce === undefined || (manifest !== wallet.approvedCapabilityManifestId && !compatiblePending)))) throw new WalletError("wallet_recovery_required", "Invalid journal record");
       ids.add(record.requestId);
