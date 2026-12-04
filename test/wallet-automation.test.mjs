@@ -237,6 +237,7 @@ test("a reorg holds a signed replacement until the earlier main nonce settles", 
   nonce = 0n;
   canonical = `0x${"33".repeat(32)}`;
   await assert.rejects(f.service.resolve(later, password), { code: "operation_pending", message: new RegExp(earlier) });
+  await assert.rejects(f.service.reviewReplacement(later), { code: "operation_pending", message: new RegExp(earlier) });
   assert.equal(f.submissions.length, 2);
 
   nonce = 1n;
