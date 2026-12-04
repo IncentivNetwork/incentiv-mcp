@@ -268,6 +268,38 @@ test("journal admission preserves room for a pending receipt when no completed r
   assert.equal(f.submissions.length, 1);
 });
 
+test("a journal from version 0.4.0 at the hard limit saves its pending receipt once its transfers leave the spend window", async t => {
+  const f = await fixture(t), id = randomUUID();
+  await f.service.send("transfer", args(id));
+  // Version 0.4.0 kept no receipt block for main-lane settlements, so they stay live for the 24-hour spend window.
+  // Here they fill the journal to within a few bytes of its limit while this transfer still waits for its receipt.
+  const fill = padding => f.store.session(async s => {
+    const journal = await Journal.open(s), pending = journal.data.records.find(record => record.requestId === id);
+    journal.data.records = [pending];
+    for (let i = 0; i < 4; i++) {
+      const settled = { ...structuredClone(pending), requestId: randomUUID(), status: "confirmed", userOpHash: `0x${(16 + i).toString(16).repeat(32)}`,
+        transactionHash: `0x${(32 + i).toString(16).repeat(32)}`, consumed: { native: "100" }, consumedAt: Date.now() };
+      settled.operation.padding = "0".repeat(i ? 4 * 1024 * 1024 : padding);
+      journal.data.records.push(settled);
+    }
+    journal.data.sequence++; await journal.save();
+    return journal.bytes;
+  });
+  const full = await fill(16 * 1024 * 1024 - 64 - await fill(0));
+  assert.ok(full > 16 * 1024 * 1024 - 128 && full <= 16 * 1024 * 1024);
+  f.setReceipt({ success: true, actualGasCost: 150n, transactionHash: `0x${"99".repeat(32)}` });
+  // Inside the window nothing can be compacted, so the receipt does not fit and the journal stays as it was.
+  await assert.rejects(f.service.operation(id), { code: "wallet_recovery_required" });
+  assert.equal((await journalOf(f)).records.find(record => record.requestId === id).status, "submitted");
+  // A day later the same call compacts those transfers before it records the receipt.
+  const now = Date.now;
+  Date.now = () => now() + UNSIGNED_RETENTION_MS;
+  try { assert.equal((await f.service.operation(id)).status, "confirmed"); } finally { Date.now = now; }
+  const after = await journalOf(f);
+  assert.deepEqual(after.records.map(record => record.requestId), [id]);
+  assert.ok(after.bytes < 64 * 1024);
+});
+
 test("compacted history keeps native replacements, superseded gas, external supersessions and reopenable settlements as the live record shows them", async t => {
   const f = await fixture(t), id = randomUUID(), nativeId = randomUUID(), supersededId = randomUUID(), externalId = randomUUID(), reopenable = randomUUID();
   await f.service.send("transfer", args(id));
