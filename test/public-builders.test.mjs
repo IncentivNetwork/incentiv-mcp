@@ -291,13 +291,14 @@ test("gas options abort a hanging fee or paymaster read and keep the priced opti
   assert.equal(aborted, 4);
 });
 
-test("a stalled seed balance does not block pricing explorer tokens", { timeout: 2_000 }, async t => {
+test("stalled seed reads leave other slots available for explorer tokens", { timeout: 2_000 }, async t => {
   const ctx = new Ctx(structuredClone(MAINNET)), optional = indivisible;
   const wcent = ctx.config.manifest.contracts.wcent.address;
-  const deadline = new AbortController(), timeout = AbortSignal.timeout;
+  let deadline;
+  const timeout = AbortSignal.timeout;
   t.mock.method(AbortSignal, "timeout", ms => ms === 45_000 ? deadline.signal : timeout(ms));
   ctx.indexer.sampleAssetAddresses = async () => ({ addresses: [optional], truncated: false });
-  const balanceStarted = Promise.withResolvers(), optionalBalance = Promise.withResolvers();
+  let mode, stalled, optionalBalance;
   ctx.deadlineClient = () => ({
     getBlock: async () => ({ baseFeePerGas: 1n }),
     getBalance: async () => 1n,
@@ -308,7 +309,12 @@ test("a stalled seed balance does not block pricing explorer tokens", { timeout:
         case "overheadGas": return 50_000n;
         case "maxVerificationGas": return 1_000_000n;
         case "requiredPaymentUsdc": return 50_000n;
-        case "decimals": return 6;
+        case "decimals":
+          if (mode === "price" && address === usdc) {
+            stalled.resolve();
+            return new Promise(() => {});
+          }
+          return 6;
         case "symbol":
         case "name": return address === wcent ? "WCENT" : address === usdc ? "USDC" : "OPTIONAL";
         case "allowedPaymentToken": return args[0] === optional;
@@ -316,8 +322,8 @@ test("a stalled seed balance does not block pricing explorer tokens", { timeout:
         case "quoteExactInputSingle": return [args[0].tokenIn === usdc ? 500_000n : 1_000_000n];
         case "balanceOf":
           if (address === optional) optionalBalance.resolve();
-          if (address === usdc) {
-            balanceStarted.resolve();
+          if (mode === "balance" && address === usdc) {
+            stalled.resolve();
             return new Promise(() => {});
           }
           return 1_000_000n;
@@ -326,15 +332,22 @@ test("a stalled seed balance does not block pricing explorer tokens", { timeout:
     },
   });
   const client = await connect(t, ctx);
-  const response = client.callTool({ name: "get_gas_payment_options", arguments: { address: account } });
-  await balanceStarted.promise;
-  await optionalBalance.promise;
-  await new Promise(resolve => setImmediate(resolve));
-  deadline.abort();
-  const result = data(await response);
-  assert.deepEqual(result.options.map(option => option.token), ["CENT", "USDC", "WCENT", "OPTIONAL"]);
-  assert.equal(result.options.find(option => option.token === "USDC").balance_available, false);
-  assert.equal(result.options.find(option => option.token === "OPTIONAL").balance_available, true);
+  for (mode of ["price", "balance"]) {
+    deadline = new AbortController();
+    stalled = Promise.withResolvers();
+    optionalBalance = Promise.withResolvers();
+    const response = client.callTool({ name: "get_gas_payment_options", arguments: { address: account } });
+    await stalled.promise;
+    await optionalBalance.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    deadline.abort();
+    const result = data(await response);
+    assert.deepEqual(result.options.map(option => option.token),
+      mode === "price" ? ["CENT", "WCENT", "OPTIONAL"] : ["CENT", "USDC", "WCENT", "OPTIONAL"]);
+    assert.deepEqual(result.temporarily_unavailable, mode === "price" ? [usdc] : []);
+    if (mode === "balance") assert.equal(result.options.find(option => option.token === "USDC").balance_available, false);
+    assert.equal(result.options.find(option => option.token === "OPTIONAL").balance_available, true);
+  }
 });
 
 test("explorer token sampling reports a cut page or a following page as truncated", async t => {

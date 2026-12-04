@@ -648,48 +648,42 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         for (const address of [pricing?.pmCfg.usdcToken, cfg.manifest.contracts.wcent.address, ...configuredTokens]) {
           if (typeof address === "string" && isAddress(address) && !/^0x0{40}$/i.test(address)) addresses.set(address.toLowerCase(), getAddress(address));
         }
-        const pricedOptions: { token: TokenInfo; amount: bigint; balance: Promise<bigint | undefined> }[] = [];
-        // Bound optional balance reads independently of pricing batches.
-        const activeBalances = new Set<Promise<bigint | undefined>>();
-        const queueBalance = async (token: TokenInfo) => {
-          while (activeBalances.size >= 4) await Promise.race(activeBalances);
-          const read = readBalance(token);
-          if (!read) return;
-          activeBalances.add(read);
-          try { return await read; }
-          finally { activeBalances.delete(read); }
+        // Separate four-slot queues keep a stalled price or balance from blocking other available slots.
+        const queued = <T>() => {
+          const active = new Set<Promise<T>>();
+          return async (read: () => Promise<T>) => {
+            while (active.size >= 4) await Promise.race(active);
+            const pending = read();
+            active.add(pending);
+            try { return await pending; }
+            finally { active.delete(pending); }
+          };
         };
-        const temporarilyUnavailable: Address[] = [];
-        const priceBatch = async (candidates: Address[]) => {
-          if (!pricing) return;
-          for (let start = 0; start < candidates.length; start += 4) {
-            if (signal.aborted) {
-              temporarilyUnavailable.push(...candidates.slice(start));
-              break;
-            }
-            const batch = await Promise.all(candidates.slice(start, start + 4).map(async address => {
-              try {
-                const priced = await withinDeadline(async () => {
-                  const token = await ctx.resolveToken(address, { loadExplorer: false, client: rpc.client });
-                  signal.throwIfAborted();
-                  return { token, amount: await computeGasTokenAmount(rpc, pricing.pmCfg, token, pricing.requiredUsdc) };
-                });
-                if (!priced) return { unavailable: address };
-                return { option: { ...priced, balance: queueBalance(priced.token) } };
-              } catch (error) {
-                return signal.aborted || isTransportFailure(error) ? { unavailable: address } : {};
-              }
-            }));
-            for (const result of batch) {
-              if (result.option) pricedOptions.push(result.option);
-              if (result.unavailable) temporarilyUnavailable.push(result.unavailable);
-            }
+        const queueBalance = queued<bigint | undefined>();
+        const readPrice = async (address: Address) => {
+          if (!pricing) return {};
+          try {
+            const priced = await withinDeadline(async () => {
+              const token = await ctx.resolveToken(address, { loadExplorer: false, client: rpc.client });
+              signal.throwIfAborted();
+              return { token, amount: await computeGasTokenAmount(rpc, pricing.pmCfg, token, pricing.requiredUsdc) };
+            });
+            if (!priced) return { unavailable: address };
+            const balance = queueBalance(async () => readBalance(priced.token));
+            return { option: { ...priced, balance } };
+          } catch (error) {
+            return signal.aborted || isTransportFailure(error) ? { unavailable: address } : {};
           }
         };
-        await priceBatch([...addresses.values()]);
+        const queuePrice = queued<Awaited<ReturnType<typeof readPrice>>>();
+        const price = (address: Address) => queuePrice(() => readPrice(address));
+        const seeds = Promise.all([...addresses.values()].map(price));
         const discovery = await discover;
         const additional = discovery?.addresses.filter(address => !addresses.has(address.toLowerCase())) ?? [];
-        await priceBatch(additional.slice(0, maxAdditionalTokens).map(address => getAddress(address)));
+        const sampled = Promise.all(additional.slice(0, maxAdditionalTokens).map(address => price(getAddress(address))));
+        const results = [...await seeds, ...await sampled];
+        const pricedOptions = results.flatMap(result => result.option ? [result.option] : []);
+        const temporarilyUnavailable = results.flatMap(result => result.unavailable ? [result.unavailable] : []);
         const options: Record<string, unknown>[] = await Promise.all(pricedOptions.map(async ({ token, amount, balance: pending }) => {
           const balance = await pending;
           const report = screening.report();
