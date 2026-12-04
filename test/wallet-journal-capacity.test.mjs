@@ -268,12 +268,12 @@ test("journal admission preserves room for a pending receipt when no completed r
   assert.equal(f.submissions.length, 1);
 });
 
-test("compacted history keeps native replacements, superseded gas and reopenable settlements as the live record shows them", async t => {
-  const f = await fixture(t), id = randomUUID(), nativeId = randomUUID(), supersededId = randomUUID(), reopenable = randomUUID();
+test("compacted history keeps native replacements, superseded gas, external supersessions and reopenable settlements as the live record shows them", async t => {
+  const f = await fixture(t), id = randomUUID(), nativeId = randomUUID(), supersededId = randomUUID(), externalId = randomUUID(), reopenable = randomUUID();
   await f.service.send("transfer", args(id));
   f.setReceipt({ success: true, actualGasCost: 150n, transactionHash: `0x${"77".repeat(32)}` });
   assert.equal((await f.service.operation(id)).status, "confirmed");
-  const native = `0x${"c1".repeat(32)}`, review = `0x${"c2".repeat(32)}`, own = `0x${"c3".repeat(32)}`;
+  const native = `0x${"c1".repeat(32)}`, review = `0x${"c2".repeat(32)}`, own = `0x${"c3".repeat(32)}`, outside = `0x${"c4".repeat(32)}`;
   await f.store.session(async s => {
     const journal = await Journal.open(s), [current] = journal.data.records;
     current.settlementFinal = true;
@@ -284,15 +284,21 @@ test("compacted history keeps native replacements, superseded gas and reopenable
     // This wallet's own replacement superseded the original, so its gas is the request's cost.
     const superseded = { ...structuredClone(current), requestId: supersededId, status: "superseded", consumed: { native: "420" },
       replacement: { operation: { signature: "0x01" }, userOpHash: own, maxGasCost: "500", signed: true, expiresAt: Date.now() } };
-    journal.data.records.push(nativeSettled, superseded);
+    // An operation from outside this wallet took the nonce, so the gas it spent is not this request's cost.
+    const external = { ...structuredClone(current), requestId: externalId, status: "superseded", consumed: { native: "420" }, externalUserOpHash: outside };
+    journal.data.records.push(nativeSettled, superseded, external);
     journal.data.sequence++; await journal.save();
   });
-  const keys = ["request_id", "status", "transaction_hash", "replacement_user_op_hash", "settled_replacement_user_op_hash",
+  const keys = ["request_id", "status", "transaction_hash", "external_user_op_hash", "replacement_user_op_hash", "settled_replacement_user_op_hash",
     "prior_native_replacement_hashes", "prior_replacement_user_op_hash", "actual_native_gas_cost_wei"];
   const view = o => Object.fromEntries(keys.map(k => [k, o[k]]));
-  const live = { native: view(await f.service.operation(native)), superseded: view(await f.service.operation(supersededId)) };
+  const live = {
+    native: view(await f.service.operation(native)), superseded: view(await f.service.operation(supersededId)), external: view(await f.service.operation(outside)),
+  };
   assert.equal(live.native.settled_replacement_user_op_hash, native);
   assert.equal(live.superseded.actual_native_gas_cost_wei, "420");
+  assert.equal(live.external.request_id, externalId);
+  assert.equal(live.external.actual_native_gas_cost_wei, undefined);
 
   await f.store.session(async s => {
     const journal = await Journal.open(s);
@@ -309,7 +315,7 @@ test("compacted history keeps native replacements, superseded gas and reopenable
     const journal = await Journal.open(s);
     await journal.save();
     assert.deepEqual(journal.data.records.map(r => r.requestId), [reopenable]);
-    assert.deepEqual(journal.data.mainArchive.map(r => r.requestId).sort(), [id, nativeId, supersededId].sort());
+    assert.deepEqual(journal.data.mainArchive.map(r => r.requestId).sort(), [id, nativeId, supersededId, externalId].sort());
   });
 
   const archivedNative = await f.service.operation(native);
@@ -319,5 +325,8 @@ test("compacted history keeps native replacements, superseded gas and reopenable
   assert.equal(archivedSuperseded.archived, true);
   assert.deepEqual(view(archivedSuperseded), live.superseded);
   assert.equal((await f.service.operation(own)).request_id, supersededId);
+  const archivedExternal = await f.service.operation(outside);
+  assert.equal(archivedExternal.archived, true);
+  assert.deepEqual(view(archivedExternal), live.external);
   await assert.rejects(f.service.reviewReplacement(id), e => e.code === "operation_pending" && /already ended as confirmed and holds no nonce/.test(e.message));
 });
