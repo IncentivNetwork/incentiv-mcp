@@ -921,13 +921,14 @@ export class WalletService {
     if (journal.bytes > X402_JOURNAL_BYTES) throw new WalletError("policy_denied", "The wallet's operation history is nearly full, so x402 payments pause; transfers still work. Nothing was paid. The user can free room by clearing old archived payments with incentiv-mcp wallet x402 clear-archive in their own terminal");
     const paymentId = `0x${randomBytes(32).toString("hex")}` as Hex;
     const preparedOffers = new Map<string, {
-      validUntil: number; laneNonce: bigint; prepared: Awaited<ReturnType<WalletChain["build"]>>;
+      validUntil: number; laneNonce: bigint; prepared: Awaited<ReturnType<WalletChain["build"]>>; rejected?: true;
     }>();
-    let firstRefusal: { record: OperationRecord; error: WalletError } | undefined, built = 0;
+    let firstRefusal: { record: OperationRecord; error: WalletError } | undefined, built = 0, untried = 0;
     const clearProbe = () => {
       if (journal.data.probes) journal.data.probes = journal.data.probes.filter(p => p.requestId !== requestId);
     };
-    for (const { option: accepted } of allowed.length ? allowed : sized.slice(0, 1)) {
+    const offers = allowed.length ? allowed : sized.slice(0, 1);
+    for (const [index, { option: accepted }] of offers.entries()) {
       assertX402Active(signal);
       assertPolicyLive(limits, "nothing was paid");
       const payTo = getAddress(accepted.payTo).toLowerCase();
@@ -943,6 +944,8 @@ export class WalletService {
       const previous = preparedOffers.get(buildKey);
       // A build is shared only while half its window is left, so the checks after it cannot run it out.
       const cached = previous && previous.validUntil > now + Math.max(5, Math.ceil(accepted.maxTimeoutSeconds / 2)) ? previous : undefined;
+      // Simulation is deterministic for one operation: offers sharing a rejected build are refused the same way.
+      if (cached?.rejected) continue;
       const validUntil = cached?.validUntil ?? now + accepted.maxTimeoutSeconds;
       // The seller chooses the size of its terms; terms too large to journal are its error, not this wallet's.
       const parsed = intentSchema.safeParse({
@@ -953,7 +956,7 @@ export class WalletService {
       if (!parsed.success) throw new WalletError("x402_invalid_response", "The resource's payment terms or URL are too large to record; nothing was paid");
       const intent = parsed.data;
       // Each build and simulation runs under the wallet lock, so only a few offers are tried for one purchase.
-      if (!cached && ++built > MAX_X402_OFFER_BUILDS) break;
+      if (!cached && ++built > MAX_X402_OFFER_BUILDS) { untried = offers.length - index; break; }
       const r = journal.draft(requestId, intent);
       try {
         const build = async () => {
@@ -964,11 +967,11 @@ export class WalletService {
             if (error instanceof WalletError || isTransportFailure(error) || error instanceof BundlerUnavailableError) throw error;
             throw new WalletError("validation_failed", `Could not prepare the payment: ${error instanceof Error ? error.message.slice(0, 300) : "unknown error"}`);
           });
-          const candidate = { validUntil, laneNonce, prepared };
-          preparedOffers.set(buildKey, candidate);
-          return candidate;
+          preparedOffers.set(buildKey, { validUntil, laneNonce, prepared });
+          return preparedOffers.get(buildKey)!;
         };
-        const [{ laneNonce, prepared }, x402] = await Promise.all([cached ?? build(), this.x402Loader()]);
+        const [candidate, x402] = await Promise.all([cached ?? build(), this.x402Loader()]);
+        const { laneNonce, prepared } = candidate;
         try { x402.checkPaysRequirements(x402.decodePaymentOp(prepared.op as Parameters<typeof x402.decodePaymentOp>[0], xcfg), accepted); }
         catch { throw new WalletError("validation_failed", "The prepared payment does not pay exactly what the resource asked"); }
         const wire = userOpToJson(prepared.op);
@@ -993,6 +996,7 @@ export class WalletService {
         } catch (error) {
           if (!(error instanceof WalletError) || error.code !== "simulation_failed") throw error;
           assertX402Active(signal);
+          candidate.rejected = true;
           firstRefusal ??= { record: r, error };
           continue;
         }
@@ -1024,14 +1028,16 @@ export class WalletService {
       }
       return this.deliverX402(s, journal, r, req, limits, signal, true);
     }
+    // The cap leaves later offers untried; say so rather than let the refusal read as the seller's last word.
+    const capped = untried ? ` ${untried} further offer${untried === 1 ? " was" : "s were"} not tried, as only ${MAX_X402_OFFER_BUILDS} distinct payments are prepared per purchase.` : "";
     if (firstRefusal) {
       const { record, error } = firstRefusal;
       record.lastError = error.code;
       clearProbe();
       await journal.transition(record, "failed");
-      throw error;
+      throw capped ? new WalletError(error.code, `${error.detail}.${capped}`) : error;
     }
-    throw new WalletError("x402_invalid_response", "The prepared payment terms and request headers are too large to send; nothing was paid. Retry with the same request ID and fewer or shorter headers");
+    throw new WalletError("x402_invalid_response", `The prepared payment terms and request headers are too large to send for the offers tried; nothing was paid.${capped} Retry with the same request ID and fewer or shorter headers`);
   }
 
   /**

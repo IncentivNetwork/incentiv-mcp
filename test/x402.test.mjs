@@ -706,9 +706,23 @@ test("x402 builds only a few distinct offers for one purchase", async t => {
   });
   let simulated = 0;
   f.chain.simulate = async () => { simulated++; throw new WalletError("simulation_failed", "Recipient failed transfer gate simulation"); };
-  await assert.rejects(f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() }), { code: "simulation_failed" });
+  await assert.rejects(f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() }),
+    error => error.code === "simulation_failed" && /3 further offers were not tried/.test(error.detail));
   assert.equal(simulated, 6);
   assert.deepEqual((await f.records()).map(record => record.status), ["failed"]);
+});
+
+test("x402 does not simulate a shared operation again after it was rejected", async t => {
+  const f = await x402Fixture(t), mock = f.service.http;
+  const accepts = Array.from({ length: 10 }, (_, i) => ({ ...requirements, extra: { ...requirements.extra, data: String(i) } }));
+  f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: URL_ }, accepts })), truncated: false,
+  });
+  let simulated = 0;
+  f.chain.simulate = async () => { simulated++; throw new WalletError("simulation_failed", "Recipient failed transfer gate simulation"); };
+  await assert.rejects(f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() }),
+    error => error.code === "simulation_failed" && !/not tried/.test(error.detail));
+  assert.equal(simulated, 1);
 });
 
 test("x402 rebuilds a shared offer once less than half its window is left", async t => {
