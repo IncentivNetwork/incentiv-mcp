@@ -923,7 +923,7 @@ export class WalletService {
     const preparedOffers = new Map<string, {
       validUntil: number; laneNonce: bigint; prepared: Awaited<ReturnType<WalletChain["build"]>>;
     }>();
-    let firstRefusal: { record: OperationRecord; error: WalletError } | undefined;
+    let firstRefusal: { record: OperationRecord; error: WalletError } | undefined, built = 0;
     const clearProbe = () => {
       if (journal.data.probes) journal.data.probes = journal.data.probes.filter(p => p.requestId !== requestId);
     };
@@ -941,15 +941,19 @@ export class WalletService {
       const buildKey = JSON.stringify([payTo, accepted.amount, accepted.maxTimeoutSeconds]);
       const now = Math.floor(Date.now() / 1000);
       const previous = preparedOffers.get(buildKey);
-      const cached = previous && previous.validUntil > now + 5 ? previous : undefined;
+      // A build is shared only while half its window is left, so the checks after it cannot run it out.
+      const cached = previous && previous.validUntil > now + Math.max(5, Math.ceil(accepted.maxTimeoutSeconds / 2)) ? previous : undefined;
       const validUntil = cached?.validUntil ?? now + accepted.maxTimeoutSeconds;
       // The seller chooses the size of its terms; terms too large to journal are its error, not this wallet's.
       const parsed = intentSchema.safeParse({
         intentSchemaVersion: 1, kind: "x402_payment", token: xcfg.usdc.toLowerCase(), amount: accepted.amount, gasToken, to: payTo, slippageBps: 0, feeTier: 3000,
         x402: { url: recordedUrl(req.url), origin: req.origin, method: req.method, request, maxAmount: maxAmount.toString(), accepted: JSON.stringify(accepted), ...(required.resource ? { resource: JSON.stringify(required.resource) } : {}), paymentId, validUntil },
       });
-      if (!parsed.success) continue;
+      // Every offer's terms were sized above, so a record that cannot be kept is the request's, not this offer's.
+      if (!parsed.success) throw new WalletError("x402_invalid_response", "The resource's payment terms or URL are too large to record; nothing was paid");
       const intent = parsed.data;
+      // Each build and simulation runs under the wallet lock, so only a few offers are tried for one purchase.
+      if (!cached && ++built > MAX_X402_OFFER_BUILDS) break;
       const r = journal.draft(requestId, intent);
       try {
         const build = async () => {
@@ -1639,6 +1643,8 @@ const answerAdvice = (req: X402Request) => replayable(req) ? "retry this request
  * slow settlement still returns the answer instead of finishing after the wallet stopped waiting.
  */
 const PAID_REQUEST_TIMEOUT_MS = 90_000;
+/** Distinct payment operations built and checked for one purchase before the remaining offers are left untried. */
+const MAX_X402_OFFER_BUILDS = 6;
 /** Quotes and unpaid purchase requests share a 30-second timeout. */
 const UNPAID_REQUEST_TIMEOUT_MS = 30_000;
 /**

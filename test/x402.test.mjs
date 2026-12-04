@@ -18,7 +18,7 @@ import { checkHeaders, checkResourceUrl, isPublicAddress } from "../src/x402/htt
 import { NOT_SENT } from "../src/x402/http.ts";
 import { parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, sizeRequirements, x402Config, X402_NETWORK, X402_SCHEME } from "../src/x402/protocol.ts";
 import { facilitatorUrl } from "../src/x402/discovery.ts";
-import { usdcAmount, x402Request } from "../src/x402/request.ts";
+import { recordedUrl, usdcAmount, x402Request } from "../src/x402/request.ts";
 import { registerX402Tools } from "../src/x402/tools.ts";
 import { discoverResources } from "../src/x402/discovery.ts";
 import { spawn } from "node:child_process";
@@ -696,6 +696,56 @@ test("x402 can pay another eligible offer after deterministic simulation rejecti
   assert.deepEqual(simulated, [recipient, seller]);
   assert.deepEqual(f.seen.payments.map(payment => payment.accepted.payTo), [seller]);
   assert.deepEqual((await f.records()).map(record => record.intent.to), [seller]);
+});
+
+test("x402 builds only a few distinct offers for one purchase", async t => {
+  const f = await x402Fixture(t), mock = f.service.http;
+  const accepts = Array.from({ length: 9 }, (_, i) => ({ ...requirements, payTo: `0x${(i + 16).toString(16).padStart(40, "0")}` }));
+  f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: URL_ }, accepts })), truncated: false,
+  });
+  let simulated = 0;
+  f.chain.simulate = async () => { simulated++; throw new WalletError("simulation_failed", "Recipient failed transfer gate simulation"); };
+  await assert.rejects(f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() }), { code: "simulation_failed" });
+  assert.equal(simulated, 6);
+  assert.deepEqual((await f.records()).map(record => record.status), ["failed"]);
+});
+
+test("x402 rebuilds a shared offer once less than half its window is left", async t => {
+  const f = await x402Fixture(t), mock = f.service.http, build = f.chain.build;
+  const oversized = { ...requirements, extra: { ...requirements.extra, data: "x".repeat(7_400) } };
+  const fitting = { ...requirements, extra: { ...requirements.extra, data: "x".repeat(5_700) } };
+  const refused = { ...requirements, payTo: recipient };
+  f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify({
+      x402Version: 2, resource: { url: URL_, description: "Weather" }, accepts: [oversized, refused, fitting],
+    })), truncated: false,
+  });
+  const now = Date.now;
+  let offset = 0;
+  t.mock.method(Date, "now", () => now() + offset);
+  const simulate = f.chain.simulate;
+  f.chain.simulate = async validated => {
+    const transfer = decodeFunctionData({ abi: erc20Abi, data: validated.calls.at(-1).data });
+    if (transfer.args[0].toLowerCase() !== recipient.toLowerCase()) return simulate(validated);
+    // The refused offer takes most of the shared build's window.
+    offset = (requirements.maxTimeoutSeconds - 50) * 1000;
+    throw new WalletError("simulation_failed", "Recipient failed transfer gate simulation");
+  };
+  let builds = 0;
+  f.chain.build = (...params) => { builds++; return build(...params); };
+  const headers = { "x-pad-a": "x".repeat(1800), "x-pad-b": "x".repeat(1800) };
+  const result = await f.service.payX402({ url: URL_, headers, max_amount: "0.05", request_id: randomUUID() });
+  assert.equal(result.status, "submitted");
+  assert.equal(builds, 3);
+  assert.equal(f.seen.payments[0].accepted.extra.data, fitting.extra.data);
+});
+
+test("a resource URL longer than the journal keeps is recorded cut, and the purchase proceeds", async t => {
+  assert.equal(recordedUrl(`https://example.com/${"a".repeat(2100)}`).length, 2048);
+  const f = await x402Fixture(t), url = `${URL_}/${"a".repeat(2100)}`;
+  assert.equal((await f.service.payX402({ url, max_amount: "0.05", request_id: randomUUID() })).status, "submitted");
+  assert.equal((await f.records())[0].intent.x402.url.length, 2048);
 });
 
 test("x402 quotes exclude terms that cannot be recorded or fit a signature", async t => {
