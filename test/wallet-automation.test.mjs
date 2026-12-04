@@ -395,7 +395,7 @@ test("a new request fills an unused nonce below a request a reorg reopened, whic
   assert.equal((await f.service.operation(reopened)).status, "confirmed");
   nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled.delete(reopened);
   assert.equal((await f.service.operation(reopened)).status, "submission_unknown");
-  await assert.rejects(f.service.send("transfer", args(reopened)), { code: "operation_pending", message: /earlier nonce/ });
+  await assert.rejects(f.service.send("transfer", args(reopened)), { code: "operation_pending", message: /A new request can use that nonce/ });
 
   // The reopened request's reservation still counts beside the new one.
   balance = 2000n;
@@ -437,6 +437,8 @@ test("filling an unused nonce below a reopened request deploys an account the re
   await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "operation_pending", message: new RegExp(reopened) });
   readable = true; block = 11n;
   await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "operation_pending", message: new RegExp(reopened) });
+  // Its own retry then says to wait as well, rather than sending the caller to a new request.
+  await assert.rejects(f.service.send("transfer", args(reopened)), { code: "operation_pending", message: /wait for it to settle/ });
   assert.equal(f.submissions.length, 1);
 
   block = 12n;

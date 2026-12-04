@@ -1673,7 +1673,9 @@ function assertCurrentNonce(journal: Journal, record: OperationRecord, state: Ch
   if (state.nonce > nonce) throw new WalletError("operation_pending", "The operation nonce has already moved; reconcile before retrying");
   const earlier = record.intent.kind === "x402_payment" ? undefined : earliestMainNonce(journal);
   if (earlier && BigInt(earlier.nonce!) < nonce) throw mainNoncePending(earlier, next);
-  if (earlier) throw new WalletError("operation_pending", "An earlier nonce is still unused, so this request cannot be sent yet. A new request can use that nonce; retry this one once it settles");
+  // A head below the block this request was signed at may only lag, and a new request then waits too (mainNonceHolder).
+  const lagging = record.fromBlock !== undefined && state.block < BigInt(record.fromBlock);
+  if (earlier && !lagging) throw new WalletError("operation_pending", "An earlier nonce is still unused, so this request cannot be sent yet. A new request can use that nonce; retry this one once it settles");
   throw new WalletError("operation_pending", "An earlier nonce is still unused; wait for it to settle before retrying");
 }
 
