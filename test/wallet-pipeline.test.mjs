@@ -44,6 +44,45 @@ test("ambiguous broadcast retries identical signed bytes, preserves reservations
   });
 });
 
+test("changing policy requires reviewing the same request under the new limits before approving", async t => {
+  const f = await fixture(t), id = randomUUID();
+  const transfer = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  const currentRecord = async () => (await f.service.review(id)).records[0];
+  let signatures = 0;
+  const sign = f.service.signRaw.bind(f.service);
+  f.service.signRaw = (...params) => { signatures++; return sign(...params); };
+
+  const first = await f.service.send("transfer", transfer);
+  assert.deepEqual(first.reasons, ["recipient_not_allowed"]);
+  const oldReview = await currentRecord();
+  const tightened = { ...limits, tokens: { native: { ...limits.tokens.native, perTransaction: "999" } } };
+  await f.service.configure(tightened, password, false, digest([oldReview]));
+  await assert.rejects(f.service.approve(id, password, digest(await currentRecord())),
+    { code: "approval_required", message: /current wallet policy.*same request ID/ });
+
+  const retry = await f.service.send("transfer", transfer);
+  assert.equal(retry.status, "approval_required");
+  assert.deepEqual(new Set(retry.reasons), new Set(["recipient_not_allowed", "per_transaction_limit"]));
+  assert.equal(signatures, 0);
+  assert.equal(f.submissions.length, 0);
+
+  await f.service.approve(id, password, digest(await currentRecord()));
+  // An earlier release could persist approval without knowing which policy was reviewed.
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    delete journal.data.records.find(record => record.requestId === id).reviewPolicyDigest;
+    await journal.save();
+  });
+  await assert.rejects(f.service.approve(id, password, digest(await currentRecord())),
+    { code: "approval_required", message: /same request ID/ });
+  assert.equal((await f.service.send("transfer", transfer)).status, "approval_required");
+  assert.equal(signatures, 0);
+
+  await f.service.approve(id, password, digest(await currentRecord()));
+  assert.equal((await f.service.send("transfer", transfer)).status, "submitted");
+  assert.equal(signatures, 1);
+});
+
 test("disable prevents new signatures and exact rebroadcast while allowing read-only reconciliation", async t => {
   const f = await fixture(t), id = randomUUID();
   await f.service.send("transfer", args(id)); await f.store.disable();

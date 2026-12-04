@@ -408,7 +408,8 @@ export class WalletService {
       if (!existing && isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent);
       if (r?.status === "approval_required") {
         if (r.lastError === "policy_expired" || TEMPORARY_ERRORS.includes(r.lastError ?? "")) delete r.lastError;
-        if (r.approval && r.approval.policyDigest !== digest(s.envelope.policy)) delete r.approval;
+        const policyDigest = digest(s.envelope.policy);
+        if (r.approval && (r.approval.policyDigest !== policyDigest || r.reviewPolicyDigest !== policyDigest)) delete r.approval;
         if (r.approval && r.approval.expiresAt <= Date.now()) { await journal.transition(r, "expired"); return result(r); }
         await journal.transition(r, "preparing");
       }
@@ -424,6 +425,7 @@ export class WalletService {
         const open = !prepareOnly && (!journal.saved(record) || renewed) ? journal.openReviews(at) : undefined;
         if (open && open.count >= MAX_OPEN_REVIEWS) throw new WalletError("policy_denied", `${MAX_OPEN_REVIEWS} transfers or swaps already await local review or were just refused after it, so this one was not recorded. Retry after ${new Date(open.nextLapse!).toISOString()}, when the first of them lapses, or have the user approve one with incentiv-mcp wallet approve REQUEST_ID and retry that request within five minutes`);
         if (renewed) record.createdAt = at;
+        record.reviewPolicyDigest = digest(s.envelope.policy);
         await journal.transition(record, "approval_required"); return result(record);
       };
       try {
@@ -496,10 +498,15 @@ export class WalletService {
           // Only a retry under the renewed policy can continue it, so reasons found under the expired one are dropped.
           delete r.approval;
           delete r.reasons;
+          delete r.reviewPolicyDigest;
           r.lastError = "policy_expired";
           await journal.transition(r, "approval_required");
         }
-        else if (r.status === "preparing" && TEMPORARY_ERRORS.includes(failure?.code ?? "")) { r.lastError = failure!.code; if (!r.approval) delete r.reasons; await journal.transition(r, "approval_required"); }
+        else if (r.status === "preparing" && TEMPORARY_ERRORS.includes(failure?.code ?? "")) {
+          r.lastError = failure!.code;
+          if (!r.approval) { delete r.reasons; delete r.reviewPolicyDigest; }
+          await journal.transition(r, "approval_required");
+        }
         else if (r.status === "preparing") { r.lastError = failure?.code ?? "validation_failed"; await journal.transition(r, "failed"); }
         if (failure) throw failure;
         throw new WalletError("validation_failed", "Local operation preparation failed");
@@ -1194,6 +1201,10 @@ export class WalletService {
       const retry = liveTest && !!r?.approval?.liveTest && (r.status === "signed" || r.status === "submission_unknown");
       if (!r || (r.status !== "approval_required" && !retry) || !r.operation || !r.userOpHash || digest(r) !== reviewedDigest) throw new WalletError("approval_required", "Review the current locally validated operation first");
       assertNeedsApproval(r);
+      const policyDigest = digest(s.envelope.policy);
+      if (r.status === "approval_required" && r.reviewPolicyDigest !== policyDigest) {
+        throw new WalletError("approval_required", "This review does not match the current wallet policy. Retry with the same request ID to review it under the current policy");
+      }
       if (r.reasons?.includes("exposure_limit")) throw new WalletError("policy_denied", "Change exposure limits interactively or reduce wallet funding first");
       if (liveTest && (r.intent.kind !== "transfer" || r.intent.gasToken !== "native" || r.replacement)) throw new WalletError("policy_denied", "Funded test approval only permits a transfer with native gas and no replacement");
       const state = await this.chain.state(s.envelope);
@@ -1213,7 +1224,7 @@ export class WalletService {
       const approvedAt = Date.now();
       assertSpendPolicyLive(limits, r, approvedAt);
       assertReviewCurrent(r, approvedAt);
-      r.approval = { intentHash: r.intentHash, userOpHash: r.userOpHash, operationDigest: digest(unsigned), policyDigest: digest(s.envelope.policy), expiresAt: Math.min(approvedAt + 300_000, limits.expiresAt ?? Infinity, r.deadline ? (r.deadline - MIN_SWAP_REMAINING_SECONDS) * 1000 : Infinity), ...(liveTest ? { liveTest: { requestId: r.requestId, policyDigest: digest(s.envelope.policy) } } : {}) };
+      r.approval = { intentHash: r.intentHash, userOpHash: r.userOpHash, operationDigest: digest(unsigned), policyDigest, expiresAt: Math.min(approvedAt + 300_000, limits.expiresAt ?? Infinity, r.deadline ? (r.deadline - MIN_SWAP_REMAINING_SECONDS) * 1000 : Infinity), ...(liveTest ? { liveTest: { requestId: r.requestId, policyDigest } } : {}) };
       r.sequence = ++journal.data.sequence; await journal.save();
     });
   }
