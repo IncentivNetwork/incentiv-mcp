@@ -73,6 +73,195 @@ test("the final relay callback prevents a policy change during connection from b
   assert.deepEqual(record.reservation, { native: "1300" });
 });
 
+test("expired policies refuse new transfers and exact approvals", async t => {
+  const f = await fixture(t), pending = randomUUID(), fresh = randomUUID();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const expiresAt = now + 60_000;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt } }));
+  const request = { ...args(pending), to: "0x0000000000000000000000000000000000000003" };
+  assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+  const [record] = (await f.service.review(pending)).records;
+
+  f.chain.simulate = async () => { now = expiresAt; };
+  await assert.rejects(f.service.approve(pending, password, digest(record)), { code: "policy_expired" });
+  assert.deepEqual((await f.service.review(pending)).records, [record]);
+
+  f.chain.simulate = async () => assert.fail("an expired policy refuses approval before simulation");
+  await assert.rejects(f.service.approve(pending, password, digest(record)), { code: "policy_expired" });
+  await assert.rejects(f.service.send("transfer", args(fresh)), { code: "policy_expired" });
+  assert.equal((await f.service.review(fresh)).records.length, 0);
+  assert.equal(f.submissions.length, 0);
+});
+
+test("expiry caps approvals and blocks an approved transfer while it is being prepared", async t => {
+  const f = await fixture(t), id = randomUUID();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const expiresAt = now + 60_000;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt } }));
+  const request = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+  const [record] = (await f.service.review(id)).records;
+  await f.service.approve(id, password, digest(record));
+  assert.equal((await f.service.review(id)).records[0].approval.expiresAt, expiresAt);
+  f.chain.simulate = async () => { now = expiresAt; };
+
+  await assert.rejects(f.service.send("transfer", request), { code: "policy_expired" });
+  assert.equal(f.submissions.length, 0);
+  const [interrupted] = (await f.service.review(id)).records;
+  assert.equal(interrupted.status, "approval_required");
+  assert.equal(interrupted.operation.signature, "0x");
+  assert.equal(interrupted.approval, undefined);
+  assert.equal(interrupted.reasons, undefined);
+  assert.equal((await f.service.operation(id)).next_action, "Have the user renew the local wallet policy with incentiv-mcp setup, then retry with the same request ID.");
+
+  f.chain.simulate = async () => {};
+  const tighter = { native: { ...limits.tokens.native, perTransaction: "500" } };
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, tokens: tighter, expiresAt: now + 60_000 } }));
+  // The renewed policy also caps the amount, so approving the reasons found before expiry would hide that violation.
+  await assert.rejects(f.service.approve(id, password, digest(interrupted)), { code: "validation_failed", message: "validation_failed: This request was set aside when the wallet policy expired, so it has nothing to approve until a retry reviews it again. Renew the policy with incentiv-mcp setup if it is still expired, then retry with the same request ID" });
+  assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+  const [renewed] = (await f.service.review(id)).records;
+  assert.deepEqual(renewed.reasons, ["per_transaction_limit", "recipient_not_allowed"]);
+  await f.service.approve(id, password, digest(renewed));
+  assert.equal((await f.service.send("transfer", request)).status, "submitted");
+  assert.equal(f.submissions.length, 1);
+});
+
+test("policy renewal lets a pending request seek a fresh review after its capped approval expired", async t => {
+  const f = await fixture(t), id = randomUUID();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const expiresAt = now + 60_000;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt } }));
+  const request = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  await f.service.send("transfer", request);
+  await f.service.approve(id, password, digest((await f.service.review(id)).records[0]));
+  now = expiresAt;
+  await assert.rejects(f.service.send("transfer", request), { code: "policy_expired" });
+  assert.equal((await f.service.operation(id)).status, "approval_required");
+
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt: now + 60_000 } }));
+  assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+  assert.equal((await f.service.review(id)).records[0].approval, undefined);
+  assert.equal(f.submissions.length, 0);
+});
+
+test("expiry during signing leaves the saved operation unsigned", async t => {
+  const f = await fixture(t), id = randomUUID();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const expiresAt = now + 60_000;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt } }));
+  const request = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+  await f.service.approve(id, password, digest((await f.service.review(id)).records[0]));
+
+  const signRaw = f.service.signRaw.bind(f.service);
+  f.service.signRaw = async (...input) => {
+    const signature = await signRaw(...input);
+    now = expiresAt;
+    return signature;
+  };
+  await assert.rejects(f.service.send("transfer", request), { code: "policy_expired" });
+  const [record] = (await f.service.review(id)).records;
+  assert.equal(record.status, "approval_required");
+  assert.equal(record.operation.signature, "0x");
+  assert.equal(record.approval, undefined);
+  assert.equal(f.submissions.length, 0);
+});
+
+test("a new transfer that expires during the final balance read leaves no review", async t => {
+  const f = await fixture(t), id = randomUUID();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const expiresAt = now + 60_000;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt } }));
+
+  const balances = f.chain.balances;
+  f.chain.simulate = async () => {
+    f.chain.balances = async (...input) => {
+      const result = await balances(...input);
+      now = expiresAt;
+      return result;
+    };
+  };
+  await assert.rejects(f.service.send("transfer", args(id)), { code: "policy_expired" });
+  assert.deepEqual((await f.service.review(id)).records, []);
+  assert.equal(f.submissions.length, 0);
+});
+
+test("expiry before original relay retains signed evidence and permits reviewed cancellation", async t => {
+  const f = await fixture(t), id = randomUUID();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const expiresAt = now + 60_000;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt } }));
+  const relay = f.chain.relay;
+  f.chain.relay = async (wire, beforeSubmit) => {
+    now = expiresAt;
+    return relay(wire, beforeSubmit);
+  };
+  await assert.rejects(f.service.send("transfer", args(id)), error => error.code === "policy_expired" && /holds its nonce/.test(error.message));
+  const [signed] = (await f.service.review(id)).records;
+  assert.equal(signed.status, "signed");
+  assert.equal(signed.attempts, 0);
+  assert.equal(f.submissions.length, 0);
+  f.chain.relay = relay;
+  // These bytes were never approved, so a later policy change could still permit them, and the refusal offers a retry beside the replacement.
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, recipients: { mode: "allowlist", addresses: ["0x0000000000000000000000000000000000000003"] }, expiresAt: now + 60_000 } }));
+  await assert.rejects(f.service.send("transfer", args(id)), { code: "policy_denied", message: `policy_denied: Current policy does not permit this signed operation; reservation preserved. Retry once the policy permits it, or review a same-nonce replacement with wallet operation resolve ${id} --replace in your local terminal` });
+  const [replacement] = (await f.service.reviewReplacement(id)).records;
+  assert.equal((await f.service.replace(id, password, digest(replacement))).status, "superseding");
+  assert.equal(f.submissions.length, 1);
+});
+
+test("a signed exception kept from relay by expiry names its replacement after renewal", async t => {
+  const f = await fixture(t), id = randomUUID(), other = "0x0000000000000000000000000000000000000003";
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const expiresAt = now + 60_000;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt } }));
+  const request = { ...args(id), to: other };
+  assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+  await f.service.approve(id, password, digest((await f.service.review(id)).records[0]));
+  const relay = f.chain.relay;
+  f.chain.relay = async (wire, beforeSubmit) => {
+    now = expiresAt;
+    return relay(wire, beforeSubmit);
+  };
+  await assert.rejects(f.service.send("transfer", request), { code: "policy_expired" });
+  f.chain.relay = relay;
+  assert.equal((await f.service.review(id)).records[0].status, "signed");
+  const replace = new RegExp(`cannot be approved again, so review a same-nonce replacement with wallet operation resolve ${id} --replace in your local terminal$`);
+  // Renewed with the same limits, the policy still refuses the transfer, and its approval has lapsed for good.
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt: now + 60_000 } }));
+  await assert.rejects(f.service.send("transfer", request), { code: "policy_denied", message: replace });
+  // A renewed policy that now permits the transfer still cannot approve the signed bytes again.
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, recipients: { mode: "allowlist", addresses: [recipient, other] }, expiresAt: now + 60_000 } }));
+  await assert.rejects(f.service.send("transfer", request), { code: "approval_required", message: replace });
+  assert.equal(f.submissions.length, 0);
+  const [replacement] = (await f.service.reviewReplacement(id)).records;
+  assert.equal((await f.service.replace(id, password, digest(replacement))).status, "superseding");
+});
+
+test("a signed exception refused for exposure while its approval is live is offered a retry", async t => {
+  const f = await fixture(t), id = randomUUID(), relay = f.chain.relay, balances = f.chain.balances;
+  const request = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+  await f.service.approve(id, password, digest((await f.service.review(id)).records[0]));
+  f.chain.relay = async wire => { await relay(wire); throw new Error("lost response"); };
+  assert.equal((await f.service.send("transfer", request)).status, "submission_unknown");
+  // Funds that arrive after approval break the exposure limit, but the approval stays valid, so the refusal does not say it cannot be approved again.
+  f.chain.balances = async (_wallet, tokens) => Object.fromEntries(tokens.map(token => [token.toLowerCase(), token === "native" ? "20000000" : "0"]));
+  await assert.rejects(f.service.send("transfer", request), { code: "policy_denied", message: `policy_denied: Current policy does not permit this signed operation; reservation preserved. Retry once the policy permits it, or review a same-nonce replacement with wallet operation resolve ${id} --replace in your local terminal` });
+  f.chain.balances = balances;
+  f.chain.relay = relay;
+  assert.equal((await f.service.send("transfer", request)).status, "submitted");
+  assert.deepEqual(f.submissions[0], f.submissions[1]);
+});
+
 test("a gas token the paymaster cannot take reaches the agent with its reason, not a generic failure", async t => {
   const f = await fixture(t), id = randomUUID();
   f.chain.build = async () => { throw new WalletError("gas_token_unavailable", "Could not price gas in USDT: no USDT/WCENT pool at the paymaster's 0.3% fee quotes it. Use a new request ID with gas in CENT or USDC"); };
