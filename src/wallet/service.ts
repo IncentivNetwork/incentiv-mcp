@@ -431,7 +431,11 @@ export class WalletService {
         await journal.transition(record, "approval_required"); return result(record);
       };
       try {
-        if (existing && isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent);
+        // A registry request awaiting review builds a new operation too, so it waits like a new one; the refusal returns it to review.
+        if (existing && isRegistryIntent(intent)) {
+          assertNoPendingRegistry(journal);
+          await this.chain.verifyRegistry(s.envelope, intent);
+        }
         const state = await this.chain.state(s.envelope);
         const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state);
         const previous = mainNonceHolder(journal, state);
@@ -1666,7 +1670,12 @@ function earliestMainNonce(journal: Journal): OperationRecord | undefined {
 function mainNonceHolder(journal: Journal, state: Pick<ChainState, "nonce" | "block">): OperationRecord | undefined {
   const earliest = earliestMainNonce(journal);
   if (!earliest) return undefined;
-  return BigInt(earliest.nonce!) <= state.nonce || lagging(earliest, state) ? earliest : undefined;
+  return BigInt(earliest.nonce!) <= state.nonce || anyLagging(journal, state) ? earliest : undefined;
+}
+
+/** Whether a head is below where any pending main-lane request was signed, so it may lag: a gap below them is then not trusted. */
+function anyLagging(journal: Journal, state: Pick<ChainState, "block">): boolean {
+  return journal.data.records.some(record => holdsMainNonce(record) && lagging(record, state));
 }
 
 /**
@@ -1680,7 +1689,7 @@ function lagging(record: OperationRecord, state: Pick<ChainState, "block">): boo
 
 /** Why a request above an unused account nonce waits: a new request can use that nonce, then the waiting ones go in nonce order. */
 function nonceGap(earliest: OperationRecord, record: OperationRecord, next: string) {
-  const then = earliest === record ? next : `retry request ${earliest.requestId}, then ${next}`;
+  const then = earliest === record ? next : `${resendStep(earliest)}, then ${next}`;
   return new WalletError("operation_pending", `An earlier nonce is still unused, so this request cannot be sent yet. A new request can use that nonce; once it settles, ${then}`);
 }
 
@@ -1691,8 +1700,13 @@ function nonceGap(earliest: OperationRecord, record: OperationRecord, next: stri
  */
 function assertNoPendingRegistry(journal: Journal, next = "retry this request") {
   const pending = journal.data.records.find(o => isRegistryIntent(o.intent) && holdsMainNonce(o));
-  if (pending) throw new WalletError("operation_pending", `Registry request ${pending.requestId} still holds a nonce, and a second registry request would leave it unsendable. If it waits above an unused nonce, fill that nonce with another request, such as a transfer, and retry ${pending.requestId} once that settles; otherwise check it with get_agent_operation until it settles. Then ${next}`);
+  if (pending) throw new WalletError("operation_pending", `Registry request ${pending.requestId} still holds a nonce, and a second registry request would leave it unsendable. If it waits above an unused nonce, fill that nonce with another request, such as a transfer, and once that settles ${resendStep(pending)}; otherwise check it with get_agent_operation until it settles. Then ${next}`);
 }
+
+/** How a request waiting for its nonce is sent once it is current: an unlink an earlier build recorded is never sent again, only replaced. */
+const resendStep = (record: OperationRecord) => record.intent.kind === "unlink_agent"
+  ? `clear request ${record.requestId} with wallet operation resolve ${record.requestId} --replace in your local terminal`
+  : `retry request ${record.requestId}`;
 
 function assertCurrentNonce(journal: Journal, record: OperationRecord, state: ChainState, next: string): void {
   const nonce = BigInt(record.nonce!);
@@ -1700,7 +1714,7 @@ function assertCurrentNonce(journal: Journal, record: OperationRecord, state: Ch
   if (state.nonce > nonce) throw new WalletError("operation_pending", "The operation nonce has already moved; reconcile before retrying");
   const earlier = record.intent.kind === "x402_payment" ? undefined : earliestMainNonce(journal);
   // The earliest pending request also waits above the account nonce, unless the head only lags (as in mainNonceHolder).
-  const gap = earlier && BigInt(earlier.nonce!) > state.nonce && !lagging(earlier, state);
+  const gap = earlier && BigInt(earlier.nonce!) > state.nonce && !anyLagging(journal, state);
   if (earlier && gap) throw nonceGap(earlier, record, next);
   if (earlier && BigInt(earlier.nonce!) < nonce) throw mainNoncePending(earlier, next);
   throw new WalletError("operation_pending", "An earlier nonce is still unused; wait for it to settle before retrying");
