@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { decodeFunctionData, encodeAbiParameters, encodeEventTopics, formatUnits, getAddress, HttpRequestError, RpcRequestError, zeroAddress } from "viem";
+import { keccak256, serializeTransaction, decodeFunctionData, encodeAbiParameters, encodeEventTopics, formatUnits, getAddress, HttpRequestError, RpcRequestError, zeroAddress } from "viem";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { MAINNET } from "../src/config.ts";
@@ -355,6 +355,15 @@ function bundleReceipt(transactionHash, logs) {
   return { transactionHash, status: "success", blockHash: hash("33"), blockNumber: 8n, logs };
 }
 
+function bundleRpcResult(method, params, logs) {
+  switch (method) {
+    case "eth_blockNumber": return "0xa";
+    case "eth_getBlockByNumber": return { hash: hash("33") };
+    case "eth_getTransactionReceipt": return { ...bundleReceipt(params[0], logs(params[0])), status: "0x1", blockNumber: "0x8" };
+    default: assert.fail(method);
+  }
+}
+
 test("public broadcast reports an unexpected or malformed bundler hash even when screening is unavailable", async t => {
   const { ctx } = context();
   const client = await connect(t, ctx, new WormholeScreening({ mode: "on", warn: () => {} }));
@@ -422,21 +431,23 @@ test("public broadcast treats uncorrelated and ambiguous replies as uncertain", 
 test("public confirmation times out during receipt verification", { timeout: 2_000 }, async t => {
   const ctx = new Ctx(MAINNET);
   const expected = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);
-  const transactionHash = hash("11"), blockHash = hash("22");
-  t.mock.method(globalThis, "fetch", async () => Response.json({ result: { transactionHash } }));
-  const pending = Promise.withResolvers();
+  const transactionHash = hash("11");
   const started = Promise.withResolvers();
-  ctx.client = {
-    getTransactionReceipt: () => { started.resolve(); return pending.promise; },
-    getBlockNumber: t.mock.fn(async () => 10n),
-  };
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (_url, { body, signal }) => {
+    const { method } = JSON.parse(body);
+    calls.push(method);
+    if (method === "eth_getUserOperationReceipt") return Response.json({ result: { transactionHash } });
+    assert.equal(method, "eth_getTransactionReceipt");
+    started.resolve(signal);
+    await new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  });
   ctx.indexer.getUserOperation = t.mock.fn(async () => undefined);
-  const confirmation = waitForUserOp(ctx, signedUserOp, expected, 25);
-  await started.promise;
+  const confirmation = waitForUserOp(ctx, signedUserOp, expected, 100);
+  const signal = await started.promise;
   assert.equal(await confirmation, undefined);
-  pending.resolve({ transactionHash, blockHash, blockNumber: 8n, status: "success", logs: [] });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(ctx.client.getBlockNumber.mock.callCount(), 0);
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(calls, ["eth_getUserOperationReceipt", "eth_getTransactionReceipt"]);
   assert.equal(ctx.indexer.getUserOperation.mock.callCount(), 1);
 });
 
@@ -447,24 +458,22 @@ test("public polling ignores a different operation and uses the verified EntryPo
   let stalledBundler;
   let stall = false;
   t.mock.method(globalThis, "fetch", async (_url, options) => {
+    const { method, params } = JSON.parse(options.body);
+    if (method !== "eth_getUserOperationReceipt") return Response.json({
+      result: bundleRpcResult(method, params, transactionHash => [
+        operationLog(transactionHash === indexed ? expected : hash("44"), false),
+      ]),
+    });
     if (stall) {
       stalledBundler = options.signal;
       return new Promise((_, reject) => options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true }));
     }
-    assert.equal(JSON.parse(options.body).method, "eth_getUserOperationReceipt");
     return Response.json({ result: { success: true, receipt: { transactionHash: bundled } } });
   });
   let verifiedHint = false, indexedPolls = 0;
   ctx.indexer.getUserOperation = async () => {
     if (stall && ++indexedPolls === 1) return undefined;
     return { transactionHash: verifiedHint ? indexed : bundled, success: true };
-  };
-  ctx.client = {
-    getBlockNumber: async () => 10n,
-    getBlock: async () => ({ hash: hash("33") }),
-    getTransactionReceipt: async ({ hash: transactionHash }) => bundleReceipt(transactionHash, [
-      operationLog(transactionHash === indexed ? expected : hash("44"), false),
-    ]),
   };
   assert.equal(await waitForUserOp(ctx, signedUserOp, expected, 40), undefined);
   verifiedHint = true;
@@ -510,6 +519,170 @@ test("public broadcast includes send time in the confirmation budget", { timeout
   assert.equal(pending.transaction_hash, undefined);
 });
 
+test("broadcast_transaction returns the hash and aborts a stalled receipt within one budget", { timeout: 2_000 }, async t => {
+  const client = await connect(t, new Ctx(MAINNET));
+  const transactionHash = hash("11"), sending = Promise.withResolvers(), polling = Promise.withResolvers();
+  const sendResult = Promise.withResolvers();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const setTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) =>
+    setTimeout(callback, ms === 45_000 ? 150 : ms, ...args));
+  const fetch = t.mock.method(globalThis, "fetch", async (_url, { body, signal }) => {
+    switch (JSON.parse(body).method) {
+      case "eth_sendRawTransaction":
+        sending.resolve();
+        await sendResult.promise;
+        return Response.json({ result: transactionHash });
+      case "eth_getTransactionReceipt":
+        polling.resolve(signal);
+        return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+      default: assert.fail(body);
+    }
+  });
+  const response = client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: "0x01" } });
+  await sending.promise;
+  t.mock.timers.tick(100);
+  sendResult.resolve();
+  const signal = await polling.promise;
+  t.mock.timers.tick(49);
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(1);
+  const result = data(await response);
+  assert.match(result.status, /submitted \(confirmation pending/);
+  assert.equal(result.transaction_hash, transactionHash);
+  assert.equal(signal.aborted, true);
+  assert.equal(fetch.mock.callCount(), 2);
+});
+
+test("broadcast_transaction reports the local hash when the RPC cannot acknowledge the send", async t => {
+  const client = await connect(t, new Ctx(MAINNET));
+  const signature = { r: hash("11"), s: hash("22"), yParity: 0 };
+  const raw = serializeTransaction({
+    type: "eip1559", chainId: MAINNET.identity.chainId, nonce: 0, gas: 21_000n, to: recipient,
+    maxFeePerGas: 10n, maxPriorityFeePerGas: 1n,
+  }, signature);
+  const blobTx = {
+    type: "eip4844", chainId: 1, nonce: 0, gas: 21_000n, to: recipient, maxFeePerGas: 10n,
+    maxPriorityFeePerGas: 1n, maxFeePerBlobGas: 10n, blobVersionedHashes: [`0x01${"00".repeat(31)}`],
+  };
+  const wrapper = serializeTransaction({
+    ...blobTx, sidecars: [{ blob: "0x00", commitment: "0x00", proof: "0x00" }],
+  }, signature);
+  let answer;
+  t.mock.method(globalThis, "fetch", async (_url, { body }) => {
+    assert.equal(JSON.parse(body).method, "eth_sendRawTransaction");
+    return answer;
+  });
+
+  for (const [transaction, expected, reply] of [
+    [raw, keccak256(raw), new Response("Unavailable", { status: 503 })],
+    [raw, keccak256(raw), Response.json({ result: hash("33") })],
+    [wrapper, keccak256(serializeTransaction(blobTx, signature)), Response.json({ result: null })],
+  ]) {
+    answer = reply;
+    const response = await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: transaction } });
+    assert.equal(response.isError, true);
+    const result = JSON.parse(response.content[0].text);
+    assert.match(result.status, /submission unknown/);
+    assert.equal(result.transaction_hash, expected);
+    assert.equal(result.explorer, new Ctx(MAINNET).explorerTx(expected));
+  }
+  // The node turned these down with a generic -32000, so the transaction never reaches the chain.
+  for (const message of ["insufficient funds for gas * price + value", "replacement transaction underpriced", "transaction underpriced", "nonce too high",
+    "max fee per gas less than block base fee", "exceeds block gas limit", "only replay-protected (EIP-155) transactions allowed over RPC"]) {
+    answer = Response.json({ error: { code: -32000, message } });
+    const rejected = await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw } });
+    assert.equal(rejected.isError, true, message);
+    assert.match(rejected.content[0].text, /Broadcast rejected/, message);
+  }
+  // A node that already holds this exact transaction leaves its local hash to follow.
+  answer = Response.json({ error: { code: -32602, message: "already known" } });
+  const known = data(await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw, wait: false } }));
+  assert.match(known.status, /submitted/);
+  assert.equal(known.transaction_hash, keccak256(raw));
+});
+
+test("broadcast_transaction keeps waiting for the receipt after a failed read", { timeout: 10_000 }, async t => {
+  const client = await connect(t, new Ctx(MAINNET));
+  const transactionHash = hash("11");
+  let receipts = 0;
+  t.mock.method(globalThis, "fetch", async (_url, { body }) => {
+    const { method, id } = JSON.parse(body);
+    switch (method) {
+      case "eth_sendRawTransaction": return Response.json({ jsonrpc: "2.0", id, result: transactionHash });
+      case "eth_blockNumber": return Response.json({ jsonrpc: "2.0", id, result: "0xa" });
+      // Not mined yet, then a provider failure, then the receipt.
+      case "eth_getTransactionReceipt":
+        if (++receipts === 1) return Response.json({ jsonrpc: "2.0", id, result: null });
+        if (receipts === 2) return new Response("Unavailable", { status: 503 });
+        return Response.json({ jsonrpc: "2.0", id, result: { transactionHash, blockNumber: "0xa", blockHash: hash("33"), status: "0x1", logs: [] } });
+      case "eth_getTransactionByHash": return Response.json({ jsonrpc: "2.0", id, result: {
+        hash: transactionHash, from: recipient, to: recipient, nonce: "0x0", value: "0x0", gas: "0x5208", input: "0x", type: "0x2",
+        maxFeePerGas: "0x1", maxPriorityFeePerGas: "0x1", chainId: "0x1", blockHash: null, blockNumber: null, transactionIndex: null,
+        v: "0x0", r: hash("44"), s: hash("55"),
+      } });
+      default: assert.fail(method);
+    }
+  });
+  const result = data(await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: "0x01" } }));
+  assert.equal(result.status, "confirmed");
+  assert.equal(result.transaction_hash, transactionHash);
+  assert.equal(receipts, 3);
+});
+
+test("broadcast_transaction distinguishes a mined replacement from an unrelated or incomplete receipt", { timeout: 5_000 }, async t => {
+  const ctx = new Ctx(MAINNET), client = await connect(t, ctx);
+  const original = hash("11"), replacement = hash("22");
+  const receipt = { transactionHash: replacement, blockNumber: "0xa", blockHash: hash("33"), status: "0x1", logs: [] };
+  const transaction = { hash: original, nonce: "0x0", from: account, to: recipient, value: "0x1", input: "0x", blockNumber: null };
+  let immediateReceipt, receiptReads = 0, deadlineMs = 100;
+  // An incomplete or unrelated receipt is waited past until the deadline, so keep the deadline short.
+  const setTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => setTimeout(callback, ms === 45_000 ? deadlineMs : ms, ...args));
+  t.mock.method(globalThis, "fetch", async (_url, { body }) => {
+    const { method, params } = JSON.parse(body);
+    if (method === "eth_getTransactionReceipt") receiptReads++;
+    switch (method) {
+      case "eth_sendRawTransaction": return Response.json({ result: original });
+      case "eth_getTransactionReceipt": return Response.json({ result: immediateReceipt ?? (params[0] === replacement ? receipt : null) });
+      case "eth_blockNumber": return Response.json({ result: "0xa" });
+      case "eth_getTransactionByHash": return Response.json({ result: transaction });
+      case "eth_getBlockByNumber": return Response.json({
+        result: { number: "0xa", transactions: [{ ...transaction, hash: replacement, value: "0x0", to: account, blockNumber: "0xa" }] },
+      });
+      default: assert.fail(method);
+    }
+  });
+  const call = async () => data(await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: "0x01" } }));
+  const replaced = await call();
+  assert.equal(replaced.transaction_hash, original);
+  assert.equal(replaced.status, "replaced");
+  assert.equal(replaced.replacement_transaction_hash, replacement);
+  assert.equal(replaced.replacement_status, "confirmed");
+  assert.equal(replaced.block_number, undefined);
+
+  for (const invalid of [
+    receipt,
+    { ...receipt, transactionHash: original, status: undefined },
+    { ...receipt, transactionHash: original, status: "0x2" },
+    { ...receipt, transactionHash: original, blockNumber: null },
+    { ...receipt, transactionHash: original, blockHash: null },
+  ]) {
+    immediateReceipt = invalid;
+    receiptReads = 0;
+    // One case outlasts the one-second pause, to show the wait goes on past an unsettled receipt.
+    deadlineMs = invalid === receipt ? 1_500 : 100;
+    const pending = await call();
+    if (invalid === receipt) assert.ok(receiptReads > 1);
+    assert.match(pending.status, /confirmation pending/);
+    assert.equal(pending.transaction_hash, original);
+    assert.equal(pending.block_number, undefined);
+    assert.equal(pending.replacement_transaction_hash, undefined);
+  }
+  immediateReceipt = { ...receipt, transactionHash: original, status: "0x0" };
+  assert.equal((await call()).status, "reverted");
+});
+
 test("receipt verification requires one matching EntryPoint event in a canonical successful bundle", async t => {
   const transactionHash = hash("11");
   const userOpHash = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);
@@ -551,22 +724,17 @@ test("public broadcast confirms the explorer bundle when the bundler points to a
   const bundled = hash("11"), indexed = hash("22");
   const wrongBundleRead = Promise.withResolvers();
   t.mock.method(globalThis, "fetch", async (_url, { body }) => {
-    const { method } = JSON.parse(body);
+    const { method, params } = JSON.parse(body);
     if (method === "eth_sendUserOperation") return Response.json({ jsonrpc: "2.0", id: 1, result: expected });
-    assert.equal(method, "eth_getUserOperationReceipt");
-    return Response.json({ result: { receipt: { transactionHash: bundled } } });
+    if (method === "eth_getUserOperationReceipt") return Response.json({ result: { receipt: { transactionHash: bundled } } });
+    return Response.json({ result: bundleRpcResult(method, params, transactionHash => {
+      if (transactionHash === bundled) wrongBundleRead.resolve();
+      return [operationLog(transactionHash === indexed ? expected : hash("44"))];
+    }) });
   });
   ctx.indexer.getUserOperation = async () => {
     await wrongBundleRead.promise;
     return { transactionHash: indexed };
-  };
-  ctx.client = {
-    getBlockNumber: async () => 10n,
-    getBlock: async () => ({ hash: hash("33") }),
-    getTransactionReceipt: async ({ hash: transactionHash }) => {
-      if (transactionHash === bundled) wrongBundleRead.resolve();
-      return bundleReceipt(transactionHash, [operationLog(transactionHash === indexed ? expected : hash("44"))]);
-    },
   };
 
   const response = data(await client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: userOpToJson(signedUserOp) } }));

@@ -1,4 +1,4 @@
-import { toHex, type Address, type Hex } from "viem";
+import { concatHex, fromRlp, keccak256, parseTransaction, toHex, toRlp, type Address, type Hex, type TransactionSerialized } from "viem";
 import type { Ctx } from "./context.js";
 import type { Call } from "./userop.js";
 
@@ -47,9 +47,27 @@ export async function buildUnsignedTx(ctx: Ctx, from: Address, call: Call): Prom
 }
 
 /** Submit a signed raw transaction. */
-export async function broadcastRawTx(ctx: Ctx, rawSigned: Hex): Promise<Hex> {
+export async function broadcastRawTx(ctx: Pick<Ctx, "client">, rawSigned: Hex): Promise<Hex> {
   return ctx.client.request({
     method: "eth_sendRawTransaction",
     params: [rawSigned],
   }) as Promise<Hex>;
+}
+
+
+/** Hash the signed envelope, excluding blob sidecars carried only in the RPC submission wrapper. */
+export function signedTransactionHash(raw: string): Hex | undefined {
+  if (!/^0x(?:[0-9a-fA-F]{2})+$/.test(raw)) return;
+  try {
+    const tx = parseTransaction(raw as TransactionSerialized);
+    if (!tx.r || !tx.s) return;
+    if (tx.type === "eip4844" && tx.sidecars) {
+      const wrapper = fromRlp(`0x${raw.slice(4)}` as Hex);
+      if (!Array.isArray(wrapper) || !Array.isArray(wrapper[0])) return;
+      return keccak256(concatHex(["0x03", toRlp(wrapper[0])]));
+    }
+    return keccak256(raw as Hex);
+  } catch {
+    return undefined;
+  }
 }

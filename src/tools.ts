@@ -1,9 +1,11 @@
 import { z } from "zod";
+import { setTimeout as sleep } from "node:timers/promises";
 import { publicErrorMessage, publicServiceUrl } from "./public-output.js";
 import { WormholeScreening, type WormholeReport } from "./wormhole-screening.js";
 import { NetworkError, networkStatusFields, verifyNetwork } from "./network.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
+  BaseError,
   createPublicClient,
   encodeFunctionData,
   formatUnits,
@@ -11,8 +13,10 @@ import {
   isAddress,
   getAddress,
   parseUnits,
+  RpcRequestError,
   type Address,
   type Hex,
+  type TransactionReceipt,
 } from "viem";
 import type { Ctx, TokenInfo } from "./context.js";
 import { NATIVE } from "./context.js";
@@ -25,6 +29,7 @@ import {
   TRANSFER_GATE_REASONS,
 } from "./abi.js";
 import {
+  broadcastRpcClient,
   broadcastUserOp,
   BundlerUnavailableError,
   buildUserOpUnsigned,
@@ -35,17 +40,17 @@ import {
   requiredPaymentUsdc,
   userOpFromJson,
   userOpToJson,
-  USER_OP_BROADCAST_TIMEOUT_MS,
+  BROADCAST_TIMEOUT_MS,
+  withBroadcastDeadline,
   waitForUserOp,
   type Call,
 } from "./userop.js";
 import { buildSwapCalls, planRoute, quoteRoute, DEFAULT_FEE_TIER } from "./swap.js";
-import { buildUnsignedTx, broadcastRawTx } from "./eoa.js";
+import { buildUnsignedTx, broadcastRawTx, signedTransactionHash } from "./eoa.js";
 import {
   assertBridgeChainNames,
   getBridgeConfig,
   findRoute,
-  remoteClient,
   buildInboundBridge,
   buildOutboundBridge,
   checkDelivered,
@@ -1031,7 +1036,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
     wrap(async (args: { user_operation: Record<string, unknown>; signature?: string; wait?: boolean }) => {
-      const deadline = performance.now() + USER_OP_BROADCAST_TIMEOUT_MS;
+      const deadline = performance.now() + BROADCAST_TIMEOUT_MS;
       const raw = { ...args.user_operation };
       if (args.signature) raw.signature = args.signature;
       const op = userOpFromJson(raw);
@@ -1336,27 +1341,78 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       if (chainName !== "incentiv" && !remote) {
         return err(`Unknown chain "${args.chain}". Use "incentiv" or one of: ${Object.keys(REMOTE_CHAINS).join(", ")}.`);
       }
-      if (remote) await verifyNetwork(cfg, undefined, { remoteChain: chainName, includeLocal: false });
-      const client = remote ? remoteClient(cfg, chainName) : ctx.client;
-
-      let hash: Hex;
-      try {
-        hash = remote
-          ? ((await client.request({ method: "eth_sendRawTransaction", params: [args.signed_transaction as Hex] })) as Hex)
-          : await broadcastRawTx(ctx, args.signed_transaction as Hex);
-      } catch (e) {
-        return err(`Broadcast rejected: ${describeEstimationError(e)}`);
+      const expected = signedTransactionHash(args.signed_transaction);
+      const explorerTx = (hash: Hex) => remote ? remote.explorerTx(hash) : ctx.explorerTx(hash);
+      let attempted = false;
+      let hash: Hex | undefined;
+      let replacedBy: Hex | undefined;
+      /** A mined receipt of this transaction, or of the replacement viem saw. */
+      const settle = (receipt: TransactionReceipt, sent: Hex) => {
+        const mined = typeof receipt.blockNumber === "bigint" && /^0x[0-9a-f]{64}$/i.test(receipt.blockHash)
+          && (receipt.status === "success" || receipt.status === "reverted");
+        const receiptHash = mined && typeof receipt.transactionHash === "string" ? receipt.transactionHash.toLowerCase() : undefined;
+        if (!receiptHash) return undefined;
+        if (receiptHash === sent.toLowerCase()) return { confirmed: receipt, replacement: undefined };
+        if (replacedBy && /^0x[0-9a-f]{64}$/i.test(replacedBy) && receiptHash === replacedBy.toLowerCase()) return { confirmed: undefined, replacement: receipt };
+        return undefined;
+      };
+      const receipt = await withBroadcastDeadline(async signal => {
+        if (remote) await verifyNetwork(cfg, undefined, { remoteChain: chainName, includeLocal: false }, signal);
+        signal.throwIfAborted();
+        const url = remote ? cfg.endpoints.remoteChains[chainName].rpcUrls[0] : cfg.endpoints.rpcUrls[0];
+        const client = broadcastRpcClient(url, signal);
+        attempted = true;
+        try {
+          const returned = await broadcastRawTx({ client }, args.signed_transaction as Hex);
+          if (typeof returned !== "string" || !/^0x[0-9a-f]{64}$/i.test(returned) || (expected && returned.toLowerCase() !== expected)) return;
+          hash = returned;
+        } catch (error) {
+          const rpc = error instanceof BaseError ? error.walk(cause => cause instanceof RpcRequestError) : undefined;
+          const reason = rpc instanceof RpcRequestError ? rpc.details : "";
+          // Nodes often return generic -32000 for both transaction rejections and provider failures. These txpool
+          // messages say the node turned the transaction down, so it never reaches the chain.
+          const rejected = TXPOOL_REJECTIONS.test(reason);
+          // The node already holds this exact transaction, so its locally derived hash is the one to follow.
+          if (!signal.aborted && expected && /\balready known\b/i.test(reason)) hash = expected;
+          else {
+            if (signal.aborted || /\balready known\b/i.test(reason) || (isTransportFailure(error) && !rejected)) return;
+            throw new Error(`Broadcast rejected: ${describeEstimationError(reason ? new Error(reason) : error)}`);
+          }
+        }
+        // This client does not retry, and one failed read ends viem's wait, so the wait starts again until the deadline.
+        while (args.wait !== false && !signal.aborted) {
+          const found = await client.waitForTransactionReceipt({
+            hash: hash!, signal, timeout: 0,
+            onReplaced: ({ transaction }) => { replacedBy = transaction.hash; },
+          }).catch(() => undefined);
+          // A pending or unrelated receipt says nothing yet, so it is waited past like a failed read.
+          if (found && settle(found, hash!)) return found;
+          await sleep(RECEIPT_RETRY_MS, undefined, { signal }).catch(() => undefined);
+        }
+      });
+      if (!hash) {
+        if (!attempted) return { ...ok("The broadcast deadline expired before submission started."), isError: true };
+        return { ...ok({
+          status: "submission unknown (check the explorer)",
+          transaction_hash: expected,
+          explorer: expected ? explorerTx(expected) : undefined,
+          next_step: "The RPC did not acknowledge this signed transaction. Check its status before retrying.",
+        }), isError: true };
       }
-      const receipt =
-        args.wait === false ? undefined : await client.waitForTransactionReceipt({ hash, timeout: 120_000 }).catch(() => undefined);
+      const { confirmed, replacement } = (receipt && settle(receipt, hash)) || {};
       return ok({
         action: "TRANSACTION BROADCAST",
         chain: remote ? remote.name : cfg.identity.name,
         transaction_hash: hash,
-        status: receipt ? (receipt.status === "success" ? "confirmed" : "reverted") : "submitted (confirmation pending — check the explorer)",
-        block_number: receipt ? Number(receipt.blockNumber) : undefined,
-        explorer: remote ? remote.explorerTx(hash) : ctx.explorerTx(hash),
-        next_step: remote
+        status: replacement ? "replaced" : confirmed ? (confirmed.status === "success" ? "confirmed" : "reverted") : "submitted (confirmation pending — check the explorer)",
+        block_number: confirmed ? Number(confirmed.blockNumber) : undefined,
+        explorer: explorerTx(hash),
+        ...(replacement ? {
+          replacement_transaction_hash: replacement.transactionHash,
+          replacement_status: replacement.status === "success" ? "confirmed" : "reverted",
+          replacement_explorer: explorerTx(replacement.transactionHash),
+        } : {}),
+        next_step: remote && !replacement
           ? "If this was a transferRemote, take the Hyperlane message id from the logs and poll get_bridge_status with destination=\"incentiv\"."
           : undefined,
       });
@@ -1365,3 +1421,8 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
 
   return catalog;
 }
+
+/** Txpool refusals: the node turned the transaction down, so it never reaches the chain. */
+const TXPOOL_REJECTIONS = /\b(?:insufficient funds|intrinsic gas too low|invalid sender|nonce too high|transaction underpriced|max fee per gas less than block base fee|fee cap less than block base fee|exceeds block gas limit|only replay-protected)\b/i;
+/** Pause before waiting for a receipt again after a failed read. */
+const RECEIPT_RETRY_MS = 1_000;
