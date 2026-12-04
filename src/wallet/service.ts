@@ -241,7 +241,8 @@ export class WalletService {
           // A write that failed after replacing the journal left it holding the settlement.
           if (committedWrite(error)) { if (error instanceof WalletError) throw error; return; }
           restoreRecord(r, journaled);
-          // Only a failed write is absorbed; any other error is the reconciliation's own and goes on as before.
+          // Only a failed write is absorbed. Any other error reaches the handling below with the record as journaled,
+          // so a submitted request can become submission_unknown, as after a failed lookup.
           if (!writeFailure(error)) throw error;
           unrecorded.add(r);
         }
