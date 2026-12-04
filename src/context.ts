@@ -43,13 +43,17 @@ export class Ctx {
   }
 
   /**
-   * A read-only client whose requests end with `signal`. It keeps the shared client's retries and timeout: viem stops
-   * retrying once the signal aborts, so a rate limit or a brief 5xx is retried without outliving the deadline.
+   * A read-only client whose requests end with `signal`. It keeps the shared client's retries and timeout, so a rate
+   * limit or a brief 5xx is retried. viem stops retrying only on an AbortError, while a deadline or a cancel with a
+   * reason aborts with another one, so the transport gets a signal that always aborts with an AbortError.
    */
   deadlineClient(signal: AbortSignal): PublicClient {
+    const ended = new AbortController();
+    if (signal.aborted) ended.abort();
+    else signal.addEventListener("abort", () => ended.abort(), { once: true });
     return createPublicClient({
       transport: http(this.config.endpoints.rpcUrls[0], {
-        fetchOptions: { redirect: "error", signal }, timeout: 20_000,
+        fetchOptions: { redirect: "error", signal: ended.signal }, timeout: 20_000,
       }),
     });
   }

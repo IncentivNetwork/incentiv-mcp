@@ -221,11 +221,14 @@ test("the deadline client retries a rate-limited read and stops retrying once it
   });
   assert.equal(await ctx.deadlineClient(new AbortController().signal).getBlockNumber(), 16n);
   assert.equal(requests, 2);
-  const expired = new AbortController();
-  expired.abort();
-  requests = 0; limited = 10;
-  await assert.rejects(ctx.deadlineClient(expired.signal).getBlockNumber());
-  assert.equal(requests, 1);
+  // A deadline aborts with a TimeoutError and a cancel can carry its own reason; neither is retried.
+  for (const reason of [new DOMException("deadline", "TimeoutError"), "client cancelled", undefined]) {
+    const expired = new AbortController();
+    expired.abort(reason);
+    requests = 0; limited = 10;
+    await assert.rejects(ctx.deadlineClient(expired.signal).getBlockNumber());
+    assert.equal(requests, 1, String(reason));
+  }
 });
 
 test("gas options abort a hanging fee or paymaster read and keep the priced options", { timeout: 2_000 }, async t => {
