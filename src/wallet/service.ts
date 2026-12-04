@@ -102,7 +102,7 @@ export class WalletService {
       if (r.approval && !approved) throw new WalletError("approval_required", `Exact-operation approval expired or policy changed; reservation preserved${replace}`);
     };
     permitted();
-    if (!covers(balances, journal, validated.spend, r)) throw new WalletError("policy_denied", "Balance cannot cover input plus maximum gas beside other pending operations");
+    if (!covers(balances, journal, validated.spend, r, true)) throw new WalletError("policy_denied", "Balance cannot cover input plus maximum gas beside other pending operations");
     if (state.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", "Gas fee no longer covers the current base fee");
     if (isRegistryIntent(r.intent)) await this.chain.verifyRegistry(s.envelope, r.intent, state).catch((error: unknown) => {
       // These signed bytes can never succeed, yet they still hold the nonce, so a fresh request would be refused until they are replaced.
@@ -1360,7 +1360,7 @@ export class WalletService {
   private async checkReplacementBalance(journal: Journal, r: OperationRecord, gasToken: string, gasCharge: string, state?: ChainState) {
     const balances = await this.spendingBalances(journal, [gasToken], state);
     // The original and replacements share one nonce. Other lanes may still settle independently.
-    if (!covers(balances, journal, { [gasToken]: gasCharge }, r)) throw new WalletError("policy_denied", `Balance cannot cover the reviewed replacement gas payment beside other pending operations.${nativeGasHint(this.ctx.config, gasToken)}`);
+    if (!covers(balances, journal, { [gasToken]: gasCharge }, r, true)) throw new WalletError("policy_denied", `Balance cannot cover the reviewed replacement gas payment beside other pending operations.${nativeGasHint(this.ctx.config, gasToken)}`);
   }
   private async submitReplacement(s: WalletSession, journal: Journal, r: OperationRecord) {
     await this.canSubmit(s);
@@ -1589,10 +1589,15 @@ async function compactX402(journal: Journal, now = Date.now()) {
  * Whether the balance covers `spend` once every other pending operation's reservation is set aside. x402 payments
  * hold their own nonce lanes, so several can be pending beside each other and beside one main-nonce operation.
  * A payment the seller settled is counted against both until its receipt confirms it, which errs on refusing.
+ * A retry or replacement of a main-lane request, `beforeLater`, leaves out main-lane requests at later nonces: they
+ * cannot be sent before it settles, and each is checked against the balance left then when it is retried. The daily
+ * budget and exposure still count them.
  */
-function covers(balances: Spend, journal: Journal, spend: Spend, except?: OperationRecord): boolean {
+function covers(balances: Spend, journal: Journal, spend: Spend, except?: OperationRecord, beforeLater = false): boolean {
+  const main = (o: OperationRecord) => o.intent.kind !== "x402_payment";
+  const later = (o: OperationRecord) => beforeLater && !!except && main(except) && main(o) && BigInt(o.nonce!) > BigInt(except.nonce!);
   const reserved: Spend = {};
-  for (const o of journal.data.records) if (o !== except && ownsNonce(o.status)) for (const [token, amount] of Object.entries(pendingReservation(o))) addSpend(reserved, token, BigInt(amount));
+  for (const o of journal.data.records) if (o !== except && ownsNonce(o.status) && !later(o)) for (const [token, amount] of Object.entries(pendingReservation(o))) addSpend(reserved, token, BigInt(amount));
   return Object.entries(spend).every(([token, amount]) => BigInt(balances[token] ?? "0") - BigInt(reserved[token] ?? "0") >= BigInt(amount));
 }
 

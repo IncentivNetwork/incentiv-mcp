@@ -293,7 +293,11 @@ could have spent counts against the daily budget for 24 hours, because the walle
 cannot account for what an outside signer authorized. While a settlement from the
 last hour is still being rechecked and an RPC cannot be read, reading or retrying
 a request fails with `rpc_unavailable`, as for x402 payments; older settlements
-still read from the journal.
+still read from the journal. When a reorg reopens several main-lane requests,
+retrying or replacing the earliest checks the balance without the later ones'
+reservations, which cannot be sent before it settles. They still count against
+the daily budget, and each later request is checked against the balance left
+when it is retried.
 
 A signed token-paid replacement can become unsendable when the paymaster's terms
 move, since the bundler then refuses the same bytes. Use `--native-gas` to review
