@@ -451,3 +451,38 @@ test("retrying a finished request after a reorg sends it again instead of repeat
   assert.equal((await f.service.send("transfer", args(id))).status, "submitted");
   assert.equal(f.submissions.length, 2);
 });
+
+test("a request an outside operation superseded is found by that hash, and a reorg that undoes it opens the request again", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state, outside = `0x${"44".repeat(32)}`;
+  let nonce = 0n;
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  f.chain.relay = async () => { throw new Error("Submission outcome unknown"); };
+  assert.equal((await f.service.send("transfer", args(id))).status, "submission_unknown");
+  const [saved] = (await f.service.review(id)).records;
+  const sender = saved.operation.sender;
+  const stored = () => f.store.session(async s => (await Journal.open(s)).data.records[0]);
+  // A block fewer than two deep only leaves the search progress for the outside operation in the journal.
+  entryPointEvent(f, { sender, userOpHash: outside, eventNonce: 0n, head: 10n });
+  nonce = 1n;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+  assert.ok((await stored()).externalSearch);
+
+  entryPointEvent(f, { sender, userOpHash: outside, eventNonce: 0n });
+  const superseded = await f.service.operation(outside);
+  assert.equal(superseded.request_id, id);
+  assert.equal(superseded.status, "superseded");
+  assert.equal(superseded.external_user_op_hash, outside);
+
+  // A reorg undoes the other operation: the request is open again and no longer answers to its hash.
+  nonce = 0n;
+  f.chain.canonicalBlockHash = async () => `0x${"33".repeat(32)}`;
+  f.chain.externalReceipt = async () => undefined;
+  const reopened = await f.service.operation(id);
+  assert.equal(reopened.status, "submission_unknown");
+  assert.equal(reopened.external_user_op_hash, undefined);
+  assert.equal(reopened.last_error, "main_settlement_rolled_back");
+  const record = await stored();
+  assert.equal(record.externalUserOpHash, undefined);
+  assert.equal(record.externalSearch, undefined);
+  await assert.rejects(f.service.operation(outside), { code: "operation_not_found" });
+});
