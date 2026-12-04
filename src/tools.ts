@@ -4,6 +4,7 @@ import { WormholeScreening, type WormholeReport } from "./wormhole-screening.js"
 import { NetworkError, networkStatusFields, verifyNetwork } from "./network.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
+  BaseError,
   createPublicClient,
   encodeFunctionData,
   formatUnits,
@@ -11,6 +12,7 @@ import {
   isAddress,
   getAddress,
   parseUnits,
+  RpcRequestError,
   type Address,
   type Hex,
 } from "viem";
@@ -1341,6 +1343,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const explorerTx = (hash: Hex) => remote ? remote.explorerTx(hash) : ctx.explorerTx(hash);
       let attempted = false;
       let hash: Hex | undefined;
+      let replacedBy: Hex | undefined;
       const receipt = await withBroadcastDeadline(async signal => {
         if (remote) await verifyNetwork(cfg, undefined, { remoteChain: chainName, includeLocal: false }, signal);
         signal.throwIfAborted();
@@ -1352,11 +1355,18 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           if (typeof returned !== "string" || !/^0x[0-9a-f]{64}$/i.test(returned) || (expected && returned.toLowerCase() !== expected)) return;
           hash = returned;
         } catch (error) {
-          if (signal.aborted || isTransportFailure(error)) return;
-          throw new Error(`Broadcast rejected: ${describeEstimationError(error)}`);
+          const rpc = error instanceof BaseError ? error.walk(cause => cause instanceof RpcRequestError) : undefined;
+          const reason = rpc instanceof RpcRequestError ? rpc.details : "";
+          // Nodes often return generic -32000 for both transaction rejections and provider failures.
+          const rejected = /\b(?:insufficient funds|intrinsic gas too low|invalid sender)\b/i.test(reason);
+          if (signal.aborted || /\balready known\b/i.test(reason) || (isTransportFailure(error) && !rejected)) return;
+          throw new Error(`Broadcast rejected: ${describeEstimationError(reason ? new Error(reason) : error)}`);
         }
         if (args.wait !== false && !signal.aborted) {
-          return client.waitForTransactionReceipt({ hash, signal, timeout: 0 }).catch(() => undefined);
+          return client.waitForTransactionReceipt({
+            hash, signal, timeout: 0,
+            onReplaced: ({ transaction }) => { replacedBy = transaction.hash; },
+          }).catch(() => undefined);
         }
       });
       if (!hash) {
@@ -1368,14 +1378,23 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           next_step: "The RPC did not acknowledge this signed transaction. Check its status before retrying.",
         }), isError: true };
       }
+      const receiptHash = receipt?.transactionHash?.toLowerCase();
+      const confirmed = receiptHash === hash.toLowerCase() ? receipt : undefined;
+      const replacement = receiptHash && replacedBy && /^0x[0-9a-f]{64}$/i.test(replacedBy)
+        && receiptHash === replacedBy.toLowerCase() && !confirmed ? receipt : undefined;
       return ok({
         action: "TRANSACTION BROADCAST",
         chain: remote ? remote.name : cfg.identity.name,
         transaction_hash: hash,
-        status: receipt ? (receipt.status === "success" ? "confirmed" : "reverted") : "submitted (confirmation pending — check the explorer)",
-        block_number: receipt ? Number(receipt.blockNumber) : undefined,
+        status: replacement ? "replaced" : confirmed ? (confirmed.status === "success" ? "confirmed" : "reverted") : "submitted (confirmation pending — check the explorer)",
+        block_number: confirmed ? Number(confirmed.blockNumber) : undefined,
         explorer: explorerTx(hash),
-        next_step: remote
+        ...(replacement ? {
+          replacement_transaction_hash: replacement.transactionHash,
+          replacement_status: replacement.status === "success" ? "confirmed" : "reverted",
+          replacement_explorer: explorerTx(replacement.transactionHash),
+        } : {}),
+        next_step: remote && !replacement
           ? "If this was a transferRemote, take the Hyperlane message id from the logs and poll get_bridge_status with destination=\"incentiv\"."
           : undefined,
       });

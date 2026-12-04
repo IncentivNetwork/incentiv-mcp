@@ -577,6 +577,7 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
   for (const [transaction, expected, reply] of [
     [raw, keccak256(raw), new Response("Unavailable", { status: 503 })],
     [raw, keccak256(raw), Response.json({ result: hash("33") })],
+    [raw, keccak256(raw), Response.json({ error: { code: -32602, message: "already known" } })],
     [wrapper, keccak256(serializeTransaction(blobTx, signature)), Response.json({ result: null })],
   ]) {
     answer = reply;
@@ -587,6 +588,44 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
     assert.equal(result.transaction_hash, expected);
     assert.equal(result.explorer, new Ctx(MAINNET).explorerTx(expected));
   }
+  answer = Response.json({ error: { code: -32000, message: "insufficient funds for gas * price + value" } });
+  const rejected = await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw } });
+  assert.equal(rejected.isError, true);
+  assert.match(rejected.content[0].text, /Broadcast rejected.*insufficient funds/);
+});
+
+test("broadcast_transaction distinguishes a mined replacement from an unrelated receipt", { timeout: 2_000 }, async t => {
+  const ctx = new Ctx(MAINNET), client = await connect(t, ctx);
+  const original = hash("11"), replacement = hash("22");
+  const receipt = { transactionHash: replacement, blockNumber: "0xa", blockHash: hash("33"), status: "0x1", logs: [] };
+  const transaction = { hash: original, nonce: "0x0", from: account, to: recipient, value: "0x1", input: "0x", blockNumber: null };
+  let unrelated = false;
+  t.mock.method(globalThis, "fetch", async (_url, { body }) => {
+    const { method, params } = JSON.parse(body);
+    switch (method) {
+      case "eth_sendRawTransaction": return Response.json({ result: original });
+      case "eth_getTransactionReceipt": return Response.json({ result: unrelated || params[0] === replacement ? receipt : null });
+      case "eth_blockNumber": return Response.json({ result: "0xa" });
+      case "eth_getTransactionByHash": return Response.json({ result: transaction });
+      case "eth_getBlockByNumber": return Response.json({
+        result: { number: "0xa", transactions: [{ ...transaction, hash: replacement, value: "0x0", to: account, blockNumber: "0xa" }] },
+      });
+      default: assert.fail(method);
+    }
+  });
+  const call = async () => data(await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: "0x01" } }));
+  const replaced = await call();
+  assert.equal(replaced.transaction_hash, original);
+  assert.equal(replaced.status, "replaced");
+  assert.equal(replaced.replacement_transaction_hash, replacement);
+  assert.equal(replaced.replacement_status, "confirmed");
+  assert.equal(replaced.block_number, undefined);
+
+  unrelated = true;
+  const pending = await call();
+  assert.match(pending.status, /confirmation pending/);
+  assert.equal(pending.transaction_hash, original);
+  assert.equal(pending.replacement_transaction_hash, undefined);
 });
 
 test("receipt verification requires one matching EntryPoint event in a canonical successful bundle", async t => {
