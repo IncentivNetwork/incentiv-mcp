@@ -378,6 +378,120 @@ test("a reorg reopens a main-lane settlement before a new transfer can sign", as
   await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { native: "1300" }));
 });
 
+test("a new request fills an unused nonce below a request a reorg reopened, which is retried at its own nonce once that settles", async t => {
+  const f = await fixture(t), reopened = randomUUID(), fresh = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, balance = 1_000_000n, settled = new Set();
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.balances = async (_wallet, tokens) => Object.fromEntries(tokens.map(token => [token.toLowerCase(), token === "native" ? balance.toString() : "0"]));
+  f.chain.receipt = async record => settled.has(record.requestId) ? { transactionHash, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash: canonical } : undefined;
+  const used = () => f.store.session(async s => (await Journal.open(s)).used());
+
+  // Another copy of the account used nonce 0 and this wallet settled nonce 1; a reorg then removes both.
+  assert.equal((await f.service.send("transfer", args(reopened))).status, "submitted");
+  nonce = 2n; settled.add(reopened);
+  assert.equal((await f.service.operation(reopened)).status, "confirmed");
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled.delete(reopened);
+  assert.equal((await f.service.operation(reopened)).status, "submission_unknown");
+  await assert.rejects(f.service.send("transfer", args(reopened)), { code: "operation_pending", message: /A new request can use that nonce/ });
+
+  // The reopened request's reservation still counts beside the new one.
+  balance = 2000n;
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "policy_denied" });
+  balance = 1_000_000n;
+  assert.equal((await f.service.send("transfer", args(fresh))).status, "submitted");
+  assert.equal(BigInt(f.submissions.at(-1).nonce), 0n);
+  assert.deepEqual(await used(), { native: "2600" });
+  // The new request now owns the account nonce, so neither another request nor the reopened one can go first.
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "operation_pending", message: new RegExp(fresh) });
+  await assert.rejects(f.service.send("transfer", args(reopened)), { code: "operation_pending", message: new RegExp(fresh) });
+
+  nonce = 1n; settled.add(fresh);
+  assert.equal((await f.service.operation(fresh)).status, "confirmed");
+  const submissions = f.submissions.length;
+  assert.equal((await f.service.send("transfer", args(reopened))).status, "submitted");
+  assert.equal(f.submissions.length, submissions + 1);
+  assert.deepEqual(f.submissions.at(-1), f.submissions[0]);
+});
+
+test("filling an unused nonce below a reopened request deploys an account the reorg left undeployed, but waits for a lagging head or an unreadable RPC", async t => {
+  const f = await fixture(t), reopened = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
+  let nonce = 1n, deployed = true, block = 12n, canonical = blockHash, settled = true, stateError;
+  f.chain.state = async () => { if (stateError) throw stateError; return { ...await state(), nonce, block, deployed }; };
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled && record.requestId === reopened ? { transactionHash, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash: canonical } : undefined;
+  assert.equal((await f.service.send("transfer", args(reopened))).status, "submitted");
+  assert.equal(f.submissions[0].factory, undefined);
+  nonce = 2n;
+  assert.equal((await f.service.operation(reopened)).status, "confirmed");
+  // The other copy's operation at nonce 0 deployed the account; the reorg removes it with this wallet's settlement.
+  nonce = 0n; deployed = false; canonical = `0x${"33".repeat(32)}`; settled = false;
+  assert.equal((await f.service.operation(reopened)).status, "submission_unknown");
+
+  // An unreadable RPC, or a head below the block the reopened request was signed at, names it instead of filling the gap.
+  stateError = new Error("fetch failed");
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "operation_pending", message: new RegExp(reopened) });
+  stateError = new WalletError("validation_failed", "Deployed account ownership or factory mismatch");
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: stateError.code, message: stateError.message });
+  stateError = undefined; block = 11n;
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "operation_pending", message: new RegExp(reopened) });
+  // Its own retry then says to wait as well, rather than sending the caller to a new request.
+  await assert.rejects(f.service.send("transfer", args(reopened)), { code: "operation_pending", message: /wait for it to settle/ });
+  assert.equal(f.submissions.length, 1);
+
+  block = 12n;
+  assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
+  assert.ok(f.submissions.at(-1).factory);
+  assert.equal(BigInt(f.submissions.at(-1).nonce), 0n);
+});
+
+test("with two requests waiting above an unused nonce, the later one's retry names the earlier one and the gap", async t => {
+  const f = await fixture(t), earlier = randomUUID(), later = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash;
+  const settled = new Set();
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled.has(record.requestId) ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash: canonical } : undefined;
+  for (const id of [earlier, later]) {
+    assert.equal((await f.service.send("transfer", args(id))).status, "submitted");
+    nonce++; settled.add(id);
+    assert.equal((await f.service.operation(id)).status, "confirmed");
+  }
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled.clear();
+  await assert.rejects(f.service.send("transfer", args(later)), { code: "operation_pending", message: new RegExp(`A new request can use that nonce; once it settles, retry request ${earlier}`) });
+});
+
+test("a gap below reopened requests is not filled while the head is below where any of them was signed", async t => {
+  const f = await fixture(t), earlier = randomUUID(), later = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, block = 10n;
+  const settled = new Set();
+  f.chain.state = async () => ({ ...await state(), nonce, block, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled.has(record.requestId) ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash: canonical } : undefined;
+  for (const id of [earlier, later]) {
+    assert.equal((await f.service.send("transfer", args(id))).status, "submitted");
+    nonce++; settled.add(id);
+    assert.equal((await f.service.operation(id)).status, "confirmed");
+    block = 20n;
+  }
+  // The later request was signed at block 20, so a head at 15 may lag even though the earlier one was signed at 10.
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled.clear(); block = 15n;
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "operation_pending", message: new RegExp(earlier) });
+  await assert.rejects(f.service.send("transfer", args(later)), { code: "operation_pending", message: new RegExp(`${earlier} owns the account nonce`) });
+  assert.equal(f.submissions.length, 2);
+  block = 20n;
+  assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
+  assert.equal(BigInt(f.submissions.at(-1).nonce), 0n);
+});
+
 test("a reorg can replay the deploying operation before later pending operations", async t => {
   const f = await fixture(t), earlier = randomUUID(), later = randomUUID(), state = f.chain.state;
   const originalBlock = `0x${"11".repeat(32)}`, tx = `0x${"22".repeat(32)}`;
