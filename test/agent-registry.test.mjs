@@ -1847,3 +1847,21 @@ test("a bundler's HTTP 400 keeps its RPC error's reason", async t => {
   await assert.rejects(bundlerRpc(ctx, "eth_estimateUserOperationGas", []), e => !(e instanceof BundlerUnavailableError) && /Bundler HTTP 400/.test(e.message));
   t.mock.restoreAll();
 });
+
+test("a second agent link waits while a link a reorg reopened above an unused nonce still holds its own", async t => {
+  const f = await registryFixture(t), id = randomUUID(), base = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = true;
+  f.chain.state = async () => ({ ...await base(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled && record.requestId === id ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash: canonical } : undefined;
+  assert.equal((await f.service.send("link_agent", { request_id: id, approval: f.approval })).status, "submitted");
+  nonce = 2n;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+  const second = { ...f.approval, parent_nonce: "1" };
+  await assert.rejects(f.service.send("link_agent", { request_id: randomUUID(), approval: second }), { code: "operation_pending", message: new RegExp(`Registry request ${id} still holds a nonce`) });
+  assert.equal(f.submissions.length, 1);
+});

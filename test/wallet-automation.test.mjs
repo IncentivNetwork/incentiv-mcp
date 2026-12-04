@@ -447,6 +447,24 @@ test("filling an unused nonce below a reopened request deploys an account the re
   assert.equal(BigInt(f.submissions.at(-1).nonce), 0n);
 });
 
+test("with two requests waiting above an unused nonce, the later one's retry names the earlier one and the gap", async t => {
+  const f = await fixture(t), earlier = randomUUID(), later = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash;
+  const settled = new Set();
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled.has(record.requestId) ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash: canonical } : undefined;
+  for (const id of [earlier, later]) {
+    assert.equal((await f.service.send("transfer", args(id))).status, "submitted");
+    nonce++; settled.add(id);
+    assert.equal((await f.service.operation(id)).status, "confirmed");
+  }
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled.clear();
+  await assert.rejects(f.service.send("transfer", args(later)), { code: "operation_pending", message: new RegExp(`A new request can use that nonce; once it settles, retry request ${earlier}`) });
+});
+
 test("a reorg can replay the deploying operation before later pending operations", async t => {
   const f = await fixture(t), earlier = randomUUID(), later = randomUUID(), state = f.chain.state;
   const originalBlock = `0x${"11".repeat(32)}`, tx = `0x${"22".repeat(32)}`;
