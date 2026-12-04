@@ -130,13 +130,18 @@ export async function syncDirectory(path: string): Promise<void> {
   } finally { await handle.close(); }
 }
 
-export async function writeNew(path: string, bytes: Buffer | string): Promise<void> {
+export async function writeNew(path: string, bytes: Buffer | string, { discardOnError = false } = {}): Promise<void> {
   const handle = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW), 0o600);
   try {
-    if (process.platform === "win32") await windows("protect", [path]);
-    await handle.writeFile(bytes); await handle.sync();
-  } finally { await handle.close(); }
-  await syncDirectory(dirname(path));
+    try {
+      if (process.platform === "win32") await windows("protect", [path]);
+      await handle.writeFile(bytes); await handle.sync();
+    } finally { await handle.close(); }
+    await syncDirectory(dirname(path));
+  } catch (error) {
+    if (discardOnError) await unlink(path).catch(() => {});
+    throw error;
+  }
 }
 
 export async function readPrivate(path: string, maxBytes = 65_536, permissionsChecked = false): Promise<Buffer> {
@@ -160,9 +165,14 @@ export async function readJson(path: string, permissionsChecked = false): Promis
 export async function replacePrivate(path: string, content: string | Buffer, checkpoint?: (point: string) => Promise<void>): Promise<void> {
   if (await exists(path)) await verifyPaths([path]);
   const temporary = join(dirname(path), `.commit-${randomUUID()}.tmp`);
-  await writeNew(temporary, content);
-  await checkpoint?.("temporary_flushed");
-  await rename(temporary, path);
+  await writeNew(temporary, content, { discardOnError: true });
+  try {
+    await checkpoint?.("temporary_flushed");
+    await rename(temporary, path);
+  } catch (error) {
+    await unlink(temporary).catch(() => {});
+    throw error;
+  }
   try {
     await checkpoint?.("renamed");
     await syncDirectory(dirname(path)); await checkpoint?.("directory_flushed");

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
+import { readdir } from "node:fs/promises";
+import { join } from "node:path";
 import { encodeAbiParameters, encodeEventTopics, keccak256, parseAbiItem, zeroAddress } from "viem";
 import { MAINNET } from "../src/config.ts";
 import { Ctx } from "../src/context.ts";
@@ -826,6 +828,23 @@ test("a retry whose settlement write fails returns the request as journaled with
     control.failing = () => false;
     assert.equal((await retry()).status, "confirmed");
   });
+});
+
+test("failed settlement retries discard their temporary journal files", async t => {
+  const { f, control } = await failingWrites(t), id = randomUUID();
+  await f.service.send("transfer", args(id));
+  f.setReceipt({ transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n });
+  control.failing = status => status === "confirmed";
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    assert.equal((await f.service.operation(id)).status, "submitted");
+  }
+  assert.equal(control.failures, 3);
+  const files = await f.store.session(s => readdir(join(s.directory, "operations")));
+  assert.deepEqual(files.filter(name => name.startsWith(".commit-")), []);
+
+  control.failing = () => false;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
 });
 
 test("a settlement that could not be saved blocks replacement review and signing", async t => {
