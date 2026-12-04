@@ -295,35 +295,18 @@ test("a main-lane replacement reorg clears the settled hash and restarts the rec
 
 test("a different canonical operation at the same nonce releases a main-lane request with conservative spend", async t => {
   const f = await fixture(t), id = randomUUID(), state = f.chain.state;
-  const userOpHash = `0x${"44".repeat(32)}`, blockHash = `0x${"55".repeat(32)}`, tx = `0x${"66".repeat(32)}`;
+  const userOpHash = `0x${"44".repeat(32)}`;
   const relay = f.chain.relay;
   let nonce = 0n;
   f.chain.state = async () => ({ ...await state(), nonce, block: 12n });
-  f.chain.canonicalBlockHash = async () => blockHash;
   f.chain.relay = async () => { throw new Error("Submission outcome unknown"); };
   assert.equal((await f.service.send("transfer", args(id))).status, "submission_unknown");
   const [saved] = (await f.service.review(id)).records;
   const sender = saved.operation.sender;
-  let eventNonce = 1n;
-  const log = () => ({
-    address: MAINNET.identity.entryPoint.address,
-    transactionHash: tx,
-    blockNumber: 10n,
-    blockHash,
-    args: { userOpHash, nonce: eventNonce, sender },
-    topics: encodeEventTopics({ abi: [operationEvent], eventName: "UserOperationEvent", args: { userOpHash, sender, paymaster: zeroAddress } }),
-    data: encodeAbiParameters([{ type: "uint256" }, { type: "bool" }, { type: "uint256" }, { type: "uint256" }], [eventNonce, true, 30n, 5n]),
-  });
-  f.chain.clients.splice(0, f.chain.clients.length, {
-    getBlockNumber: async () => 12n,
-    getBlock: async () => ({ hash: blockHash }),
-    readContract: async () => 1n,
-    getLogs: async ({ args }) => { assert.equal(args.sender, sender); return [log()]; },
-    getTransactionReceipt: async () => ({ status: "success", transactionHash: tx, blockHash, blockNumber: 10n, logs: [log()] }),
-  });
+  entryPointEvent(f, { sender, userOpHash, eventNonce: 1n });
   nonce = 1n;
   assert.equal((await f.service.operation(id)).status, "submission_unknown");
-  eventNonce = 0n;
+  const { tx } = entryPointEvent(f, { sender, userOpHash, eventNonce: 0n });
   const result = await f.service.operation(id);
   assert.equal(result.status, "superseded");
   assert.equal(result.external_user_op_hash, userOpHash);
@@ -335,8 +318,8 @@ test("a different canonical operation at the same nonce releases a main-lane req
   assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
 });
 
-/** Makes `chain` see one EntryPoint event for `sender`, mined in block 10, and the account's lane nonce as `lane`. */
-function entryPointEvent(f, { sender, userOpHash, eventNonce, lane = 1n, head = 12n, paymaster = zeroAddress }) {
+/** Makes `chain` see one EntryPoint event from `sender`, mined in block 10, and the account's lane nonce as `lane`. The log query must name `asked`, which is `sender` unless the event comes from another account. */
+function entryPointEvent(f, { sender, userOpHash, eventNonce, lane = 1n, head = 12n, paymaster = zeroAddress, asked = sender }) {
   const blockHash = `0x${"55".repeat(32)}`, tx = `0x${"66".repeat(32)}`;
   const log = () => ({
     address: MAINNET.identity.entryPoint.address,
@@ -352,7 +335,7 @@ function entryPointEvent(f, { sender, userOpHash, eventNonce, lane = 1n, head = 
     getBlockNumber: async () => head,
     getBlock: async () => ({ hash: blockHash }),
     readContract: async () => lane,
-    getLogs: async () => [log()],
+    getLogs: async ({ args }) => { assert.equal(args.sender, asked); return [log()]; },
     getTransactionReceipt: async () => ({ status: "success", transactionHash: tx, blockHash, blockNumber: 10n, logs: [log()] }),
   });
   return { blockHash, tx };
@@ -410,7 +393,7 @@ test("the external receipt search accepts only another signer's canonical operat
     ["another nonce", { userOpHash: outside, eventNonce: 1n }],
     ["another account", { userOpHash: outside, sender: `0x${"77".repeat(20)}` }],
   ]) {
-    entryPointEvent(f, { sender, eventNonce: 0n, ...event });
+    entryPointEvent(f, { sender, asked: sender, eventNonce: 0n, ...event });
     assert.equal(await f.chain.externalReceipt(structuredClone(saved)), undefined, name);
   }
   // A block fewer than two deep is kept for another pass instead of being accepted or dropped.
