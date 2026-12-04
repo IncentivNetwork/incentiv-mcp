@@ -69,16 +69,41 @@ const recordSchema = z.strictObject({
   fromBlock: uint.optional(), searchedBlock: uint.optional(), discoveredBlock: uint.optional(), retryLogs: retryLogsSchema.optional(), settledBlock: uint.optional(), settledBlockHash: hash.optional(), delivered: z.boolean().optional(),
   // The settlement is past the reorg margin, so reconciliation no longer rechecks it.
   settlementFinal: z.literal(true).optional(),
+  // A request another signer's operation superseded: that operation's hash, and how far the search for it has got
+  // (own cursors, as for the request's own receipt search, since it looks for a different operation).
   externalUserOpHash: hash.optional(),
   externalSearch: z.strictObject({ searchedBlock: uint.optional(), discoveredBlock: uint.optional(), retryLogs: retryLogsSchema.optional() }).optional(),
   replacement: replacementSchema.optional(),
   // A signed token-paid replacement the bundler kept refusing, kept after a native replacement was reviewed over it:
   // it may still land, so its hash is still checked and its reservation is still held.
   priorReplacement: replacementSchema.refine(replacement => replacement.signed && replacement.gasToken !== undefined, "A prior replacement is a signed token-paid one").optional(),
+  settledReplacementHash: hash.optional(),
+  // Newest first. Keep the legacy token-paid candidate separately to preserve old journal records.
+  priorNativeReplacements: z.array(replacementSchema.refine(replacement => replacement.signed && replacement.gasToken === undefined, "A prior native replacement is signed and uses native gas")).optional(),
 });
 /** Every signed replacement of an operation; any of them, or the original, may take its nonce. */
-export const signedReplacements = (r: OperationRecord) => [...(r.replacement?.signed ? [r.replacement] : []), ...(r.priorReplacement ? [r.priorReplacement] : [])];
+export const signedReplacements = (r: OperationRecord) => [...(r.replacement?.signed ? [r.replacement] : []), ...(r.priorNativeReplacements ?? []), ...(r.priorReplacement ? [r.priorReplacement] : [])];
 export type OperationRecord = z.infer<typeof recordSchema>;
+/**
+ * At most one signed operation at this nonce can execute. Reserve the largest possible spend in each asset.
+ * The journal retains the historical sum so settlement can recover the original operation's gas charge.
+ */
+export function pendingReservation(record: OperationRecord): Spend {
+  const candidates = signedReplacements(record);
+  if (!candidates.length) return record.reservation;
+  const reservation = { ...record.reservation };
+  const replacementMaximum: Spend = {};
+  for (const candidate of candidates) {
+    const token = (candidate.gasToken ?? "native").toLowerCase();
+    const charge = BigInt(candidate.gasCharge ?? candidate.maxGasCost);
+    addSpend(reservation, token, -charge);
+    if (charge > BigInt(replacementMaximum[token] ?? "0")) replacementMaximum[token] = charge.toString();
+  }
+  for (const [token, amount] of Object.entries(replacementMaximum)) {
+    if (BigInt(amount) > BigInt(reservation[token] ?? "0")) reservation[token] = amount;
+  }
+  return reservation;
+}
 /**
  * x402 only: an unpaid POST, journaled under its request ID before it is sent. The digest binds any seller-side
  * Idempotency-Key to the original request. A valid 402 allows the binding to change if no prior POST may have run.
@@ -88,8 +113,8 @@ export type Probe = z.infer<typeof probeSchema>;
 /** x402 only: what is left of an ended payment once its record is archived, so its request ID stays bound and its hashes findable. */
 export const archivedSchema = z.strictObject({
   requestId: z.string().uuid(), request: hash, status: z.enum(statuses), lastError: z.string().max(64).optional(),
-  userOpHash: hash.optional(), replacementUserOpHash: hash.optional(), priorReplacementUserOpHash: hash.optional(),
-  transactionHash: hash.optional(), at: z.number().int(),
+  userOpHash: hash.optional(), replacementUserOpHash: hash.optional(), priorReplacementUserOpHash: hash.optional(), priorNativeReplacementHashes: z.array(hash).optional(),
+  settledReplacementHash: hash.optional(), transactionHash: hash.optional(), at: z.number().int(),
 });
 const { registryApproval: _approval, x402: _x402, kind, ...archivedIntentFields } = intentSchema.shape;
 const mainArchiveSchema = z.strictObject({
@@ -211,8 +236,9 @@ export class Journal {
     const ids = new Set();
     for (const record of data.records) {
       const manifest = record.manifestId ?? data.manifestId;
-      // An x402 payment can hold its nonce lane again after a capability approval: a reorg can undo its confirmation.
-      // Every send checks it against the current configuration, so an earlier approved manifest is enough.
+      // An x402 payment, or a main-lane request this build settled, can hold its nonce again after a capability approval:
+      // a reorg can undo its settlement. Every send checks it against the current configuration, so an earlier approved
+      // manifest is enough.
       const compatiblePending = (wallet.networkIdentity.networkId === CURRENT_ACCOUNT_NETWORK_ID && upgrade?.manifestId === wallet.approvedCapabilityManifestId && upgrade.previousManifestId === manifest) || record.intent.kind === "x402_payment" || record.settledBlockHash !== undefined;
       if (ids.has(record.requestId) || record.intentHash !== digest(record.intent) || record.sequence > data.sequence || !journalApprovesManifest(data, manifest) || (ownsNonce(record.status) && (!record.operation || !record.userOpHash || record.nonce === undefined || (manifest !== wallet.approvedCapabilityManifestId && !compatiblePending)))) throw new WalletError("wallet_recovery_required", "Invalid journal record");
       ids.add(record.requestId);
@@ -316,7 +342,7 @@ export class Journal {
   used(now = Date.now()): Spend {
     const used: Spend = {};
     for (const r of [...this.data.records, ...(this.data.mainArchive ?? [])]) {
-      const spend = "reservation" in r && ownsNonce(r.status) ? r.reservation : r.consumedAt !== undefined && r.consumedAt > now - SPEND_WINDOW_MS ? r.consumed : undefined;
+      const spend = "reservation" in r && ownsNonce(r.status) ? pendingReservation(r) : r.consumedAt !== undefined && r.consumedAt > now - SPEND_WINDOW_MS ? r.consumed : undefined;
       for (const [token, amount] of Object.entries(spend ?? {})) addSpend(used, token, BigInt(amount));
     }
     return used;

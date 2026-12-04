@@ -24,7 +24,7 @@ const text = (value: unknown, max: number) => typeof value === "string" ? value.
  * Lists or searches the facilitator's catalog of paid resources, keeping only ones this wallet can pay.
  * Listings are not verified: they come from whoever paid for them, and the live 402 decides the price.
  */
-export async function discoverResources(cfg: Config, http: HttpTransport, args: { query?: string; limit?: number; offset?: number }) {
+export async function discoverResources(cfg: Config, http: HttpTransport, args: { query?: string; limit?: number; offset?: number }, signal?: AbortSignal) {
   const network = x402Config(cfg);
   const base = facilitatorUrl();
   const limit = Math.min(Math.max(Math.trunc(args.limit ?? 20), 1), 50);
@@ -34,7 +34,7 @@ export async function discoverResources(cfg: Config, http: HttpTransport, args: 
   if (query && (query.length > 200 || query.split(/\s+/).length > 10)) throw new WalletError("validation_failed", "A search is at most 200 characters and 10 words");
   const params = new URLSearchParams({ type: "http", network: X402_NETWORK, scheme: X402_SCHEME, limit: String(limit) });
   if (query) params.set("query", query); else if (args.offset) params.set("offset", String(Math.max(0, Math.trunc(args.offset))));
-  const response = await http({ url: `${base}/discovery/${query ? "search" : "resources"}?${params}`, method: "GET", maxBytes: 1024 * 1024, timeoutMs: 20_000 });
+  const response = await http({ url: `${base}/discovery/${query ? "search" : "resources"}?${params}`, method: "GET", maxBytes: 1024 * 1024, timeoutMs: 20_000, signal });
   if (response.status === 404) throw new WalletError("x402_discovery_unavailable", `The facilitator at ${base} does not offer discovery`);
   if (response.status !== 200) throw new WalletError("x402_discovery_unavailable", `The facilitator answered HTTP ${response.status}`);
   if (response.incomplete) throw new WalletError("x402_discovery_unavailable", "The facilitator's catalog response was interrupted");
