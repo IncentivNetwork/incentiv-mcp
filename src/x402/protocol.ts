@@ -1,4 +1,4 @@
-import type { X402Request } from "./request.js";
+import { MAX_RECORDED_X402_TERMS_CHARS, type X402Request } from "./request.js";
 import { decodePaymentRequiredHeader, decodePaymentResponseHeader, encodePaymentSignatureHeader } from "@x402/core/http";
 import { PaymentRequiredV2Schema } from "@x402/core/schemas";
 import type { PaymentPayload, PaymentRequired, PaymentRequirements, SettleResponse } from "@x402/core/types";
@@ -88,15 +88,21 @@ export function sizeRequirements(required: PaymentRequired, cfg: Config, showOff
   }
   // The encoder is padded base64 of UTF-8 JSON. Size the shared fields once and replace the four bytes of null
   // with each offer's own serialized length. The exact signed-operation template is checked before signing.
-  const envelope = { ...paymentPayload(supported[0], required.resource, {}, ZERO_HASH, ZERO_HASH, 9_999_999_999), accepted: null };
-  const sharedBytes = Buffer.byteLength(JSON.stringify(envelope)) - 4;
+  const resource = required.resource && JSON.stringify(required.resource);
+  if (resource && resource.length > MAX_RECORDED_X402_TERMS_CHARS) {
+    throw new WalletError("x402_invalid_response", "The resource terms are too large to record");
+  }
+  const envelope = { ...paymentPayload(supported[0], undefined, {}, ZERO_HASH, ZERO_HASH, 9_999_999_999), accepted: null };
+  const resourceBytes = resource ? Buffer.byteLength(`,"resource":${resource}`) : 0;
+  const sharedBytes = Buffer.byteLength(JSON.stringify(envelope)) - 4 + resourceBytes;
   const available = paymentHeaderBudget(request);
+  const signatureBytes = Buffer.byteLength(JSON.stringify({ signature: PAYMENT_SIGNATURE_TEMPLATE })) - 2;
   const sized = supported.flatMap(option => {
-    const jsonBytes = sharedBytes + Buffer.byteLength(JSON.stringify(option));
-    const headerBytes = 4 * Math.ceil(jsonBytes / 3);
-    return headerBytes <= available
-      ? [{ option, estimatedFit: headerBytes + PAYMENT_OPERATION_HEADER_ROOM <= available }]
-      : [];
+    const terms = JSON.stringify(option);
+    if (terms.length > MAX_RECORDED_X402_TERMS_CHARS) return [];
+    const jsonBytes = sharedBytes + Buffer.byteLength(terms);
+    if (4 * Math.ceil((jsonBytes + signatureBytes) / 3) > available) return [];
+    return [{ option, estimatedFit: 4 * Math.ceil(jsonBytes / 3) + PAYMENT_OPERATION_HEADER_ROOM <= available }];
   });
   if (sized.length) return sized;
   throw new WalletError("x402_invalid_response", "The payment terms and request headers are too large to send");
@@ -105,6 +111,8 @@ export function sizeRequirements(required: PaymentRequired, cfg: Config, showOff
 // Leave space under a common 16 KiB server limit for transport-added headers.
 const PAYMENT_HEADERS_MAX_BYTES = 15 * 1024;
 const PAYMENT_OPERATION_HEADER_ROOM = 4 * 1024;
+/** A 65-byte EIP-191 signature encoded in the wire operation. */
+export const PAYMENT_SIGNATURE_TEMPLATE = `0x${"0".repeat(130)}`;
 const ZERO_HASH = `0x${"0".repeat(64)}` as Hex;
 
 export function paymentHeadersFit(request: Pick<X402Request, "url" | "headers"> | undefined, paymentHeaderBytes: number): boolean {

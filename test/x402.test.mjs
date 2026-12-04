@@ -630,6 +630,52 @@ test("purchase checks offers inside the quote reserve before paying a higher pri
   }
 });
 
+test("x402 skips a fitting offer whose operation exceeds local gas policy", async t => {
+  const f = await x402Fixture(t), mock = f.service.http, build = f.chain.build;
+  const cheap = { ...requirements, amount: "10000" };
+  f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: URL_ }, accepts: [cheap, requirements] })), truncated: false,
+  });
+  const built = [];
+  f.chain.build = async (wallet, intent, state) => {
+    const prepared = await build(wallet, intent, state);
+    built.push(intent.amount);
+    if (intent.amount === cheap.amount) {
+      prepared.op.callGasLimit = 100_000n;
+      prepared.userOpHash = computeUserOpHash(prepared.op, entryPoint, MAINNET.identity.chainId);
+    }
+    return prepared;
+  };
+  const result = await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() });
+  assert.equal(result.status, "submitted");
+  assert.deepEqual(built, [cheap.amount, requirements.amount]);
+  assert.deepEqual(f.seen.payments.map(payment => payment.accepted.amount), [requirements.amount]);
+  assert.deepEqual((await f.records()).map(record => record.intent.amount), [requirements.amount]);
+});
+
+test("x402 quotes exclude terms that cannot be recorded or fit a signature", async t => {
+  const f = await x402Fixture(t), mock = f.service.http;
+  const large = { ...requirements, amount: "10000", extra: { ...requirements.extra, data: "x".repeat(8200) } };
+  let accepts = [large, requirements];
+  f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: URL_ }, accepts })), truncated: false,
+  });
+  assert.equal((await f.service.x402Requirements({ url: URL_ })).price.amount_atomic, requirements.amount);
+  accepts = [large];
+  assert.equal((await f.service.x402Requirements({ url: URL_ })).payable, false);
+
+  const hash = `0x${"0".repeat(64)}`;
+  const bare = paymentHeader(requirements, { url: URL_ }, {}, hash, hash, 9_999_999_999).length;
+  const headers = Object.fromEntries(Array.from({ length: 7 }, (_, index) => [`x-pad-${index}`, "x".repeat(2000)]));
+  const fixed = Buffer.byteLength(new URL(URL_).pathname + "payment-signature: \r\n")
+    + Object.entries(headers).reduce((sum, [name, value]) => sum + name.length + value.length + 4, 0);
+  headers["x-edge"] = "x".repeat(15 * 1024 - fixed - bare - "x-edge".length - 4);
+  const request = { url: URL_, headers };
+  accepts = [requirements];
+  assert.equal(paymentHeadersFit(request, bare), true);
+  assert.equal((await f.service.x402Requirements(request)).payable, false);
+});
+
 test("the exact signed header budget is enforced before signing", async t => {
   const f = await x402Fixture(t), build = f.chain.build;
   const resource = { url: URL_, description: "Weather", mimeType: "application/json" };

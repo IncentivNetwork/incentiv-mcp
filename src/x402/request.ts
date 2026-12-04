@@ -7,6 +7,8 @@ import { checkHeaders, checkResourceUrl, type HttpResponse } from "./http.js";
 export const USDC_DECIMALS = 6;
 /** Response bytes kept from a paid or probed resource. */
 export const MAX_RESPONSE_BYTES = 256 * 1024;
+/** Per-field limit for seller terms stored in the wallet journal. */
+export const MAX_RECORDED_X402_TERMS_CHARS = 8192;
 /** Text returned to the agent; longer text is cut and marked truncated. */
 const MAX_TEXT_CHARS = 100_000;
 const MAX_BODY_CHARS = 64 * 1024;

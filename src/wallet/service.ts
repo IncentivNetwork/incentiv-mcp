@@ -20,7 +20,7 @@ import { hostIdentity } from "./files.js";
 import type { JournalData, Probe } from "./journal.js";
 import { validateOperation } from "./validate.js";
 import { httpsTransport, sentNothing, X402RequestCancelled, type HttpRequest, type HttpResponse, type HttpTransport } from "../x402/http.js";
-import { incentivX402, parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, sizeRequirements, settlement, x402Config, X402_NETWORK, X402_SCHEME, type PaymentRequirements, type SettleResponse } from "../x402/protocol.js";
+import { incentivX402, parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, PAYMENT_SIGNATURE_TEMPLATE, sizeRequirements, settlement, x402Config, X402_NETWORK, X402_SCHEME, type PaymentRequirements, type SettleResponse } from "../x402/protocol.js";
 import { MAX_RESPONSE_BYTES, recordedUrl, responseContent, unpaidContent, usdcAmount, USDC_DECIMALS, x402Request, type X402Request } from "../x402/request.js";
 
 // Source-controlled signing gate. When false, the wallet builds and reviews operations but never signs them.
@@ -920,14 +920,20 @@ export class WalletService {
     // Past this size, new payments wait so that transfers and recovery always have room; old ones are archived over time.
     if (journal.bytes > X402_JOURNAL_BYTES) throw new WalletError("policy_denied", "The wallet's operation history is nearly full, so x402 payments pause; transfers still work. Nothing was paid. The user can free room by clearing old archived payments with incentiv-mcp wallet x402 clear-archive in their own terminal");
     const paymentId = `0x${randomBytes(32).toString("hex")}` as Hex;
+    let firstRefusal: { record: OperationRecord; error: WalletError } | undefined;
+    const clearProbe = () => {
+      if (journal.data.probes) journal.data.probes = journal.data.probes.filter(p => p.requestId !== requestId);
+    };
     for (const { option: accepted } of allowed.length ? allowed : sized.slice(0, 1)) {
       assertX402Active(signal);
       assertPolicyLive(limits, "nothing was paid");
       const payTo = getAddress(accepted.payTo).toLowerCase();
       const price: Spend = { [xcfg.usdc.toLowerCase()]: accepted.amount };
       const priced = policyViolations(limits, { token: xcfg.usdc.toLowerCase(), amount: accepted.amount, swap: false, slippage: 0, spend: price, used: journal.used(), balances, gasCost: 0n, fee: 0n, gasUnits: 0n, gasToken, gasCharge: 0n, calls: [], x402: { origin: req.origin, payTo } });
+      const coversPrice = covers(balances, journal, price);
+      if (firstRefusal && (priced.length || !coversPrice)) break;
       if (priced.length) throw new WalletError("policy_denied", `Local wallet policy refuses this payment: ${priced.join(", ")}; nothing was paid`);
-      if (!covers(balances, journal, price)) throw new WalletError("policy_denied", "Balance cannot cover the price beside other pending operations; nothing was paid");
+      if (!coversPrice) throw new WalletError("policy_denied", "Balance cannot cover the price beside other pending operations; nothing was paid");
 
       const validUntil = Math.floor(Date.now() / 1000) + accepted.maxTimeoutSeconds;
       // The seller chooses the size of its terms; terms too large to journal are its error, not this wallet's.
@@ -938,9 +944,6 @@ export class WalletService {
       if (!parsed.success) continue;
       const intent = parsed.data;
       const r = journal.draft(requestId, intent);
-      const clearProbe = () => {
-        if (journal.data.probes) journal.data.probes = journal.data.probes.filter(p => p.requestId !== requestId);
-      };
       try {
         const key = paymentNonceKey(paymentId, validUntil);
         const [laneNonce, x402] = await Promise.all([this.chain.laneNonce(s.envelope, key, state.block), this.x402Loader()]);
@@ -955,14 +958,20 @@ export class WalletService {
         catch { throw new WalletError("validation_failed", "The prepared payment does not pay exactly what the resource asked"); }
         const wire = userOpToJson(prepared.op);
         // EIP-191 signatures are 65 bytes. Check the full wire size before producing one.
-        const template = paymentHeader(accepted, required.resource, { ...wire, signature: `0x${"0".repeat(130)}` }, prepared.userOpHash, paymentId, validUntil);
+        const template = paymentHeader(accepted, required.resource, { ...wire, signature: PAYMENT_SIGNATURE_TEMPLATE }, prepared.userOpHash, paymentId, validUntil);
         if (!paymentHeadersFit(req, Buffer.byteLength(template))) continue;
         assertX402Active(signal);
         const validated = validateOperation(cfg, s.envelope, intent, wire, { nonce: laneNonce, deployed: state.deployed, hash: prepared.userOpHash });
         const used = journal.used();
         const violations = policyViolations(limits, { token: intent.token, amount: intent.amount, swap: false, slippage: 0, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken, gasCharge: validated.gasCharge, calls: validated.calls, x402: { origin: req.origin, payTo } });
-        if (violations.length) { r.reasons = violations; throw new WalletError("policy_denied", `Local wallet policy refuses this payment: ${violations.join(", ")}; nothing was paid`); }
-        if (!covers(balances, journal, validated.spend)) throw new WalletError("policy_denied", "Balance cannot cover the price plus the maximum gas payment beside other pending operations; nothing was paid");
+        if (violations.length || !covers(balances, journal, validated.spend)) {
+          if (violations.length) r.reasons = violations;
+          const detail = violations.length
+            ? `Local wallet policy refuses this payment: ${violations.join(", ")}; nothing was paid`
+            : "Balance cannot cover the price plus the maximum gas payment beside other pending operations; nothing was paid";
+          firstRefusal ??= { record: r, error: new WalletError("policy_denied", detail) };
+          continue;
+        }
         r.operation = wire; r.userOpHash = validated.hash; r.nonce = laneNonce.toString(); r.deadline = validUntil; r.reservation = validated.spend; r.fromBlock = state.block.toString();
         await this.chain.simulate(validated);
         await this.chain.assertCanonicalSnapshot(state).catch(rethrowSnapshotError);
@@ -992,6 +1001,13 @@ export class WalletService {
         throw new WalletError("validation_failed", "Local x402 payment preparation failed");
       }
       return this.deliverX402(s, journal, r, req, limits, signal, true);
+    }
+    if (firstRefusal) {
+      const { record, error } = firstRefusal;
+      record.lastError = error.code;
+      clearProbe();
+      await journal.transition(record, "failed");
+      throw error;
     }
     throw new WalletError("x402_invalid_response", "The prepared payment terms and request headers are too large to send; nothing was paid. Retry with the same request ID and fewer or shorter headers");
   }
