@@ -1156,6 +1156,33 @@ test("ordinary reconciliation restores a rolled-back payment's reservation befor
   assert.equal(f.seen.payments.length, 1);
 });
 
+test("an x402 send uses the main nonce to restore a transfer reservation before spending", async t => {
+  const f = await x402Fixture(t), id = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
+  let mainNonce = 0n;
+  f.chain.state = async () => ({ ...await state(), deployed: true, nonce: mainNonce, block: 12n });
+  f.chain.canonicalBlockHash = async () => blockHash;
+  await f.service.send("transfer", args(id));
+  mainNonce = 1n;
+  f.chain.receipt = async r => r.requestId === id && mainNonce === 1n
+    ? { transactionHash, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash }
+    : undefined;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+
+  const balances = f.chain.balances, stateFor = f.chain.stateFor;
+  f.chain.balances = async (...params) => ({ ...await balances(...params), native: "1500" });
+  f.chain.stateFor = async (...params) => {
+    mainNonce = 0n;
+    return stateFor.apply(f.chain, params);
+  };
+  const purchase = { url: URL_, max_amount: "0.05", gas_token: "native", request_id: randomUUID() };
+  await assert.rejects(f.service.payX402(purchase), { code: "policy_denied" });
+  assert.equal(f.seen.payments.length, 0);
+  const records = await f.records();
+  assert.equal(records.find(r => r.requestId === id).status, "submission_unknown");
+  assert.equal(records.find(r => r.requestId === purchase.request_id).status, "signed");
+});
+
 test("a same-nonce replacement leaves the remaining native budget available on another lane", async t => {
   const f = await x402Fixture(t), id = randomUUID(), state = f.chain.state;
   f.chain.state = async (...params) => ({ ...await state(...params), deployed: true });
@@ -1517,7 +1544,7 @@ test("an x402 receipt is found from the seller's transaction or the EntryPoint's
   assert.deepEqual(calls.logs.at(-1), [873n, 1000n]);
   // Other operations ignore a seller-reported transaction, but once their nonce is used the EntryPoint's events find them.
   ({ chain, calls } = make(true));
-  assert.deepEqual(await chain.receipt({ ...record, intent: { kind: "transfer" }, transactionHash: wrong }), { success: true, actualGasCost: 1234n, transactionHash: tx });
+  assert.deepEqual(await chain.receipt({ ...record, intent: { kind: "transfer" }, transactionHash: wrong }), expected);
   assert.deepEqual([...new Set(calls.logs.map(String))], ["372,1000"]);
   ({ chain, calls } = make(false));
   assert.equal(await chain.receipt({ ...record, intent: { kind: "transfer" }, transactionHash: tx }), undefined);

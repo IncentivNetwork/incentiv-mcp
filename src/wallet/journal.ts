@@ -67,8 +67,12 @@ const recordSchema = z.strictObject({
   // it), the last block that search has covered without finding it (discoveredBlock: the last block only some
   // RPCs could search, while another RPC's log queries failed), the block and hash it settled in, and whether the seller's answer for it was handed back.
   fromBlock: uint.optional(), searchedBlock: uint.optional(), discoveredBlock: uint.optional(), retryLogs: retryLogsSchema.optional(), settledBlock: uint.optional(), settledBlockHash: hash.optional(), delivered: z.boolean().optional(),
-  // x402 only: the settlement is past the reorg margin, so reconciliation no longer rechecks it.
+  // The settlement is past the reorg margin, so reconciliation no longer rechecks it.
   settlementFinal: z.literal(true).optional(),
+  // A request another signer's operation superseded: that operation's hash, and how far the search for it has got
+  // (own cursors, as for the request's own receipt search, since it looks for a different operation).
+  externalUserOpHash: hash.optional(),
+  externalSearch: z.strictObject({ searchedBlock: uint.optional(), discoveredBlock: uint.optional(), retryLogs: retryLogsSchema.optional() }).optional(),
   replacement: replacementSchema.optional(),
   // A signed token-paid replacement the bundler kept refusing, kept after a native replacement was reviewed over it:
   // it may still land, so its hash is still checked and its reservation is still held.
@@ -131,19 +135,19 @@ const transitions: Record<OperationRecord["status"], string[]> = {
   preparing: ["approval_required", "signed", "failed", "cancelled"],
   approval_required: ["preparing", "expired", "cancelled"],
   // Only an x402 payment that never left this computer expires from signed: nobody else holds its signature.
-  // An x402 payment whose nonce lane was used needs receipt reconciliation even if it was recorded as unsent.
-  signed: ["submitting", "superseding", "expired", "submission_unknown"],
+  // A nonce consumed externally may need reconciliation even if its local candidate was recorded as unsent.
+  signed: ["submitting", "superseding", "expired", "submission_unknown", "superseded"],
   // Back to its earlier status only when the last check before the outbound request or broadcast refused it, so it never left.
   submitting: ["submitted", "submission_unknown", "signed"],
-  submitted: ["confirmed", "reverted", "submission_unknown", "superseding"],
-  submission_unknown: ["submitting", "submitted", "confirmed", "reverted", "superseding"],
+  submitted: ["confirmed", "reverted", "submission_unknown", "superseding", "superseded"],
+  submission_unknown: ["submitting", "submitted", "confirmed", "reverted", "superseding", "superseded"],
   superseding: ["confirmed", "reverted", "superseded"],
-  // Only x402 operations reopen when a reorg makes their nonce usable again.
-  confirmed: ["submitted", "superseding"], reverted: ["submission_unknown", "superseding"],
-  failed: [], cancelled: [], expired: [], superseded: ["superseding"],
+  // A verified settlement can reopen if it is rolled back before finality.
+  confirmed: ["submitted", "submission_unknown", "superseding"], reverted: ["submission_unknown", "superseding"],
+  failed: [], cancelled: [], expired: [], superseded: ["superseding", "submission_unknown"],
 };
 /** The moves above that only an x402 payment may make. */
-const X402_ONLY_TRANSITIONS = ["signed>expired", "signed>submission_unknown", "confirmed>submitted", "confirmed>superseding", "reverted>submission_unknown", "reverted>superseding", "superseded>superseding"];
+const X402_ONLY_TRANSITIONS = ["signed>expired", "confirmed>submitted"];
 
 /** A review nobody approves is dropped a day after it was first recorded. Retries do not extend this. */
 export const UNSIGNED_RETENTION_MS = 86_400_000;
@@ -198,9 +202,10 @@ export class Journal {
     const ids = new Set();
     for (const record of data.records) {
       const manifest = record.manifestId ?? data.manifestId;
-      // An x402 payment can hold its nonce lane again after a capability approval: a reorg can undo its confirmation.
-      // Every send checks it against the current configuration, so an earlier approved manifest is enough.
-      const compatiblePending = (wallet.networkIdentity.networkId === CURRENT_ACCOUNT_NETWORK_ID && upgrade?.manifestId === wallet.approvedCapabilityManifestId && upgrade.previousManifestId === manifest) || record.intent.kind === "x402_payment";
+      // An x402 payment, or a main-lane request this build settled, can hold its nonce again after a capability approval:
+      // a reorg can undo its settlement. Every send checks it against the current configuration, so an earlier approved
+      // manifest is enough.
+      const compatiblePending = (wallet.networkIdentity.networkId === CURRENT_ACCOUNT_NETWORK_ID && upgrade?.manifestId === wallet.approvedCapabilityManifestId && upgrade.previousManifestId === manifest) || record.intent.kind === "x402_payment" || record.settledBlockHash !== undefined;
       if (ids.has(record.requestId) || record.intentHash !== digest(record.intent) || record.sequence > data.sequence || !journalApprovesManifest(data, manifest) || (ownsNonce(record.status) && (!record.operation || !record.userOpHash || record.nonce === undefined || (manifest !== wallet.approvedCapabilityManifestId && !compatiblePending)))) throw new WalletError("wallet_recovery_required", "Invalid journal record");
       ids.add(record.requestId);
     }

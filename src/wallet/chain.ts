@@ -34,8 +34,8 @@ export const REORG_MARGIN_BLOCKS = 128n;
 export const MAX_RETRY_LOGS = 16;
 type RetryLog = NonNullable<OperationRecord["retryLogs"]>[number];
 export const MIN_SWAP_REMAINING_SECONDS = 10;
-export interface ChainState { nonce: bigint; deployed: boolean; block: bigint; blockHash: Hex; timestamp: number; fees: { baseFeePerGas: bigint; maxFeePerGas: bigint; maxPriorityFeePerGas: bigint } }
-export interface ChainReceipt { success: boolean; actualGasCost: bigint; transactionHash: Hex; registryError?: string; blockNumber?: bigint; blockHash?: Hex }
+export interface ChainState { nonce: bigint; mainNonce?: bigint; deployed: boolean; block: bigint; blockHash: Hex; timestamp: number; fees: { baseFeePerGas: bigint; maxFeePerGas: bigint; maxPriorityFeePerGas: bigint } }
+export interface ChainReceipt { success: boolean; actualGasCost: bigint; transactionHash: Hex; registryError?: string; blockNumber?: bigint; blockHash?: Hex; externalUserOpHash?: Hex }
 
 /**
  * Fees for a same-nonce replacement of `original`: at least 20% above the highest fees among the operations already
@@ -98,7 +98,9 @@ export class WalletChain {
    */
   async stateFor(wallet: WalletEnvelope, record: OperationRecord): Promise<ChainState> {
     const state = await this.state(wallet);
-    return record.intent.kind === "x402_payment" ? { ...state, nonce: await this.laneNonce(wallet, BigInt(record.nonce!) >> 64n, state.block) } : state;
+    return record.intent.kind === "x402_payment"
+      ? { ...state, mainNonce: state.nonce, nonce: await this.laneNonce(wallet, BigInt(record.nonce!) >> 64n, state.block) }
+      : state;
   }
   async token(ref: string): Promise<TokenInfo> {
     const cfg = this.ctx.config, name = ref.trim();
@@ -330,19 +332,38 @@ export class WalletChain {
       ?? await verify(record.transactionHash as Hex | undefined)
       ?? this.searchOperation(record);
   }
+  async externalReceipt(record: OperationRecord): Promise<ChainReceipt | undefined> {
+    const search = { ...record, searchedBlock: record.externalSearch?.searchedBlock, discoveredBlock: record.externalSearch?.discoveredBlock, retryLogs: record.externalSearch?.retryLogs };
+    try { return await this.searchOperation(search, true); }
+    finally {
+      const { searchedBlock, discoveredBlock, retryLogs } = search;
+      if (searchedBlock !== undefined || discoveredBlock !== undefined || retryLogs !== undefined) {
+        record.externalSearch = { ...(searchedBlock !== undefined ? { searchedBlock } : {}), ...(discoveredBlock !== undefined ? { discoveredBlock } : {}), ...(retryLogs !== undefined ? { retryLogs } : {}) };
+      } else delete record.externalSearch;
+    }
+  }
   /**
    * Finds an operation's bundle in the EntryPoint's events, searching forward from the block it was signed at
    * (a recent window for a record signed before that block was kept). Only runs once the operation's nonce is
    * used, so a pending operation costs one read. Each call covers at most
    * SEARCH_PER_PASS blocks and records how far it got in `searchedBlock`, so an old payment is still reached.
    */
-  async searchOperation(record: OperationRecord): Promise<ChainReceipt | undefined> {
+  async searchOperation(record: OperationRecord, external = false): Promise<ChainReceipt | undefined> {
     const nonce = BigInt(record.nonce!), sender = record.operation!.sender as Address, entryPoint = this.ctx.config.identity.entryPoint.address;
     const heads = await Promise.all(this.clients.map(c => c.getBlockNumber({ cacheTime: 0 })));
     const head = heads.reduce((a, b) => a < b ? a : b);
     const lanes = await Promise.all(this.clients.map(c => c.readContract({ address: entryPoint, abi: entryPointAbi, functionName: "getNonce", args: [sender, nonce >> 64n], blockNumber: head })));
     if (!same(lanes)) throw new RpcDisagreementError("RPC nonces disagree");
     if (lanes[0] <= nonce) return;
+    const excludedHashes = new Set([record.userOpHash!, ...signedReplacements(record).map(candidate => candidate.userOpHash)].map(hash => hash.toLowerCase()));
+    const verify = async (hash: Hex): Promise<ChainReceipt | undefined> => {
+      if (!external) return this.verifiedReceipt(record, hash);
+      const proved = await verifiedUserOperationReceipt(this.clients, entryPoint, hash, { sender, nonce, paymaster: null, excludedHashes });
+      if (proved) {
+        const { success, actualGasCost, transactionHash, blockNumber, blockHash, userOpHash } = proved;
+        return { success, actualGasCost, transactionHash, blockNumber, blockHash, externalUserOpHash: userOpHash.toLowerCase() as Hex };
+      }
+    };
     // A reorg can re-mine the operation below the block it was signed at, so the first pass starts a margin earlier.
     // Its nonce is used once, so nothing older can match it.
     const signedAt = record.fromBlock !== undefined ? BigInt(record.fromBlock) : undefined;
@@ -361,7 +382,7 @@ export class WalletChain {
     };
     const saved = record.retryLogs ?? [];
     for (const hash of new Set(saved.map(log => log.transactionHash as Hex))) {
-      const receipt = await this.verifiedReceipt(record, hash).catch(() => undefined);
+      const receipt = await verify(hash).catch(() => undefined);
       if (receipt) return receipt;
     }
     const retry: RetryLog[] = [];
@@ -377,7 +398,7 @@ export class WalletChain {
       const to = last < head ? last : head;
       // A failed log query blocks the cursor, but other RPCs can still locate a receipt for all RPCs to verify.
       const readLogs = (clients: PublicClient[]) => Promise.allSettled(clients.map(c => logsIn(from, to, range =>
-        c.getLogs({ address: entryPoint, event: operationEvent, args: { userOpHash: record.userOpHash as Hex }, ...range }))));
+        c.getLogs({ address: entryPoint, event: operationEvent, args: external ? { sender } : { userOpHash: record.userOpHash as Hex }, ...range }))));
       let results = await readLogs(logClients);
       if (results.every(result => result.status === "rejected") && logClients.length < this.clients.length) {
         // An earlier failure may be range-specific. Try each excluded provider once before giving up on this range.
@@ -392,11 +413,13 @@ export class WalletChain {
         break;
       }
       if (logClients.length !== this.clients.length) progressBlocked = true;
-      const found = results.flatMap(result => result.status === "fulfilled" ? result.value : []);
+      const found = results.flatMap(result => result.status === "fulfilled" ? result.value : []).filter(log =>
+        !external || (log.args?.nonce === nonce && log.args.userOpHash && !excludedHashes.has(log.args.userOpHash.toLowerCase())),
+      );
       // Try each distinct transaction: an unresolved log cannot hide a receipt in a later range of this pass.
       const candidates = [...new Set(found.flatMap(log => log.transactionHash ? [log.transactionHash.toLowerCase() as Hex] : []))];
       for (const hash of candidates) {
-        const receipt = await this.verifiedReceipt(record, hash).catch(() => undefined);
+        const receipt = await verify(hash).catch(() => undefined);
         if (receipt) return receipt;
       }
       for (const { blockNumber, blockHash, transactionHash } of found) {
@@ -433,7 +456,7 @@ export class WalletChain {
       paymaster: record.operation.paymaster,
     });
     if (!verified) return;
-    const { receipts, blockNumber, blockHash, ...outcome } = verified;
+    const { receipts, blockNumber, blockHash, success, actualGasCost, transactionHash: provenHash } = verified;
     let registryError: string | undefined;
     if (isRegistryIntent(record.intent) && record.userOpHash !== record.replacement?.userOpHash) {
       // The event comes from the registry this operation called, which a later release may have moved.
@@ -453,7 +476,7 @@ export class WalletChain {
         // Without that boundary this operation's logs cannot be isolated, so its registry event counts as missing.
         const logs = start < 0 ? [] : receipt.logs.slice(start + 1, index);
         // The EntryPoint result settles the nonce either way, so a missing event is reported rather than blocking the wallet.
-        let code = outcome.success && !hasRegistryEvent(this.ctx.config, record.intent, record.operation.sender, logs, registry) ? "registry_event_missing" : undefined;
+        let code = success && !hasRegistryEvent(this.ctx.config, record.intent, record.operation.sender, logs, registry) ? "registry_event_missing" : undefined;
         // Revert reasons are keyed by userOpHash, so they are safe to read from the whole bundle prefix.
         for (const log of start < 0 ? receipt.logs.slice(0, index) : logs) {
           if (log.address.toLowerCase() !== this.ctx.config.identity.entryPoint.address.toLowerCase()) continue;
@@ -467,7 +490,7 @@ export class WalletChain {
       if (!same(errors)) throw new Error("Registry revert reason disagrees across RPCs");
       registryError = errors[0];
     }
-    return { ...outcome, ...(record.intent.kind === "x402_payment" ? { blockNumber, blockHash } : {}), ...(registryError ? { registryError } : {}) };
+    return { success, actualGasCost, transactionHash: provenHash, blockNumber, blockHash, ...(registryError ? { registryError } : {}) };
   }
 }
 /** The registry a signed registry operation called: its last call, after any gas-token payment. Undefined if it cannot be decoded. */

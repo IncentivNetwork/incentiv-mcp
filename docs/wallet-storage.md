@@ -284,6 +284,17 @@ either original or replacement may win. For each asset, the wallet reserves the
 largest amount one candidate can spend until a verified receipt resolves the nonce. When the bundler no longer reports a receipt, the
 wallet searches the EntryPoint's events from the block the operation was signed at
 once its nonce has been used. Disabling prevents either from being rebroadcast by this wallet; an x402 payment the seller holds can still settle after its seller deadline if its nonce has yet to be consumed.
+For new settlements the wallet rechecks the receipt block and nonce until the
+settlement is 128 blocks deep. A reorg can reopen the request and restore its
+reservations. If a different canonical EntryPoint operation consumed the
+account's exact main nonce, the request becomes superseded and reports that
+operation's hash as `external_user_op_hash`. The most one of its signed candidates
+could have spent counts against the daily budget for 24 hours, because the wallet
+cannot account for what an outside signer authorized. While a settlement from the
+last hour is still being rechecked and an RPC cannot be read, reading or retrying
+a request fails with `rpc_unavailable`, as for x402 payments; older settlements
+still read from the journal.
+
 A signed token-paid replacement can become unsendable when the paymaster's terms
 move, since the bundler then refuses the same bytes. Use `--native-gas` to review
 a replacement. If a signed native replacement also becomes unrelayable, review
@@ -291,9 +302,11 @@ another native fee bump at the same nonce. Every signed candidate may still win,
 so the wallet checks each hash until it verifies a receipt.
 Once a replacement settles, `settled_replacement_user_op_hash` identifies the
 confirmed candidate. `replacement_user_op_hash` shows the latest signed candidate.
-Once the journal stores earlier signed native candidates or records settlement of
-any replacement, including a token-paid replacement or an x402 cancellation,
-opening the journal or its backup requires a build that supports those records.
+Once the journal stores earlier signed native candidates, records settlement of
+any replacement, including a token-paid replacement or an x402 cancellation, or
+records a search for, or the hash of, an operation another signer used the nonce
+for (`external_user_op_hash`), opening the journal or its backup requires a build
+that supports those records.
 Version 0.4.0 and earlier refuse such a journal with
 `Journal authentication or schema validation failed` and such a backup with
 `Backup, recovery passphrase, network identity or history is invalid`, even
