@@ -735,8 +735,9 @@ test("a request an outside operation superseded is found by that hash, and a reo
 async function failingWrites(t) {
   const control = { failing: () => false, failures: 0, point: "temporary_flushed" };
   const f = await fixture(t, { checkpoint: async point => {
-    const status = new RegExp(`^journal_([a-z_]+):${control.point}$`).exec(point)?.[1];
-    if (status && control.failing(status)) { control.failures++; throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" }); }
+    // "saved" is the checkpoint after the journal was replaced; the others are steps inside the write.
+    const status = (control.point === "saved" ? /^journal_\d+_([a-z_]+)$/ : new RegExp(`^journal_([a-z_]+):${control.point}$`)).exec(point)?.[1];
+    if (status && control.failing(status)) { control.failures++; throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC", errno: -28, syscall: "write" }); }
   } });
   return { f, control };
 }
@@ -828,10 +829,11 @@ test("a retry whose settlement write fails returns the request as journaled with
 });
 
 test("a settlement write that fails after replacing the journal is reported, since the journal holds it", async t => {
+  for (const point of ["renamed", "saved"]) await t.test(point, async t => {
   const { f, control } = await failingWrites(t), id = randomUUID(), transactionHash = `0x${"22".repeat(32)}`;
   assert.equal((await f.service.send("transfer", args(id))).status, "submitted");
   f.setReceipt({ transactionHash, success: true, actualGasCost: 100n });
-  control.point = "renamed";
+  control.point = point;
   control.failing = status => status === "confirmed";
   const result = await f.service.operation(id);
   assert.equal(control.failures, 1);
@@ -839,6 +841,7 @@ test("a settlement write that fails after replacing the journal is reported, sin
   assert.equal(result.transaction_hash, transactionHash);
   control.failing = () => false;
   assert.equal((await f.service.review(id)).records[0].status, "confirmed");
+  });
 });
 
 test("a send that waits for confirmation still returns when the settlement's write fails", async t => {

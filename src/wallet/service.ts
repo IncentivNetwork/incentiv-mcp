@@ -785,7 +785,7 @@ export class WalletService {
   private async payX402In(s: WalletSession, requestId: string, req: X402Request, request: Hex, maxAmount: bigint, gasToken: string, signal?: AbortSignal) {
     const cfg = this.ctx.config, xcfg = x402Config(cfg);
     const limits = await this.enabled(s);
-    const journal = await Journal.open(s); await this.reconcile(journal, true);
+    const journal = await Journal.open(s); const unrecorded = await this.reconcile(journal, true);
     const archived = journal.data.archived?.find(a => a.requestId === requestId);
     if (archived) {
       if (archived.request !== request) throw new WalletError("idempotency_conflict", "This request ID is permanently bound to a different request");
@@ -807,6 +807,8 @@ export class WalletService {
           ? `This request ID is bound to a different request, whose payment is ${existing.status} and may still settle. Check get_agent_operation before buying again under a new request ID. ${X402_UNKNOWN_ACTION(existing.requestId)}`
           : "This request ID is permanently bound to a different request");
       }
+      // Its settlement was found but could not be written, so it is shown as journaled and nothing is sent.
+      if (unrecorded.has(existing)) return { ...x402Result(existing), content_delivered: false, next_action: `This payment's settlement was found on chain but could not be recorded yet; nothing was sent. Retry this request ID. ${X402_UNKNOWN_ACTION(existing.requestId)}` };
       // Any send needs current wallet policy (checked in deliverX402): even after an uncertain attempt, the seller
       // may never have received the signature. A payment the seller may hold is resent unchanged.
       if (existing.status === "signed") return this.deliverX402(s, journal, existing, req, limits, signal);
@@ -1446,8 +1448,8 @@ function unpaidHttpFailure(response: HttpResponse, siteListed: boolean, withheld
  * spend keeps its original time instead of counting against the daily limit for another day.
  */
 const sameSettlement = (r: OperationRecord, blockHash: Hex | undefined) => r.consumedAt !== undefined && blockHash !== undefined && blockHash === r.settledBlockHash;
-/** A journal write that failed before it replaced the journal; anything else is not a write failure. */
-const writeFailure = (error: unknown) => !(error instanceof WalletError) && typeof (error as { code?: unknown } | undefined)?.code === "string" && !committedWrite(error);
+/** A journal write that failed before it replaced the journal, as a system error (errno); anything else is not a write failure. */
+const writeFailure = (error: unknown) => !(error instanceof WalletError) && typeof (error as { errno?: unknown } | undefined)?.errno === "number" && !committedWrite(error);
 /** A journal write that failed after replacing the journal, which therefore holds what was written. */
 const committedWrite = (error: unknown) => (error as { committed?: unknown } | undefined)?.committed === true;
 /** Puts `r` back as `copy` holds it, in place, so every reference to the record sees the journaled state. */

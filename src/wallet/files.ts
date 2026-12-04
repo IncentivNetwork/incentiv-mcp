@@ -166,11 +166,16 @@ export async function replacePrivate(path: string, content: string | Buffer, che
   try {
     await checkpoint?.("renamed");
     await syncDirectory(dirname(path)); await checkpoint?.("directory_flushed");
-  } catch (error) {
-    // The file was already replaced, so callers can tell that it holds the new content.
-    if (error !== null && typeof error === "object") Object.assign(error, { committed: true });
-    throw error;
-  }
+  } catch (error) { throw committedError(error); }
+}
+
+/**
+ * Marks an error raised after a file was replaced, so callers can tell that it holds the new content. An error that
+ * cannot take the mark is wrapped instead, keeping it as the cause.
+ */
+export function committedError(error: unknown): unknown {
+  if (error !== null && typeof error === "object" && Object.isExtensible(error)) return Object.assign(error, { committed: true });
+  return Object.assign(new Error("The write completed, then a later step failed", { cause: error }), { committed: true });
 }
 
 export const replacePublic = replacePrivate;
