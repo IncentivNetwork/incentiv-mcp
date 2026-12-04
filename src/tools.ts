@@ -25,6 +25,7 @@ import {
   TRANSFER_GATE_REASONS,
 } from "./abi.js";
 import {
+  broadcastRpcClient,
   broadcastUserOp,
   BundlerUnavailableError,
   buildUserOpUnsigned,
@@ -35,7 +36,8 @@ import {
   requiredPaymentUsdc,
   userOpFromJson,
   userOpToJson,
-  USER_OP_BROADCAST_TIMEOUT_MS,
+  BROADCAST_TIMEOUT_MS,
+  withBroadcastDeadline,
   waitForUserOp,
   type Call,
 } from "./userop.js";
@@ -45,7 +47,6 @@ import {
   assertBridgeChainNames,
   getBridgeConfig,
   findRoute,
-  remoteClient,
   buildInboundBridge,
   buildOutboundBridge,
   checkDelivered,
@@ -1031,7 +1032,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
     wrap(async (args: { user_operation: Record<string, unknown>; signature?: string; wait?: boolean }) => {
-      const deadline = performance.now() + USER_OP_BROADCAST_TIMEOUT_MS;
+      const deadline = performance.now() + BROADCAST_TIMEOUT_MS;
       const raw = { ...args.user_operation };
       if (args.signature) raw.signature = args.signature;
       const op = userOpFromJson(raw);
@@ -1336,19 +1337,22 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       if (chainName !== "incentiv" && !remote) {
         return err(`Unknown chain "${args.chain}". Use "incentiv" or one of: ${Object.keys(REMOTE_CHAINS).join(", ")}.`);
       }
-      if (remote) await verifyNetwork(cfg, undefined, { remoteChain: chainName, includeLocal: false });
-      const client = remote ? remoteClient(cfg, chainName) : ctx.client;
-
-      let hash: Hex;
-      try {
-        hash = remote
-          ? ((await client.request({ method: "eth_sendRawTransaction", params: [args.signed_transaction as Hex] })) as Hex)
-          : await broadcastRawTx(ctx, args.signed_transaction as Hex);
-      } catch (e) {
-        return err(`Broadcast rejected: ${describeEstimationError(e)}`);
-      }
-      const receipt =
-        args.wait === false ? undefined : await client.waitForTransactionReceipt({ hash, timeout: 120_000 }).catch(() => undefined);
+      let hash: Hex | undefined;
+      const receipt = await withBroadcastDeadline(async signal => {
+        if (remote) await verifyNetwork(cfg, undefined, { remoteChain: chainName, includeLocal: false }, signal);
+        signal.throwIfAborted();
+        const url = remote ? cfg.endpoints.remoteChains[chainName].rpcUrls[0] : cfg.endpoints.rpcUrls[0];
+        const client = broadcastRpcClient(url, signal);
+        try {
+          hash = await broadcastRawTx({ client }, args.signed_transaction as Hex);
+        } catch (error) {
+          throw new Error(`Broadcast rejected: ${describeEstimationError(error)}`);
+        }
+        if (args.wait !== false && !signal.aborted) {
+          return client.waitForTransactionReceipt({ hash, signal, timeout: 0 }).catch(() => undefined);
+        }
+      });
+      if (!hash) return err("The RPC did not confirm broadcast before the deadline. Check the signed transaction's hash before retrying.");
       return ok({
         action: "TRANSACTION BROADCAST",
         chain: remote ? remote.name : cfg.identity.name,

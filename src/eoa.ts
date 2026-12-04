@@ -47,7 +47,7 @@ export async function buildUnsignedTx(ctx: Ctx, from: Address, call: Call): Prom
 }
 
 /** Submit a signed raw transaction. */
-export async function broadcastRawTx(ctx: Ctx, rawSigned: Hex): Promise<Hex> {
+export async function broadcastRawTx(ctx: Pick<Ctx, "client">, rawSigned: Hex): Promise<Hex> {
   return ctx.client.request({
     method: "eth_sendRawTransaction",
     params: [rawSigned],

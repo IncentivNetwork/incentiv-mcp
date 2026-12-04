@@ -593,28 +593,37 @@ export async function broadcastUserOp(ctx: Ctx, op: UserOp): Promise<Hex> {
 }
 
 /** Keep the public broadcast tool's total budget below the MCP SDK's 60-second request timeout. */
-export const USER_OP_BROADCAST_TIMEOUT_MS = 45_000;
+export const BROADCAST_TIMEOUT_MS = 45_000;
 
-/** Use provider data only to locate a bundle. Its outcome comes from the canonical EntryPoint event. */
-export async function waitForUserOp(ctx: Ctx, op: UserOp, userOpHash: Hex, timeoutMs = USER_OP_BROADCAST_TIMEOUT_MS) {
+/** Stop waiting and abort outstanding reads when the public broadcast budget runs out. */
+export async function withBroadcastDeadline<T>(run: (signal: AbortSignal) => Promise<T>, timeoutMs = BROADCAST_TIMEOUT_MS) {
   if (timeoutMs <= 0) return;
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<undefined>(resolve => {
-    timer = setTimeout(() => { controller.abort(); resolve(undefined); }, timeoutMs);
+    timer = setTimeout(() => { resolve(undefined); controller.abort(); }, timeoutMs);
   });
   try {
-    return await Promise.race([pollUserOp(ctx, op, userOpHash, controller.signal), deadline]);
+    return await Promise.race([run(controller.signal), deadline]);
   } finally {
     clearTimeout(timer);
     controller.abort();
   }
 }
 
+export function broadcastRpcClient(url: string, signal: AbortSignal) {
+  return createPublicClient({
+    transport: http(url, { fetchOptions: { redirect: "error", signal }, timeout: 20_000, retryCount: 0 }),
+  });
+}
+
+/** Use provider data only to locate a bundle. Its outcome comes from the canonical EntryPoint event. */
+export function waitForUserOp(ctx: Ctx, op: UserOp, userOpHash: Hex, timeoutMs = BROADCAST_TIMEOUT_MS) {
+  return withBroadcastDeadline(signal => pollUserOp(ctx, op, userOpHash, signal), timeoutMs);
+}
+
 async function pollUserOp(ctx: Ctx, op: UserOp, userOpHash: Hex, signal: AbortSignal) {
-  const clients = [ctx.client, ...ctx.config.endpoints.rpcUrls.slice(1).map(url =>
-    createPublicClient({ transport: http(url, { fetchOptions: { redirect: "error" }, timeout: 20_000, retryCount: 0 }) }),
-  )];
+  const clients = ctx.config.endpoints.rpcUrls.map(url => broadcastRpcClient(url, signal));
   const entryPoint = ctx.config.identity.entryPoint.address;
   const checked = new Map<Hex, ReturnType<typeof verifiedUserOperationReceipt>>();
   const verify = async (hint: unknown) => {
