@@ -642,6 +642,33 @@ test("retrying a finished request after a reorg sends it again instead of repeat
   assert.equal(f.submissions.length, 2);
 });
 
+test("a reorg that shows while a new transfer is checked stops it before it is signed", async t => {
+  // A new transfer reads the settled block's hash three times: when it reconciles, with its first balances and with its final ones.
+  for (const [name, reorgAt, simulated] of [
+    ["with the first balances", 2, 0],
+    ["with the final balances", 3, 1],
+  ]) await t.test(name, async t => {
+    const f = await fixture(t), first = randomUUID(), state = f.chain.state, simulate = f.chain.simulate;
+    const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
+    let nonce = 0n, armed = false, reads = 0, simulations = 0;
+    f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+    f.chain.canonicalBlockHash = async () => armed && ++reads >= reorgAt ? `0x${"33".repeat(32)}` : blockHash;
+    f.chain.externalReceipt = async () => undefined;
+    f.chain.simulate = async (...rest) => { simulations++; return simulate(...rest); };
+    await f.service.send("transfer", args(first));
+    nonce = 1n;
+    f.setReceipt({ transactionHash, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash });
+    assert.equal((await f.service.operation(first)).status, "confirmed");
+    f.setReceipt(undefined);
+    armed = true; simulations = 0;
+    await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "operation_pending" });
+    assert.equal(reads, reorgAt);
+    assert.equal(f.submissions.length, 1);
+    assert.equal(simulations, simulated);
+    assert.equal((await f.service.review(first)).records[0].status, "submission_unknown");
+  });
+});
+
 test("a request an outside operation superseded is found by that hash, and a reorg that undoes it opens the request again", async t => {
   const f = await fixture(t), id = randomUUID(), state = f.chain.state, outside = `0x${"44".repeat(32)}`;
   let nonce = 0n;
