@@ -299,7 +299,8 @@ reservations, which cannot land before it settles. They still count against
 the daily budget. A later request this wallet retries is checked against the
 balance left then, but bytes already relayed before the reorg may land right
 after the earlier one without that check; the chain still limits them to the
-balance, so one the balance no longer covers fails.
+balance, so one the balance no longer covers fails, though it may still pay its
+gas.
 
 A signed token-paid replacement can become unsendable when the paymaster's terms
 move, since the bundler then refuses the same bytes. Use `--native-gas` to review

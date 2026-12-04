@@ -1591,8 +1591,9 @@ async function compactX402(journal: Journal, now = Date.now()) {
  * A payment the seller settled is counted against both until its receipt confirms it, which errs on refusing.
  * A retry or replacement of a main-lane request, `beforeLater`, leaves out main-lane requests at later nonces: they
  * cannot land before it settles, and each is checked against the balance left then when this wallet retries it
- * (bytes already relayed may land without that check, limited by the chain to the balance). The daily budget and
- * exposure still count them. x402 payments, on their own lanes, are always counted.
+ * (bytes already relayed may land without that check: the chain limits them to the balance, though one that reverts
+ * still pays its gas). The daily budget and the wallet status's pending reservations still count them. x402 payments,
+ * on their own lanes, are always counted.
  */
 function covers(balances: Spend, journal: Journal, spend: Spend, except?: OperationRecord, beforeLater = false): boolean {
   const main = (o: OperationRecord) => o.intent.kind !== "x402_payment";
