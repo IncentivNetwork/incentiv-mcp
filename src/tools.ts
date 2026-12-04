@@ -95,7 +95,7 @@ async function parseTokenAmount(ctx: Ctx, tokenRef: string, amount: string): Pro
   return { token, raw };
 }
 
-async function tokenBalance(ctx: Ctx, token: TokenInfo, account: Address): Promise<bigint> {
+async function tokenBalance(ctx: Pick<Ctx, "client">, token: TokenInfo, account: Address): Promise<bigint> {
   if (token.address === NATIVE) return ctx.client.getBalance({ address: account });
   return ctx.client.readContract({ address: token.address as Address, abi: erc20Abi, functionName: "balanceOf", args: [account] });
 }
@@ -233,10 +233,10 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     return { content: [{ type: "text", text }], isError: true, ...(wormhole ? { _meta: { wormhole } } : {}) };
   }
 
-  function wrap(fn: (args: never) => Promise<ToolResult>): (args: unknown) => Promise<ToolResult> {
-    return async (args: unknown) => {
+  function wrap(fn: (args: never, signal?: AbortSignal) => Promise<ToolResult>) {
+    return async (args: unknown, extra?: { signal: AbortSignal }) => {
       try {
-        return await fn(args as never);
+        return await fn(args as never, extra?.signal);
       } catch (error) {
         return err(publicErrorMessage(error));
       }
@@ -599,73 +599,114 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       },
       annotations: { readOnlyHint: true },
     },
-    wrap(async (args: { address?: string }) => {
+    wrap(async (args: { address?: string }, requestSignal) => {
       const account = args.address ? ctx.resolveAccount(args.address) : undefined;
       const maxAdditionalTokens = 24;
       const configuredTokens = Object.values(cfg.manifest.canonicalTokens).map(pin => pin.address);
       const sample = { callGasLimit: 350_000n, verificationGasLimit: 400_000n, preVerificationGas: 60_000n };
-      const [pricing, fees, discovery] = await Promise.all([
-        getPaymasterConfig(ctx).then(async pmCfg => ({ pmCfg, requiredUsdc: await requiredPaymentUsdc(ctx, pmCfg, sample) }))
-          .catch(error => { if (!isTransportFailure(error)) throw error; return undefined; }),
-        getFees(ctx).catch(error => { if (!isTransportFailure(error)) throw error; return undefined; }),
-        // Allow space for samples that duplicate the canonical tokens, WCENT or the paymaster's USDC.
-        ctx.indexer.sampleAssetAddresses(maxAdditionalTokens + configuredTokens.length + 2).catch(() => undefined),
-      ]);
-      const addresses = new Map<string, Address>();
-      for (const address of [
-        pricing?.pmCfg.usdcToken, cfg.manifest.contracts.wcent.address,
-        ...configuredTokens,
-      ]) {
-        if (typeof address === "string" && isAddress(address) && !/^0x0{40}$/i.test(address)) addresses.set(address.toLowerCase(), getAddress(address));
-      }
-      const additional = discovery?.addresses.filter(address => !addresses.has(address.toLowerCase())) ?? [];
-      for (const address of additional.slice(0, maxAdditionalTokens)) addresses.set(address.toLowerCase(), getAddress(address));
-      const readBalance = (token: TokenInfo) => account ? tokenBalance(ctx, token, account).catch(() => undefined) : undefined;
-      const options: Record<string, unknown>[] = [];
-      if (fees) {
+      const controller = new AbortController();
+      const deadline = AbortSignal.timeout(45_000);
+      const signal = AbortSignal.any([controller.signal, deadline, ...(requestSignal ? [requestSignal] : [])]);
+      const expired = new Promise<undefined>(resolve => {
+        signal.addEventListener("abort", () => resolve(undefined), { once: true });
+      });
+      const withinDeadline = <T>(read: () => Promise<T>) => signal.aborted
+        ? Promise.resolve(undefined)
+        : Promise.race([read(), expired]);
+      const rpc = { config: cfg, client: ctx.deadlineClient(signal) };
+      const transportFallback = (error: unknown) => {
+        if (!signal.aborted && !isTransportFailure(error)) throw error;
+        return undefined;
+      };
+      // Allow space for samples that duplicate the canonical tokens, WCENT or the paymaster's USDC.
+      const discover = withinDeadline(() => ctx.indexer.sampleAssetAddresses(maxAdditionalTokens + configuredTokens.length + 2, signal))
+        .catch(() => undefined);
+      const readBalance = (token: TokenInfo) => account
+        ? withinDeadline(() => tokenBalance(rpc, token, account)).catch(() => undefined)
+        : undefined;
+      const priceNative = async () => {
+        const fees = await withinDeadline(() => getFees(rpc)).catch(transportFallback);
+        if (!fees) return undefined;
         const cost = (sample.callGasLimit + sample.verificationGasLimit + sample.preVerificationGas) * fees.maxFeePerGas;
         const balance = await readBalance(ctx.nativeToken());
-        options.push({
+        return {
           token: cfg.identity.nativeSymbol,
           method: "native (no paymaster)",
           estimated_cost: `${formatUnits(cost, 18)} ${cfg.identity.nativeSymbol} (max)`,
           balance: balance !== undefined ? formatUnits(balance, 18) : undefined,
           balance_available: account ? balance !== undefined : undefined,
           sufficient: balance !== undefined ? balance >= cost : undefined,
-        });
-      }
-      const temporarilyUnavailable: Address[] = [];
-      const candidates = [...addresses.values()];
-      for (let start = 0; pricing && start < candidates.length; start += 4) {
-        const batch = await Promise.all(candidates.slice(start, start + 4).map(async address => {
-          try {
-            const t = await ctx.resolveToken(address, { loadExplorer: false });
-            const amount = await computeGasTokenAmount(ctx, pricing.pmCfg, t, pricing.requiredUsdc);
-            const balance = await readBalance(t);
-            const report = screening.report();
-            return { option: report.output({
-              token: displaySymbol(t, report, "token"),
-              address: t.address,
-              method: "Unified Token Paymaster",
-              estimated_cost: `${formatUnits(amount, t.decimals)} ${displaySymbol(t, report, "estimated_cost")}`,
-              balance: balance !== undefined ? formatUnits(balance, t.decimals) : undefined,
-              balance_available: account ? balance !== undefined : undefined,
-              sufficient: balance !== undefined ? balance >= amount : undefined,
-            }) };
-          } catch (error) {
-            return isTransportFailure(error) ? { unavailable: address } : {};
-          }
-        }));
-        for (const result of batch) {
-          if (result.option) options.push(result.option);
-          if (result.unavailable) temporarilyUnavailable.push(result.unavailable);
+        };
+      };
+      const priceTokens = async () => {
+        const pricing = await withinDeadline(async () => {
+          const pmCfg = await getPaymasterConfig(rpc);
+          signal.throwIfAborted();
+          return { pmCfg, requiredUsdc: await requiredPaymentUsdc(rpc, pmCfg, sample) };
+        }).catch(transportFallback);
+        const addresses = new Map<string, Address>();
+        for (const address of [pricing?.pmCfg.usdcToken, cfg.manifest.contracts.wcent.address, ...configuredTokens]) {
+          if (typeof address === "string" && isAddress(address) && !/^0x0{40}$/i.test(address)) addresses.set(address.toLowerCase(), getAddress(address));
         }
-      }
+        // Separate four-slot queues keep a stalled price or balance from blocking other available slots.
+        const queued = <T>() => {
+          const active = new Set<Promise<T>>();
+          return async (read: () => Promise<T>) => {
+            while (active.size >= 4) await Promise.race(active);
+            const pending = read();
+            active.add(pending);
+            try { return await pending; }
+            finally { active.delete(pending); }
+          };
+        };
+        const queueBalance = queued<bigint | undefined>();
+        const readPrice = async (address: Address) => {
+          if (!pricing) return {};
+          try {
+            const priced = await withinDeadline(async () => {
+              const token = await ctx.resolveToken(address, { loadExplorer: false, client: rpc.client });
+              signal.throwIfAborted();
+              return { token, amount: await computeGasTokenAmount(rpc, pricing.pmCfg, token, pricing.requiredUsdc) };
+            });
+            if (!priced) return { unavailable: address };
+            const balance = queueBalance(async () => readBalance(priced.token));
+            return { option: { ...priced, balance } };
+          } catch (error) {
+            return signal.aborted || isTransportFailure(error) ? { unavailable: address } : {};
+          }
+        };
+        const queuePrice = queued<Awaited<ReturnType<typeof readPrice>>>();
+        const price = (address: Address) => queuePrice(() => readPrice(address));
+        const seeds = Promise.all([...addresses.values()].map(price));
+        const discovery = await discover;
+        const additional = discovery?.addresses.filter(address => !addresses.has(address.toLowerCase())) ?? [];
+        const sampled = Promise.all(additional.slice(0, maxAdditionalTokens).map(address => price(getAddress(address))));
+        const results = [...await seeds, ...await sampled];
+        const pricedOptions = results.flatMap(result => result.option ? [result.option] : []);
+        const temporarilyUnavailable = results.flatMap(result => result.unavailable ? [result.unavailable] : []);
+        const options: Record<string, unknown>[] = await Promise.all(pricedOptions.map(async ({ token, amount, balance: pending }) => {
+          const balance = await pending;
+          const report = screening.report();
+          return report.output({
+            token: displaySymbol(token, report, "token"),
+            address: token.address,
+            method: "Unified Token Paymaster",
+            estimated_cost: `${formatUnits(amount, token.decimals)} ${displaySymbol(token, report, "estimated_cost")}`,
+            balance: balance !== undefined ? formatUnits(balance, token.decimals) : undefined,
+            balance_available: account ? balance !== undefined : undefined,
+            sufficient: balance !== undefined ? balance >= amount : undefined,
+          });
+        }));
+        return { pricing, options, temporarilyUnavailable, discovery, additional };
+      };
+      const [native, { pricing, options, temporarilyUnavailable, discovery, additional }] =
+        await Promise.all([priceNative(), priceTokens()]).finally(() => controller.abort());
+      if (native) options.unshift(native);
       return ok({
         account,
         discovery_available: discovery !== undefined,
         discovery_truncated: discovery === undefined ? undefined : discovery.truncated || additional.length > maxAdditionalTokens,
-        native_pricing_available: fees !== undefined,
+        native_pricing_available: native !== undefined,
         token_pricing_available: pricing !== undefined,
         temporarily_unavailable: temporarilyUnavailable,
         note: "Estimates assume a typical single-transfer user operation. Explorer discovery samples one page. A missing token may be outside the sample. Pass gas_token to send_transfer, send_swap or link_agent to use one.",
