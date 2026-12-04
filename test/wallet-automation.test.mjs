@@ -737,7 +737,7 @@ async function failingWrites(t) {
   const f = await fixture(t, { checkpoint: async point => {
     // "saved" is the checkpoint after the journal was replaced; the others are steps inside the write.
     const status = (control.point === "saved" ? /^journal_\d+_([a-z_]+)$/ : new RegExp(`^journal_([a-z_]+):${control.point}$`)).exec(point)?.[1];
-    if (status && control.failing(status)) { control.failures++; throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC", errno: -28, syscall: "write" }); }
+    if (status && control.failing(status)) { control.failures++; throw control.error ?? Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC", errno: -28, syscall: "write" }); }
   } });
   return { f, control };
 }
@@ -826,6 +826,37 @@ test("a retry whose settlement write fails returns the request as journaled with
     control.failing = () => false;
     assert.equal((await retry()).status, "confirmed");
   });
+});
+
+test("a settlement that could not be saved blocks replacement review and signing", async t => {
+  const { f, control } = await failingWrites(t), id = randomUUID();
+  await f.service.send("transfer", args(id));
+  const [reviewed] = (await f.service.reviewReplacement(id)).records;
+  const sign = f.service.signRaw.bind(f.service);
+  let signatures = 0;
+  f.service.signRaw = (...params) => { signatures++; return sign(...params); };
+  f.setReceipt({ transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n });
+  control.failing = status => status === "confirmed";
+  const expected = { code: "operation_pending", message: /settlement could not be saved.*same request ID/ };
+  await assert.rejects(f.service.reviewReplacement(id), expected);
+  await assert.rejects(f.service.replace(id, password, digest(reviewed)), expected);
+  assert.equal(control.failures, 2);
+  assert.equal(signatures, 0);
+  assert.equal(f.submissions.length, 1);
+
+  control.failing = () => false;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+});
+
+test("an immutable wallet error after a journal rename still propagates", async t => {
+  const { f, control } = await failingWrites(t), id = randomUUID();
+  await f.service.send("transfer", args(id));
+  f.setReceipt({ transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n });
+  control.error = Object.freeze(new WalletError("wallet_busy", "The wallet lock was lost"));
+  control.point = "renamed";
+  control.failing = status => status === "confirmed";
+  await assert.rejects(f.service.operation(id), error => error === control.error);
+  assert.equal((await f.service.operation(id)).status, "confirmed");
 });
 
 test("a settlement write that fails after replacing the journal is reported, since the journal holds it", async t => {

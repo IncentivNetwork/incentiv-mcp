@@ -16,6 +16,7 @@ import { localWalletStore, type WalletSession, type WalletStore } from "./store.
 import { archivedSchema, Journal, digest, holdsMainNonce, intentSchema, ownsNonce, pendingReservation, signedReplacements, terminal, unsignedReviewLapsed, type Intent, type OperationRecord } from "./journal.js";
 import { addSpend, authorize, limitsSchema, newAdministration, policyViolations, registryParentAllowed, x402QuoteViolations, x402Violations, type Limits, type Spend } from "./policy.js";
 import { MIN_SWAP_REMAINING_SECONDS, REORG_MARGIN_BLOCKS, SWAP_DEADLINE_SECONDS, WalletChain, isTransportFailure, type ChainState } from "./chain.js";
+import { isCommittedWriteError } from "./files.js";
 import { validateOperation } from "./validate.js";
 import { httpsTransport, sentNothing, X402RequestCancelled, type HttpResponse, type HttpTransport } from "../x402/http.js";
 import { incentivX402, parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, selectRequirements, settlement, x402Config, X402_NETWORK, X402_SCHEME, type PaymentRequirements, type SettleResponse } from "../x402/protocol.js";
@@ -239,7 +240,7 @@ export class WalletService {
       const record = async (settle: () => Promise<void>) => {
         try { await settle(); } catch (error) {
           // A write that failed after replacing the journal left it holding the settlement.
-          if (committedWrite(error)) { if (error instanceof WalletError) throw error; return; }
+          if (isCommittedWriteError(error)) { if (error instanceof WalletError) throw error; return; }
           restoreRecord(r, journaled);
           // Only a failed write is absorbed. Any other error reaches the handling below with the record as journaled,
           // so a submitted request can become submission_unknown, as after a failed lookup.
@@ -1318,8 +1319,9 @@ export class WalletService {
   async reviewReplacement(id: string, nativeGas = false) {
     return this.store.session(async s => {
       await this.enabled(s);
-      const journal = await Journal.open(s); await this.reconcile(journal);
+      const journal = await Journal.open(s); const unrecorded = await this.reconcile(journal);
       const r = journal.data.records.find(r => r.requestId === id);
+      if (r && unrecorded.has(r)) throw new WalletError("operation_pending", UNRECORDED_REPLACEMENT_SETTLEMENT);
       const archived = r ? undefined : journal.data.archived?.find(a => a.requestId === id);
       if (archived) throw new WalletError("operation_pending", `Request ${id} already ended as ${archived.status} and is archived; it holds no nonce, so there is nothing to replace`);
       if (!r || !ownsNonce(r.status)) throw new WalletError("operation_pending", "Replacement requires an unresolved original operation");
@@ -1363,8 +1365,9 @@ export class WalletService {
   async replace(id: string, passphrase: Buffer, reviewedDigest: Hex) {
     return this.store.session(async s => {
       await authorize(s.envelope.policy, passphrase); await this.canSubmit(s);
-      const journal = await Journal.open(s); await this.reconcile(journal, true);
+      const journal = await Journal.open(s); const unrecorded = await this.reconcile(journal, true);
       const r = journal.data.records.find(r => r.requestId === id);
+      if (r && unrecorded.has(r)) throw new WalletError("operation_pending", UNRECORDED_REPLACEMENT_SETTLEMENT);
       if (!r || !ownsNonce(r.status) || !r.replacement || r.replacement.signed || r.replacement.expiresAt <= Date.now() || digest(r) !== reviewedDigest) throw new WalletError("approval_required", "Replacement changed or expired; review it again");
       const state = await this.chain.stateFor(s.envelope, r).catch((error: unknown) => { throw rpcOutage(error); });
       assertCurrentNonce(journal, r, state, "retry this replacement");
@@ -1424,6 +1427,7 @@ export class WalletService {
     if (refusal) throw refusal.error;
   }
 }
+const UNRECORDED_REPLACEMENT_SETTLEMENT = "This request's settlement could not be saved. Retry the same request ID after the journal can be written.";
 const httpSucceeded = (status: number) => status >= 200 && status < 300;
 
 /** An unpaid error body is seller-written text the tool screens. A non-text body can't be screened, so it is only described. */
@@ -1450,9 +1454,7 @@ function unpaidHttpFailure(response: HttpResponse, siteListed: boolean, withheld
  */
 const sameSettlement = (r: OperationRecord, blockHash: Hex | undefined) => r.consumedAt !== undefined && blockHash !== undefined && blockHash === r.settledBlockHash;
 /** A journal write that failed before it replaced the journal, as a system error (errno); anything else is not a write failure. */
-const writeFailure = (error: unknown) => !(error instanceof WalletError) && typeof (error as { errno?: unknown } | undefined)?.errno === "number" && !committedWrite(error);
-/** A journal write that failed after replacing the journal, which therefore holds what was written. */
-const committedWrite = (error: unknown) => (error as { committed?: unknown } | undefined)?.committed === true;
+const writeFailure = (error: unknown) => !(error instanceof WalletError) && typeof (error as { errno?: unknown } | undefined)?.errno === "number";
 /** Puts `r` back as `copy` holds it, in place, so every reference to the record sees the journaled state. */
 function restoreRecord(r: OperationRecord, copy: OperationRecord) {
   for (const key of Object.keys(r) as (keyof OperationRecord)[]) if (!(key in copy)) delete r[key];

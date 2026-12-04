@@ -169,13 +169,18 @@ export async function replacePrivate(path: string, content: string | Buffer, che
   } catch (error) { throw committedError(error); }
 }
 
-/**
- * Marks an error raised after a file was replaced, so callers can tell that it holds the new content. An error that
- * cannot take the mark is wrapped instead, keeping it as the cause.
- */
-export function committedError(error: unknown): unknown {
-  if (error !== null && typeof error === "object" && Object.isExtensible(error)) return Object.assign(error, { committed: true });
-  return Object.assign(new Error("The write completed, then a later step failed", { cause: error }), { committed: true });
+const committedErrors = new WeakSet<object>();
+
+/** Preserve an error's identity and type when it is raised after the file is replaced. */
+export function committedError(error: unknown): object {
+  const marked = error !== null && typeof error === "object"
+    ? error : new Error("The write completed, then a later step failed", { cause: error });
+  committedErrors.add(marked);
+  return marked;
+}
+
+export function isCommittedWriteError(error: unknown): boolean {
+  return error !== null && typeof error === "object" && committedErrors.has(error);
 }
 
 export const replacePublic = replacePrivate;
