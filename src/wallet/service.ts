@@ -973,7 +973,14 @@ export class WalletService {
           continue;
         }
         r.operation = wire; r.userOpHash = validated.hash; r.nonce = laneNonce.toString(); r.deadline = validUntil; r.reservation = validated.spend; r.fromBlock = state.block.toString();
-        await this.chain.simulate(validated);
+        try {
+          await this.chain.simulate(validated);
+        } catch (error) {
+          if (!(error instanceof WalletError) || error.code !== "simulation_failed") throw error;
+          assertX402Active(signal);
+          firstRefusal ??= { record: r, error };
+          continue;
+        }
         await this.chain.assertCanonicalSnapshot(state).catch(rethrowSnapshotError);
         if (validUntil <= Math.floor(Date.now() / 1000) + 5) throw new WalletError("validation_failed", "The seller's payment window closed while the payment was prepared; retry with a new request ID");
         assertPolicyLive(limits, "it expired while the payment was prepared; nothing was paid");

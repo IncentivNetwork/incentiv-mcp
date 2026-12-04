@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { RpcDisagreementError, WalletError } from "../src/wallet/errors.ts";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
-import { BlockNotFoundError, encodeAbiParameters, encodeEventTopics, encodeFunctionData, erc20Abi, getAddress, HttpRequestError, parseAbiItem, recoverMessageAddress, RpcRequestError, TimeoutError } from "viem";
+import { BlockNotFoundError, decodeFunctionData, encodeAbiParameters, encodeEventTopics, encodeFunctionData, erc20Abi, getAddress, HttpRequestError, parseAbiItem, recoverMessageAddress, RpcRequestError, TimeoutError } from "viem";
 import { decodePaymentSignatureHeader, encodePaymentRequiredHeader, encodePaymentResponseHeader } from "@x402/core/http";
 import * as incentiv from "@incentiv/x402";
 import { args, fixture, limits, password, recipient } from "../scripts/wallet-pipeline-fixture.mjs";
@@ -651,6 +651,27 @@ test("x402 skips a fitting offer whose operation exceeds local gas policy", asyn
   assert.deepEqual(built, [cheap.amount, requirements.amount]);
   assert.deepEqual(f.seen.payments.map(payment => payment.accepted.amount), [requirements.amount]);
   assert.deepEqual((await f.records()).map(record => record.intent.amount), [requirements.amount]);
+});
+
+test("x402 can pay another eligible offer after deterministic simulation rejection", async t => {
+  const f = await x402Fixture(t), mock = f.service.http;
+  const rejected = { ...requirements, amount: "10000", payTo: recipient };
+  const simulated = [];
+  f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: URL_ }, accepts: [rejected, requirements] })), truncated: false,
+  });
+  f.chain.simulate = async validated => {
+    const transfer = decodeFunctionData({ abi: erc20Abi, data: validated.calls.at(-1).data });
+    simulated.push(transfer.args[0].toLowerCase());
+    if (transfer.args[0].toLowerCase() === recipient.toLowerCase()) {
+      throw new WalletError("simulation_failed", "Recipient failed transfer gate simulation");
+    }
+  };
+  const purchase = { url: URL_, max_amount: "0.05", request_id: randomUUID() };
+  assert.equal((await f.service.payX402(purchase)).status, "submitted");
+  assert.deepEqual(simulated, [recipient, seller]);
+  assert.deepEqual(f.seen.payments.map(payment => payment.accepted.payTo), [seller]);
+  assert.deepEqual((await f.records()).map(record => record.intent.to), [seller]);
 });
 
 test("x402 quotes exclude terms that cannot be recorded or fit a signature", async t => {
