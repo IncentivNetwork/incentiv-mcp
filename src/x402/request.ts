@@ -7,6 +7,8 @@ import { checkHeaders, checkResourceUrl, type HttpResponse } from "./http.js";
 export const USDC_DECIMALS = 6;
 /** Response bytes kept from a paid or probed resource. */
 export const MAX_RESPONSE_BYTES = 256 * 1024;
+/** Per-field limit for seller terms stored in the wallet journal. */
+export const MAX_RECORDED_X402_TERMS_CHARS = 8192;
 /** Text returned to the agent; longer text is cut and marked truncated. */
 const MAX_TEXT_CHARS = 100_000;
 const MAX_BODY_CHARS = 64 * 1024;
@@ -21,11 +23,12 @@ export interface X402Request {
 
 /**
  * The URL as the payment record keeps it: query values, which can hold an API key, are replaced, and only a
- * digest of the full request is kept. Requests are always sent from the caller's own arguments.
+ * digest of the full request is kept. Requests are always sent from the caller's own arguments. It is cut to the
+ * journal's 2048 characters, since the digest, not this text, binds the request.
  */
 export function recordedUrl(value: string): string {
   const url = new URL(value);
-  if (!url.search) return url.href;
+  if (!url.search) return url.href.slice(0, 2048);
   const names = [...new Set(url.searchParams.keys())].map(name => `${encodeURIComponent(name)}=[redacted]`);
   return `${url.origin}${url.pathname}?${names.join("&")}`.slice(0, 2048);
 }

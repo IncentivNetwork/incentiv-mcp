@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { RpcDisagreementError, WalletError } from "../src/wallet/errors.ts";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
-import { BlockNotFoundError, encodeAbiParameters, encodeEventTopics, encodeFunctionData, erc20Abi, getAddress, HttpRequestError, parseAbiItem, recoverMessageAddress, RpcRequestError, TimeoutError } from "viem";
+import { BlockNotFoundError, decodeFunctionData, encodeAbiParameters, encodeEventTopics, encodeFunctionData, erc20Abi, getAddress, HttpRequestError, parseAbiItem, recoverMessageAddress, RpcRequestError, TimeoutError } from "viem";
 import { decodePaymentSignatureHeader, encodePaymentRequiredHeader, encodePaymentResponseHeader } from "@x402/core/http";
 import * as incentiv from "@incentiv/x402";
 import { args, fixture, limits, password, recipient } from "../scripts/wallet-pipeline-fixture.mjs";
@@ -16,9 +16,9 @@ import { Journal, digest, intentSchema } from "../src/wallet/journal.ts";
 import { limitsSchema, policyViolations, x402Violations } from "../src/wallet/policy.ts";
 import { checkHeaders, checkResourceUrl, isPublicAddress } from "../src/x402/http.ts";
 import { NOT_SENT } from "../src/x402/http.ts";
-import { parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, selectRequirements, x402Config, X402_NETWORK, X402_SCHEME } from "../src/x402/protocol.ts";
+import { parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, sizeRequirements, x402Config, X402_NETWORK, X402_SCHEME } from "../src/x402/protocol.ts";
 import { facilitatorUrl } from "../src/x402/discovery.ts";
-import { usdcAmount, x402Request } from "../src/x402/request.ts";
+import { recordedUrl, usdcAmount, x402Request } from "../src/x402/request.ts";
 import { registerX402Tools } from "../src/x402/tools.ts";
 import { discoverResources } from "../src/x402/discovery.ts";
 import { spawn } from "node:child_process";
@@ -78,8 +78,8 @@ test("a 402 is read from its header or body, and only Incentiv USDC through the 
   const fromHeader = parsePaymentRequired({ status: 402, headers: { "payment-required": encodePaymentRequiredHeader(required) }, body: Buffer.alloc(0), truncated: false });
   const fromBody = parsePaymentRequired({ status: 402, headers: {}, body: Buffer.from(JSON.stringify(required)), truncated: false });
   assert.deepEqual(fromHeader, fromBody);
-  assert.equal(selectRequirements(fromHeader, MAINNET), fromHeader.accepts[5]);
-  assert.throws(() => selectRequirements({ ...required, accepts: required.accepts.slice(0, 5) }, MAINNET), { code: "x402_unsupported" });
+  assert.equal(sizeRequirements(fromHeader, MAINNET)[0].option, fromHeader.accepts[5]);
+  assert.throws(() => sizeRequirements({ ...required, accepts: required.accepts.slice(0, 5) }, MAINNET), { code: "x402_unsupported" });
   assert.throws(() => parsePaymentRequired({ status: 402, headers: {}, body: Buffer.from(JSON.stringify({ ...required, x402Version: 1 })), truncated: false }), { code: "x402_invalid_response" });
   assert.throws(() => parsePaymentRequired({ status: 402, headers: {}, body: Buffer.from("<html>"), truncated: false }), { code: "x402_invalid_response" });
   // A body cut at the size limit is refused even when what was kept parses; a header stands on its own.
@@ -550,7 +550,7 @@ test("cancelling during x402 signing leaves only the retryable POST challenge", 
 test("the paid request budget includes the full request target", async () => {
   const required = { x402Version: 2, accepts: [requirements] };
   const request = { url: URL_ + "?value=" + "x".repeat(15 * 1024), headers: {} };
-  assert.throws(() => selectRequirements(required, MAINNET, undefined, false, request), { code: "x402_invalid_response" });
+  assert.throws(() => sizeRequirements(required, MAINNET, false, request), { code: "x402_invalid_response" });
 });
 
 test("quote sizing serializes the shared resource once and matches UTF-8 base64 at the header boundary", () => {
@@ -568,11 +568,11 @@ test("quote sizing serializes the shared resource once and matches UTF-8 base64 
   const shared = { url: URL_, get description() { resourceReads++; return resource.description; } };
   const alternate = { ...requirements, payTo: recipient };
   const required = { x402Version: 2, resource: shared, accepts: [requirements, alternate] };
-  assert.equal(selectRequirements(required, MAINNET, option => option === alternate, false, request), alternate);
+  assert.ok(sizeRequirements(required, MAINNET, false, request).every(option => option.estimatedFit));
   assert.equal(resourceReads, 1);
   request.headers["x-edge"] += "x";
   assert.equal(paymentHeadersFit(request, headerBytes), false);
-  assert.throws(() => selectRequirements(required, MAINNET, undefined, false, request), { code: "x402_invalid_response" });
+  assert.ok(sizeRequirements(required, MAINNET, false, request).every(option => !option.estimatedFit));
 });
 
 test("x402 quotes and payments reject oversized terms and still select a fitting offer", async t => {
@@ -596,6 +596,193 @@ test("x402 quotes and payments reject oversized terms and still select a fitting
   await f.service.payX402(purchase);
   assert.equal(f.seen.payments.length, 1);
   assert.equal(f.seen.payments[0].accepted.amount, requirements.amount);
+});
+
+test("purchase checks offers inside the quote reserve before paying a higher price", async t => {
+  const cheap = { ...requirements, amount: "10000", extra: { ...requirements.extra, data: "x".repeat(5_700) } };
+  const resource = { url: URL_, description: "Weather" };
+  const headers = { "x-pad-a": "x".repeat(1800), "x-pad-b": "x".repeat(1800) };
+  const request = { url: URL_, headers };
+  for (const accepts of [[requirements, cheap], [cheap], [cheap, requirements]]) {
+    const f = await x402Fixture(t);
+    const mock = f.service.http;
+    const fallback = accepts[0] === cheap && accepts.length === 2;
+    const offered = fallback ? [{ ...cheap, extra: { ...cheap.extra, data: "x".repeat(7_400) } }, requirements] : accepts;
+    f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+      status: 402, headers: {}, body: Buffer.from(JSON.stringify({ x402Version: 2, resource, accepts: offered })), truncated: false,
+    });
+    const sizing = sizeRequirements({ resource, accepts: offered }, MAINNET, false, request);
+    assert.equal(sizing[0].estimatedFit, false);
+    const quote = await f.service.x402Requirements(request);
+    assert.equal(quote.payable, true);
+    assert.equal(quote.exact_size_checked_at_purchase, true);
+    assert.match(quote.next_action, /exact header size at purchase/);
+    assert.equal(quote.price.amount_atomic, accepts.length === 1 ? cheap.amount : requirements.amount);
+    const built = [], signed = [];
+    const build = f.chain.build, sign = f.service.signRaw.bind(f.service);
+    f.chain.build = (...args) => { built.push(args[1].amount); return build(...args); };
+    f.service.signRaw = (...args) => { signed.push(args[1]); return sign(...args); };
+    const result = await f.service.payX402({ ...request, max_amount: "0.05", request_id: randomUUID() });
+    assert.equal(result.status, "submitted");
+    assert.deepEqual(built, fallback ? [cheap.amount, requirements.amount] : [cheap.amount]);
+    assert.equal(signed.length, 1);
+    assert.equal(f.seen.payments[0].accepted.amount, fallback ? requirements.amount : cheap.amount);
+  }
+});
+
+test("equivalent x402 offers reuse the unsigned operation while checking each header", async t => {
+  const f = await x402Fixture(t), mock = f.service.http, build = f.chain.build, laneNonce = f.chain.laneNonce;
+  const oversized = { ...requirements, extra: { ...requirements.extra, data: "x".repeat(7_400) } };
+  const fitting = { ...requirements, extra: { ...requirements.extra, data: "x".repeat(5_700) } };
+  f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify({
+      x402Version: 2, resource: { url: URL_, description: "Weather" }, accepts: [oversized, fitting],
+    })), truncated: false,
+  });
+  let builds = 0, laneReads = 0;
+  f.chain.build = (...params) => { builds++; return build(...params); };
+  f.chain.laneNonce = (...params) => { laneReads++; return laneNonce(...params); };
+  const sign = f.service.signRaw.bind(f.service);
+  f.service.signRaw = (...params) => {
+    assert.equal(laneReads, 1);
+    return sign(...params);
+  };
+  const headers = { "x-pad-a": "x".repeat(1800), "x-pad-b": "x".repeat(1800) };
+  const result = await f.service.payX402({ url: URL_, headers, max_amount: "0.05", request_id: randomUUID() });
+  assert.equal(result.status, "submitted");
+  assert.equal(builds, 1);
+  assert.equal(f.seen.payments[0].accepted.extra.data, fitting.extra.data);
+});
+
+test("x402 skips a fitting offer whose operation exceeds local gas policy", async t => {
+  const f = await x402Fixture(t), mock = f.service.http, build = f.chain.build;
+  const cheap = { ...requirements, amount: "10000" };
+  f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: URL_ }, accepts: [cheap, requirements] })), truncated: false,
+  });
+  const built = [];
+  f.chain.build = async (wallet, intent, state) => {
+    const prepared = await build(wallet, intent, state);
+    built.push(intent.amount);
+    if (intent.amount === cheap.amount) {
+      prepared.op.callGasLimit = 100_000n;
+      prepared.userOpHash = computeUserOpHash(prepared.op, entryPoint, MAINNET.identity.chainId);
+    }
+    return prepared;
+  };
+  const result = await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() });
+  assert.equal(result.status, "submitted");
+  assert.deepEqual(built, [cheap.amount, requirements.amount]);
+  assert.deepEqual(f.seen.payments.map(payment => payment.accepted.amount), [requirements.amount]);
+  assert.deepEqual((await f.records()).map(record => record.intent.amount), [requirements.amount]);
+});
+
+test("x402 can pay another eligible offer after deterministic simulation rejection", async t => {
+  const f = await x402Fixture(t), mock = f.service.http;
+  const rejected = { ...requirements, amount: "10000", payTo: recipient };
+  const simulated = [];
+  f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: URL_ }, accepts: [rejected, requirements] })), truncated: false,
+  });
+  f.chain.simulate = async validated => {
+    const transfer = decodeFunctionData({ abi: erc20Abi, data: validated.calls.at(-1).data });
+    simulated.push(transfer.args[0].toLowerCase());
+    if (transfer.args[0].toLowerCase() === recipient.toLowerCase()) {
+      throw new WalletError("simulation_failed", "Recipient failed transfer gate simulation");
+    }
+  };
+  const purchase = { url: URL_, max_amount: "0.05", request_id: randomUUID() };
+  assert.equal((await f.service.payX402(purchase)).status, "submitted");
+  assert.deepEqual(simulated, [recipient, seller]);
+  assert.deepEqual(f.seen.payments.map(payment => payment.accepted.payTo), [seller]);
+  assert.deepEqual((await f.records()).map(record => record.intent.to), [seller]);
+});
+
+test("x402 builds only a few distinct offers for one purchase", async t => {
+  const f = await x402Fixture(t), mock = f.service.http;
+  const accepts = Array.from({ length: 9 }, (_, i) => ({ ...requirements, payTo: `0x${(i + 16).toString(16).padStart(40, "0")}` }));
+  f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: URL_ }, accepts })), truncated: false,
+  });
+  let simulated = 0;
+  f.chain.simulate = async () => { simulated++; throw new WalletError("simulation_failed", "Recipient failed transfer gate simulation"); };
+  await assert.rejects(f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() }),
+    error => error.code === "simulation_failed" && /3 further offers were not tried/.test(error.detail));
+  assert.equal(simulated, 6);
+  assert.deepEqual((await f.records()).map(record => record.status), ["failed"]);
+});
+
+test("x402 does not simulate a shared operation again after it was rejected", async t => {
+  const f = await x402Fixture(t), mock = f.service.http;
+  const accepts = Array.from({ length: 10 }, (_, i) => ({ ...requirements, extra: { ...requirements.extra, data: String(i) } }));
+  f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: URL_ }, accepts })), truncated: false,
+  });
+  let simulated = 0;
+  f.chain.simulate = async () => { simulated++; throw new WalletError("simulation_failed", "Recipient failed transfer gate simulation"); };
+  await assert.rejects(f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() }),
+    error => error.code === "simulation_failed" && !/not tried/.test(error.detail));
+  assert.equal(simulated, 1);
+});
+
+test("x402 rebuilds a shared offer once less than half its window is left", async t => {
+  const f = await x402Fixture(t), mock = f.service.http, build = f.chain.build;
+  const oversized = { ...requirements, extra: { ...requirements.extra, data: "x".repeat(7_400) } };
+  const fitting = { ...requirements, extra: { ...requirements.extra, data: "x".repeat(5_700) } };
+  const refused = { ...requirements, payTo: recipient };
+  f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify({
+      x402Version: 2, resource: { url: URL_, description: "Weather" }, accepts: [oversized, refused, fitting],
+    })), truncated: false,
+  });
+  const now = Date.now;
+  let offset = 0;
+  t.mock.method(Date, "now", () => now() + offset);
+  const simulate = f.chain.simulate;
+  f.chain.simulate = async validated => {
+    const transfer = decodeFunctionData({ abi: erc20Abi, data: validated.calls.at(-1).data });
+    if (transfer.args[0].toLowerCase() !== recipient.toLowerCase()) return simulate(validated);
+    // The refused offer takes most of the shared build's window.
+    offset = (requirements.maxTimeoutSeconds - 50) * 1000;
+    throw new WalletError("simulation_failed", "Recipient failed transfer gate simulation");
+  };
+  let builds = 0;
+  f.chain.build = (...params) => { builds++; return build(...params); };
+  const headers = { "x-pad-a": "x".repeat(1800), "x-pad-b": "x".repeat(1800) };
+  const result = await f.service.payX402({ url: URL_, headers, max_amount: "0.05", request_id: randomUUID() });
+  assert.equal(result.status, "submitted");
+  assert.equal(builds, 3);
+  assert.equal(f.seen.payments[0].accepted.extra.data, fitting.extra.data);
+});
+
+test("a resource URL longer than the journal keeps is recorded cut, and the purchase proceeds", async t => {
+  assert.equal(recordedUrl(`https://example.com/${"a".repeat(2100)}`).length, 2048);
+  const f = await x402Fixture(t), url = `${URL_}/${"a".repeat(2100)}`;
+  assert.equal((await f.service.payX402({ url, max_amount: "0.05", request_id: randomUUID() })).status, "submitted");
+  assert.equal((await f.records())[0].intent.x402.url.length, 2048);
+});
+
+test("x402 quotes exclude terms that cannot be recorded or fit a signature", async t => {
+  const f = await x402Fixture(t), mock = f.service.http;
+  const large = { ...requirements, amount: "10000", extra: { ...requirements.extra, data: "x".repeat(8200) } };
+  let accepts = [large, requirements];
+  f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: URL_ }, accepts })), truncated: false,
+  });
+  assert.equal((await f.service.x402Requirements({ url: URL_ })).price.amount_atomic, requirements.amount);
+  accepts = [large];
+  assert.equal((await f.service.x402Requirements({ url: URL_ })).payable, false);
+
+  const hash = `0x${"0".repeat(64)}`;
+  const bare = paymentHeader(requirements, { url: URL_ }, {}, hash, hash, 9_999_999_999).length;
+  const headers = Object.fromEntries(Array.from({ length: 7 }, (_, index) => [`x-pad-${index}`, "x".repeat(2000)]));
+  const fixed = Buffer.byteLength(new URL(URL_).pathname + "payment-signature: \r\n")
+    + Object.entries(headers).reduce((sum, [name, value]) => sum + name.length + value.length + 4, 0);
+  headers["x-edge"] = "x".repeat(15 * 1024 - fixed - bare - "x-edge".length - 4);
+  const request = { url: URL_, headers };
+  accepts = [requirements];
+  assert.equal(paymentHeadersFit(request, bare), true);
+  assert.equal((await f.service.x402Requirements(request)).payable, false);
 });
 
 test("the exact signed header budget is enforced before signing", async t => {
@@ -622,12 +809,12 @@ test("the exact signed header budget is enforced before signing", async t => {
     return prepared;
   };
   assert.equal((await f.service.x402Requirements(purchase)).payable, true);
-  await assert.rejects(f.service.payX402(purchase), /prepared payment is too large to send.*new request ID/);
+  await assert.rejects(f.service.payX402(purchase), /too large to send.*same request ID/);
   assert.equal(signed, false);
   assert.equal(f.seen.payments.length, 0);
-  const [record] = await f.records();
-  assert.equal(record.status, "failed");
-  assert.equal(record.lastError, "x402_invalid_response");
+  assert.deepEqual(await f.records(), []);
+  f.chain.build = build;
+  assert.equal((await f.service.payX402(purchase)).status, "submitted");
 });
 
 test("a paid binary response over 64 KiB includes the payload on first delivery and on redelivery", async t => {
@@ -1874,7 +2061,7 @@ test("a payment window too short to prepare and send in is refused before anythi
   f.service.http = async req => req.headers?.["payment-signature"] ? http(req) : { status: 402, headers: { "payment-required": encodePaymentRequiredHeader({ x402Version: 2, resource: { url: req.url }, accepts: [{ ...requirements, maxTimeoutSeconds: 5 }] }) }, body: Buffer.from("{}"), truncated: false };
   await assert.rejects(f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() }), e => e.code === "x402_unsupported" && /5 seconds/.test(e.message));
   assert.equal((await f.records()).length, 0);
-  assert.equal(selectRequirements({ x402Version: 2, accepts: [{ ...requirements, maxTimeoutSeconds: 30 }] }, MAINNET).maxTimeoutSeconds, 30);
+  assert.equal(sizeRequirements({ x402Version: 2, accepts: [{ ...requirements, maxTimeoutSeconds: 30 }] }, MAINNET)[0].option.maxTimeoutSeconds, 30);
 });
 
 test("a token the policy does not cover refuses a payment before anything is journaled", async t => {
