@@ -6,7 +6,7 @@ import { keccak256, toHex } from "viem";
 import { canonicalJson } from "../config.js";
 import { CURRENT_ACCOUNT_NETWORK_ID, PREVIOUS_ACCOUNT_NETWORK_ID } from "../account-upgrade.js";
 import { WalletError } from "./keystore.js";
-import { exists, readPrivate, replacePrivate } from "./files.js";
+import { committedError, exists, readPrivate, replacePrivate } from "./files.js";
 import { address, tokenId, uint, addSpend, type Spend } from "./policy.js";
 import type { WalletSession } from "./store.js";
 
@@ -227,7 +227,9 @@ export class Journal {
     this.bytes = Buffer.byteLength(content);
     if (this.bytes > 16 * 1024 * 1024) throw new WalletError("wallet_recovery_required", "Journal capacity reached; authenticated migration required");
     await replacePrivate(join(this.session.directory, "operations", "journal.json"), content, point => this.session.checkpoint?.(`journal_${this.data.records.at(-1)?.status ?? "empty"}:${point}`) ?? Promise.resolve());
-    await this.session.checkpoint?.(`journal_${this.data.sequence}_${this.data.records.at(-1)?.status ?? "empty"}`);
+    // The journal already holds this content, so a failure from here on is marked as after the write.
+    try { await this.session.checkpoint?.(`journal_${this.data.sequence}_${this.data.records.at(-1)?.status ?? "empty"}`); }
+    catch (error) { throw committedError(error); }
   }
   async transition(record: OperationRecord, status: OperationRecord["status"]): Promise<void> {
     if (!transitions[record.status].includes(status) || (record.intent.kind !== "x402_payment" && X402_ONLY_TRANSITIONS.includes(`${record.status}>${status}`))) throw new WalletError("wallet_recovery_required", "Invalid operation transition");

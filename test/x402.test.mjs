@@ -121,8 +121,8 @@ function prepare(_chain, o) {
   return { op, userOpHash: computeUserOpHash(op, entryPoint, MAINNET.identity.chainId), gasFee: o.gas === "native" ? 0n : GAS_FEE, calls };
 }
 
-async function x402Fixture(t, { policy = x402Policy, usdcLimits = {} } = {}) {
-  const f = await fixture(t);
+async function x402Fixture(t, { policy = x402Policy, usdcLimits = {}, checkpoint } = {}) {
+  const f = await fixture(t, { checkpoint });
   const tokens = { ...limits.tokens, [usdc]: { perTransaction: "1000000", daily: "2000000", exposure: "100000000", gasPayment: "100000", ...usdcLimits } };
   await f.store.session(async s => s.savePolicy({ ...s.envelope.policy, limits: limitsSchema.parse({ ...limits, tokens, targets: { [usdc]: ["0xa9059cbb"] }, ...(policy ? { x402: policy } : {}) }) }));
   f.chain.balances = async (_wallet, list) => Object.fromEntries(list.map(token => [token.toLowerCase(), token === "native" ? "1000000" : token.toLowerCase() === usdc ? "5000000" : "0"]));
@@ -1132,6 +1132,26 @@ test("a confirmation the chain drops reopens the payment, which is not sent agai
   assert.match(retry.next_action, /no longer shows this payment's settlement/);
   assert.equal(f.seen.payments.length, 1);
   assert.equal((await f.used())[usdc], "80000");
+});
+
+test("a payment retry whose settlement write fails returns the payment as journaled and sends nothing", async t => {
+  let failing = false, failures = 0;
+  const f = await x402Fixture(t, { checkpoint: async point => {
+    if (failing && point === "journal_confirmed:temporary_flushed") { failures++; throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC", errno: -28, syscall: "write" }); }
+  } });
+  const id = randomUUID(), purchase = { url: URL_, max_amount: "0.05", request_id: id };
+  f.seen.fail = 1;
+  assert.equal((await f.service.payX402(purchase)).status, "submission_unknown");
+  await f.settle({ success: true, actualGasCost: 1n, transactionHash: `0x${"ab".repeat(32)}` });
+  failing = true;
+  const unrecorded = await f.service.payX402(purchase);
+  assert.equal(failures, 1);
+  assert.equal(unrecorded.status, "submission_unknown");
+  assert.equal(unrecorded.content_delivered, false);
+  assert.match(unrecorded.next_action, /could not be recorded/);
+  assert.equal(f.seen.payments.length, 1);
+  failing = false;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
 });
 
 test("ordinary reconciliation restores a rolled-back payment's reservation before any new spend", async t => {
