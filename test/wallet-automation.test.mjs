@@ -487,3 +487,21 @@ test("a request an outside operation superseded is found by that hash, and a reo
   assert.equal(record.externalSearch, undefined);
   await assert.rejects(f.service.operation(outside), { code: "operation_not_found" });
 });
+
+test("a main-lane request pending under an earlier manifest opens only if this build settled it", async t => {
+  for (const [name, settled] of [["settled by this build", true], ["never settled", false]]) await t.test(name, async t => {
+    const f = await fixture(t), id = randomUUID(), earlier = `0x${"ab".repeat(32)}`;
+    await f.service.send("transfer", args(id));
+    await f.store.session(async s => {
+      const journal = await Journal.open(s);
+      const [record] = journal.data.records;
+      journal.data.approvedManifestIds = [earlier];
+      record.manifestId = earlier;
+      if (settled) Object.assign(record, { settledBlock: "10", settledBlockHash: `0x${"11".repeat(32)}` });
+      await journal.save();
+    });
+    const status = () => f.store.session(async s => (await Journal.open(s)).data.records[0].status);
+    if (settled) assert.equal(await status(), "submitted");
+    else await assert.rejects(status(), { code: "wallet_recovery_required" });
+  });
+});
