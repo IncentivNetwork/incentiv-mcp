@@ -162,8 +162,15 @@ export async function replacePrivate(path: string, content: string | Buffer, che
   const temporary = join(dirname(path), `.commit-${randomUUID()}.tmp`);
   await writeNew(temporary, content);
   await checkpoint?.("temporary_flushed");
-  await rename(temporary, path); await checkpoint?.("renamed");
-  await syncDirectory(dirname(path)); await checkpoint?.("directory_flushed");
+  await rename(temporary, path);
+  try {
+    await checkpoint?.("renamed");
+    await syncDirectory(dirname(path)); await checkpoint?.("directory_flushed");
+  } catch (error) {
+    // The file was already replaced, so callers can tell that it holds the new content.
+    if (error !== null && typeof error === "object") Object.assign(error, { committed: true });
+    throw error;
+  }
 }
 
 export const replacePublic = replacePrivate;

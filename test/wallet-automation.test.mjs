@@ -728,12 +728,15 @@ test("a request an outside operation superseded is found by that hash, and a reo
   await assert.rejects(f.service.operation(outside), { code: "operation_not_found" });
 });
 
-/** A fixture whose journal write fails before it replaces the journal while `failing(status)` holds for the status being written. */
+/**
+ * A fixture whose journal write fails before it replaces the journal while `failing(status)` holds. The status is the
+ * journal's last record's, which in these single-record tests is the request's.
+ */
 async function failingWrites(t) {
-  const control = { failing: () => false, failures: 0 };
+  const control = { failing: () => false, failures: 0, point: "temporary_flushed" };
   const f = await fixture(t, { checkpoint: async point => {
-    const status = /^journal_([a-z_]+):temporary_flushed$/.exec(point)?.[1];
-    if (status && control.failing(status)) { control.failures++; throw new Error("ENOSPC: no space left on device"); }
+    const status = new RegExp(`^journal_([a-z_]+):${control.point}$`).exec(point)?.[1];
+    if (status && control.failing(status)) { control.failures++; throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" }); }
   } });
   return { f, control };
 }
@@ -799,6 +802,43 @@ test("a settlement whose journal write fails is not reported, and the next call 
     assert.equal(recorded.status, "superseded");
     assert.equal(recorded.settled_replacement_user_op_hash, replacementHash);
   });
+});
+
+test("a retry whose settlement write fails returns the request as journaled without sending it again", async t => {
+  for (const path of ["send", "resolve"]) await t.test(path, async t => {
+    const { f, control } = await failingWrites(t), id = randomUUID(), state = f.chain.state, transactionHash = `0x${"22".repeat(32)}`;
+    let nonce = 0n;
+    f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+    const relay = f.chain.relay;
+    f.chain.relay = async () => { throw new Error("Submission outcome unknown"); };
+    assert.equal((await f.service.send("transfer", args(id))).status, "submission_unknown");
+    f.chain.relay = relay;
+    nonce = 1n;
+    f.setReceipt({ transactionHash, success: true, actualGasCost: 100n });
+    control.failing = status => status === "confirmed";
+    const retry = () => path === "send" ? f.service.send("transfer", args(id)) : f.service.resolve(id, password);
+    const unrecorded = await retry();
+    assert.equal(control.failures, 1);
+    assert.equal(unrecorded.status, "submission_unknown");
+    assert.equal(f.submissions.length, 0);
+    assert.equal((await f.store.session(async s => (await Journal.open(s)).data.records[0])).attempts, 1);
+    control.failing = () => false;
+    assert.equal((await retry()).status, "confirmed");
+  });
+});
+
+test("a settlement write that fails after replacing the journal is reported, since the journal holds it", async t => {
+  const { f, control } = await failingWrites(t), id = randomUUID(), transactionHash = `0x${"22".repeat(32)}`;
+  assert.equal((await f.service.send("transfer", args(id))).status, "submitted");
+  f.setReceipt({ transactionHash, success: true, actualGasCost: 100n });
+  control.point = "renamed";
+  control.failing = status => status === "confirmed";
+  const result = await f.service.operation(id);
+  assert.equal(control.failures, 1);
+  assert.equal(result.status, "confirmed");
+  assert.equal(result.transaction_hash, transactionHash);
+  control.failing = () => false;
+  assert.equal((await f.service.review(id)).records[0].status, "confirmed");
 });
 
 test("a send that waits for confirmation still returns when the settlement's write fails", async t => {
