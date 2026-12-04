@@ -508,25 +508,28 @@ test("a different canonical operation at the same nonce releases a main-lane req
   assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
 });
 
-/** Makes `chain` see one EntryPoint event from `sender`, mined in block 10, and the account's lane nonce as `lane`. The log query must name `asked`, which is `sender` unless the event comes from another account. */
-function entryPointEvent(f, { sender, userOpHash, eventNonce, lane = 1n, head = 12n, paymaster = zeroAddress, asked = sender }) {
+/**
+ * Makes `chain` see one EntryPoint event from `sender`, mined in block 10, and the account's lane nonce as `lane`. The log query must name `asked`, which is `sender` unless the event comes from another account.
+ * The log query and the transaction receipt are separate RPC answers: `logged` and `mined` replace the `userOpHash` or `eventNonce` in one of them alone.
+ */
+function entryPointEvent(f, { sender, userOpHash, eventNonce, lane = 1n, head = 12n, paymaster = zeroAddress, asked = sender, logged = {}, mined = {} }) {
   const blockHash = `0x${"55".repeat(32)}`, tx = `0x${"66".repeat(32)}`;
-  const log = () => ({
+  const log = ({ userOpHash: hash = userOpHash, eventNonce: nonce = eventNonce }) => ({
     address: MAINNET.identity.entryPoint.address,
     transactionHash: tx,
     blockNumber: 10n,
     blockHash,
-    args: { userOpHash, nonce: eventNonce, sender },
-    topics: encodeEventTopics({ abi: [operationEvent], eventName: "UserOperationEvent", args: { userOpHash, sender, paymaster } }),
-    data: encodeAbiParameters([{ type: "uint256" }, { type: "bool" }, { type: "uint256" }, { type: "uint256" }], [eventNonce, true, 30n, 5n]),
+    args: { userOpHash: hash, nonce, sender },
+    topics: encodeEventTopics({ abi: [operationEvent], eventName: "UserOperationEvent", args: { userOpHash: hash, sender, paymaster } }),
+    data: encodeAbiParameters([{ type: "uint256" }, { type: "bool" }, { type: "uint256" }, { type: "uint256" }], [nonce, true, 30n, 5n]),
   });
   f.chain.canonicalBlockHash = async () => blockHash;
   f.chain.clients.splice(0, f.chain.clients.length, {
     getBlockNumber: async () => head,
     getBlock: async () => ({ hash: blockHash }),
     readContract: async () => lane,
-    getLogs: async ({ args }) => { assert.equal(args.sender, asked); return [log()]; },
-    getTransactionReceipt: async () => ({ status: "success", transactionHash: tx, blockHash, blockNumber: 10n, logs: [log()] }),
+    getLogs: async ({ args }) => { assert.equal(args.sender, asked); return [log(logged)]; },
+    getTransactionReceipt: async () => ({ status: "success", transactionHash: tx, blockHash, blockNumber: 10n, logs: [log(mined)] }),
   });
   return { blockHash, tx };
 }
@@ -597,6 +600,27 @@ test("the external receipt search accepts only another signer's canonical operat
   assert.equal(found.externalUserOpHash, outside);
   assert.equal(found.transactionHash, tx);
   assert.equal(found.blockHash, blockHash);
+});
+
+test("the external receipt search checks the nonce and the excluded hashes in the log query and again in the receipt", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state, outside = `0x${"44".repeat(32)}`;
+  f.chain.state = async () => ({ ...await state(), nonce: 0n, block: 12n, deployed: true });
+  await f.service.send("transfer", args(id));
+  const [review] = (await f.service.reviewReplacement(id)).records;
+  await f.service.replace(id, password, digest(review));
+  const [saved] = (await f.service.review(id)).records;
+  const sender = saved.operation.sender;
+  // Two RPC answers can differ, so each check must refuse when only its own answer is wrong.
+  for (const answer of ["logged", "mined"]) for (const [name, wrong] of [
+    ["another nonce", { eventNonce: 1n }],
+    ["the request's own hash", { userOpHash: saved.userOpHash }],
+    ["a signed replacement's hash", { userOpHash: saved.replacement.userOpHash }],
+  ]) {
+    entryPointEvent(f, { sender, userOpHash: outside, eventNonce: 0n, [answer]: wrong });
+    assert.equal(await f.chain.externalReceipt(structuredClone(saved)), undefined, `${name}, in the ${answer === "logged" ? "log query" : "receipt"} only`);
+  }
+  entryPointEvent(f, { sender, userOpHash: outside, eventNonce: 0n });
+  assert.equal((await f.chain.externalReceipt(structuredClone(saved))).externalUserOpHash, outside);
 });
 
 test("a main-lane settlement reopens when its block changes or the nonce falls back, and only then", async t => {
