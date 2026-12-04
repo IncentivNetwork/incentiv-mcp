@@ -295,9 +295,11 @@ last hour is still being rechecked and an RPC cannot be read, reading or retryin
 a request fails with `rpc_unavailable`, as for x402 payments; older settlements
 still read from the journal. When a reorg reopens several main-lane requests,
 retrying or replacing the earliest checks the balance without the later ones'
-reservations, which cannot be sent before it settles. They still count against
-the daily budget, and each later request is checked against the balance left
-when it is retried.
+reservations, which cannot land before it settles. They still count against
+the daily budget. A later request this wallet retries is checked against the
+balance left then, but bytes already relayed before the reorg may land right
+after the earlier one without that check; the chain still limits them to the
+balance, so one the balance no longer covers fails.
 
 A signed token-paid replacement can become unsendable when the paymaster's terms
 move, since the bundler then refuses the same bytes. Use `--native-gas` to review

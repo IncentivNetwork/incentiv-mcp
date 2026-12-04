@@ -767,7 +767,8 @@ test("after a reorg reopens two main-lane requests, the earlier one can use the 
     // A reorg removes both, and the balance is back to what it was before the earlier one: it covers only one request.
     nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled.clear();
     for (const id of [earlier, later]) assert.equal((await f.service.operation(id)).status, "submission_unknown");
-    balance = 2000n;
+    // 1300 covers either request (1300) or a replacement's gas (600), but not one of them beside the other request.
+    balance = 1300n;
     const submissions = f.submissions.length;
 
     if (path === "retry") assert.equal((await f.service.send("transfer", args(earlier))).status, "submitted");
@@ -776,9 +777,9 @@ test("after a reorg reopens two main-lane requests, the earlier one can use the 
       assert.equal((await f.service.replace(earlier, password, digest(review))).status, "superseding");
     }
     assert.equal(f.submissions.length, submissions + 1);
-    // The later request's reservation still counts in the daily budget.
+    // The later request's reservation still counts in the daily budget, and a replacement adds only its largest candidate.
     const used = await f.store.session(async s => (await Journal.open(s)).used());
-    assert.ok(BigInt(used.native) >= 2600n);
+    assert.deepEqual(used, { native: "2600" });
 
     // Once the earlier nonce settles, the later request is refused until the balance covers it.
     nonce = 1n; settled.add(await hash(earlier));
