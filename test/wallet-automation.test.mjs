@@ -430,3 +430,24 @@ test("a main-lane settlement reopens when its block changes or the nonce falls b
     assert.equal((await f.service.operation(id)).status, status);
   });
 });
+
+test("retrying a finished request after a reorg sends it again instead of repeating the old answer", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
+  let nonce = 0n, canonical = blockHash;
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  await f.service.send("transfer", args(id));
+  nonce = 1n;
+  f.setReceipt({ transactionHash, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash });
+  assert.equal((await f.service.send("transfer", args(id))).status, "confirmed");
+  assert.equal(f.submissions.length, 1);
+
+  nonce = 0n;
+  canonical = `0x${"33".repeat(32)}`;
+  f.setReceipt(undefined);
+  // The same request ID is retried without reading the operation first, so only the retry itself can notice the reorg.
+  assert.equal((await f.service.send("transfer", args(id))).status, "submitted");
+  assert.equal(f.submissions.length, 2);
+});
