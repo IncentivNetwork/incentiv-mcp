@@ -231,6 +231,15 @@ export class WalletService {
         await journal.transition(r, "submission_unknown");
       }
       if (r.status === "submitting") await journal.transition(r, "submission_unknown");
+      // A settlement is reported only once the journal holds it. If its write fails, the record returns to this copy,
+      // which also drops search progress past the settlement, and the next reconciliation records it again.
+      const journaled = structuredClone(r);
+      const record = async (settle: () => Promise<void>) => {
+        try { await settle(); } catch (error) {
+          restoreRecord(r, journaled);
+          if (error instanceof WalletError) throw error;
+        }
+      };
       try {
         const searched = searchProgress(r);
         // Search each signed candidate independently. Report lookup failures only if none yields a receipt.
@@ -243,7 +252,7 @@ export class WalletService {
         const receipt = await findReceipt(r);
         // Search progress is kept, so a payment settled long ago is reached over several reconciliations.
         if (!receipt && searchProgress(r) !== searched) { r.sequence = ++journal.data.sequence; await journal.save(); }
-        let superseded = false;
+        let settled = false;
         // Each signed replacement is looked up, including a token-paid one a native replacement was reviewed over.
         for (const candidate of receipt ? [] : signedReplacements(r)) {
           // A replacement has its own search start and progress: the payment's say nothing about it.
@@ -256,40 +265,45 @@ export class WalletService {
             r.sequence = ++journal.data.sequence; await journal.save();
           }
           if (!replaced) continue;
-          const gasToken = candidate.gasToken ?? "native";
-          const blockHash = replaced.blockHash?.toLowerCase() as Hex | undefined;
-          r.consumed = gasToken === "native" ? { native: replaced.actualGasCost.toString() } : { [gasToken]: candidate.gasCharge! };
-          r.consumedAt = sameSettlement(r, blockHash) ? r.consumedAt : Date.now(); r.transactionHash = replaced.transactionHash;
-          if (replaced.blockNumber !== undefined) r.settledBlock = replaced.blockNumber.toString();
-          if (blockHash) r.settledBlockHash = blockHash; else delete r.settledBlockHash;
-          // A mined replacement consumes the nonce even if its execution reverted.
-          r.settledReplacementHash = candidate.userOpHash;
-          await journal.transition(r, "superseded"); superseded = true; break;
+          await record(async () => {
+            const gasToken = candidate.gasToken ?? "native";
+            const blockHash = replaced.blockHash?.toLowerCase() as Hex | undefined;
+            r.consumed = gasToken === "native" ? { native: replaced.actualGasCost.toString() } : { [gasToken]: candidate.gasCharge! };
+            r.consumedAt = sameSettlement(r, blockHash) ? r.consumedAt : Date.now(); r.transactionHash = replaced.transactionHash;
+            if (replaced.blockNumber !== undefined) r.settledBlock = replaced.blockNumber.toString();
+            if (blockHash) r.settledBlockHash = blockHash; else delete r.settledBlockHash;
+            // A mined replacement consumes the nonce even if its execution reverted.
+            r.settledReplacementHash = candidate.userOpHash;
+            await journal.transition(r, "superseded");
+          });
+          settled = true; break;
         }
-        if (superseded) continue;
-        if (!receipt && r.intent.kind !== "x402_payment" && await this.reconcileExternalNonce(journal, r, state)) continue;
+        if (settled) continue;
+        if (!receipt && r.intent.kind !== "x402_payment" && await this.reconcileExternalNonce(journal, r, state, record)) continue;
         if (lookupFailure) throw lookupFailure.error;
         // For an x402 payment, submitted means the seller reported its settlement; keep that until the receipt shows.
         const settledBySeller = r.intent.kind === "x402_payment" && r.status === "submitted";
         if (!receipt) { if (r.status === "submitted" && !settledBySeller) await journal.transition(r, "submission_unknown"); continue; }
-        const spend: Spend = {};
-        if (receipt.success) addSpend(spend, r.intent.token, BigInt(r.intent.amount));
-        // Token-paymaster refunds are not inferred from an untrusted relay. Retain the
-        // full authorized token payment conservatively, including reverted operations.
-        const input = r.intent.token === r.intent.gasToken ? BigInt(r.intent.amount) : 0n;
-        // If the original wins, release the unused replacements' gas reservations.
-        const replacementGas = signedReplacements(r).filter(x => (x.gasToken ?? "native") === r.intent.gasToken)
-          .reduce((sum, x) => sum + BigInt(x.gasCharge ?? x.maxGasCost), 0n);
-        const gas = r.intent.gasToken === "native" ? receipt.actualGasCost : BigInt(r.reservation[r.intent.gasToken] ?? "0") - input - replacementGas;
-        if (gas < 0n) throw new WalletError("wallet_recovery_required", "Invalid persisted gas reservation");
-        addSpend(spend, r.intent.gasToken, gas);
-        if (receipt.registryError) r.lastError = receipt.registryError;
-        else if (r.lastError === "main_settlement_rolled_back") delete r.lastError;
-        const blockHash = receipt.blockHash?.toLowerCase() as Hex | undefined;
-        r.consumed = spend; r.consumedAt = sameSettlement(r, blockHash) ? r.consumedAt : Date.now(); r.transactionHash = receipt.transactionHash;
-        if (receipt.blockNumber !== undefined) r.settledBlock = receipt.blockNumber.toString();
-        if (blockHash) r.settledBlockHash = blockHash; else delete r.settledBlockHash;
-        await journal.transition(r, receipt.success ? "confirmed" : "reverted");
+        await record(async () => {
+          const spend: Spend = {};
+          if (receipt.success) addSpend(spend, r.intent.token, BigInt(r.intent.amount));
+          // Token-paymaster refunds are not inferred from an untrusted relay. Retain the
+          // full authorized token payment conservatively, including reverted operations.
+          const input = r.intent.token === r.intent.gasToken ? BigInt(r.intent.amount) : 0n;
+          // If the original wins, release the unused replacements' gas reservations.
+          const replacementGas = signedReplacements(r).filter(x => (x.gasToken ?? "native") === r.intent.gasToken)
+            .reduce((sum, x) => sum + BigInt(x.gasCharge ?? x.maxGasCost), 0n);
+          const gas = r.intent.gasToken === "native" ? receipt.actualGasCost : BigInt(r.reservation[r.intent.gasToken] ?? "0") - input - replacementGas;
+          if (gas < 0n) throw new WalletError("wallet_recovery_required", "Invalid persisted gas reservation");
+          addSpend(spend, r.intent.gasToken, gas);
+          if (receipt.registryError) r.lastError = receipt.registryError;
+          else if (r.lastError === "main_settlement_rolled_back") delete r.lastError;
+          const blockHash = receipt.blockHash?.toLowerCase() as Hex | undefined;
+          r.consumed = spend; r.consumedAt = sameSettlement(r, blockHash) ? r.consumedAt : Date.now(); r.transactionHash = receipt.transactionHash;
+          if (receipt.blockNumber !== undefined) r.settledBlock = receipt.blockNumber.toString();
+          if (blockHash) r.settledBlockHash = blockHash; else delete r.settledBlockHash;
+          await journal.transition(r, receipt.success ? "confirmed" : "reverted");
+        });
       } catch (error) {
         if (error instanceof WalletError && !(error instanceof RpcDisagreementError)) throw error;
         if (r.status === "submitted" && r.intent.kind !== "x402_payment") await journal.transition(r, "submission_unknown");
@@ -298,7 +312,7 @@ export class WalletService {
     await compactX402(journal);
   }
   /** Only a canonical event for this account and full nonce can settle a request using a different hash. */
-  private async reconcileExternalNonce(journal: Journal, r: OperationRecord, state: () => Promise<ChainState>): Promise<boolean> {
+  private async reconcileExternalNonce(journal: Journal, r: OperationRecord, state: () => Promise<ChainState>, record: (settle: () => Promise<void>) => Promise<void>): Promise<boolean> {
     const current = await state().catch(() => undefined);
     if (!current || current.nonce <= BigInt(r.nonce!)) return false;
     const progress = digest(r.externalSearch ?? {});
@@ -308,16 +322,19 @@ export class WalletService {
       return false;
     }
     const blockHash = receipt.blockHash.toLowerCase() as Hex;
-    r.transactionHash = receipt.transactionHash;
-    r.settledBlock = receipt.blockNumber.toString();
-    r.consumedAt = sameSettlement(r, blockHash) ? r.consumedAt : Date.now();
-    r.settledBlockHash = blockHash;
-    r.externalUserOpHash = receipt.externalUserOpHash;
-    // The other operation's authorization is unknown. Keep what this request held in the daily budget: the most any
-    // one signed candidate could spend, not the historical sum of every replacement's gas.
-    r.consumed = { ...pendingReservation(r) };
-    delete r.lastError;
-    await journal.transition(r, "superseded");
+    // Without the write the request stays as the journal holds it, so a lookup by the other hash finds nothing yet.
+    await record(async () => {
+      r.transactionHash = receipt.transactionHash;
+      r.settledBlock = receipt.blockNumber!.toString();
+      r.consumedAt = sameSettlement(r, blockHash) ? r.consumedAt : Date.now();
+      r.settledBlockHash = blockHash;
+      r.externalUserOpHash = receipt.externalUserOpHash;
+      // The other operation's authorization is unknown. Keep what this request held in the daily budget: the most any
+      // one signed candidate could spend, not the historical sum of every replacement's gas.
+      r.consumed = { ...pendingReservation(r) };
+      delete r.lastError;
+      await journal.transition(r, "superseded");
+    });
     return true;
   }
   /**
@@ -1419,6 +1436,11 @@ function unpaidHttpFailure(response: HttpResponse, siteListed: boolean, withheld
  * spend keeps its original time instead of counting against the daily limit for another day.
  */
 const sameSettlement = (r: OperationRecord, blockHash: Hex | undefined) => r.consumedAt !== undefined && blockHash !== undefined && blockHash === r.settledBlockHash;
+/** Puts `r` back as `copy` holds it, in place, so every reference to the record sees the journaled state. */
+function restoreRecord(r: OperationRecord, copy: OperationRecord) {
+  for (const key of Object.keys(r) as (keyof OperationRecord)[]) if (!(key in copy)) delete r[key];
+  Object.assign(r, structuredClone(copy));
+}
 /** A receipt search's saved progress, compared to see whether a pass moved it. */
 const searchProgress = (x: Pick<OperationRecord, "searchedBlock" | "discoveredBlock" | "retryLogs">) => JSON.stringify([x.searchedBlock, x.discoveredBlock, x.retryLogs]);
 /** A failed read, or configured RPCs that disagree (one lagging behind, say): neither says anything about the wallet. */
