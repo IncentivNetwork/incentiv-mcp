@@ -1378,10 +1378,12 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           next_step: "The RPC did not acknowledge this signed transaction. Check its status before retrying.",
         }), isError: true };
       }
-      const receiptHash = receipt?.transactionHash?.toLowerCase();
-      const confirmed = receiptHash === hash.toLowerCase() ? receipt : undefined;
+      const mined = receipt && typeof receipt.blockNumber === "bigint" && /^0x[0-9a-f]{64}$/i.test(receipt.blockHash)
+        && (receipt.status === "success" || receipt.status === "reverted") ? receipt : undefined;
+      const receiptHash = typeof mined?.transactionHash === "string" ? mined.transactionHash.toLowerCase() : undefined;
+      const confirmed = receiptHash === hash.toLowerCase() ? mined : undefined;
       const replacement = receiptHash && replacedBy && /^0x[0-9a-f]{64}$/i.test(replacedBy)
-        && receiptHash === replacedBy.toLowerCase() && !confirmed ? receipt : undefined;
+        && receiptHash === replacedBy.toLowerCase() && !confirmed ? mined : undefined;
       return ok({
         action: "TRANSACTION BROADCAST",
         chain: remote ? remote.name : cfg.identity.name,

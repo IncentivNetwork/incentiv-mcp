@@ -594,17 +594,17 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
   assert.match(rejected.content[0].text, /Broadcast rejected.*insufficient funds/);
 });
 
-test("broadcast_transaction distinguishes a mined replacement from an unrelated receipt", { timeout: 2_000 }, async t => {
+test("broadcast_transaction distinguishes a mined replacement from an unrelated or incomplete receipt", { timeout: 2_000 }, async t => {
   const ctx = new Ctx(MAINNET), client = await connect(t, ctx);
   const original = hash("11"), replacement = hash("22");
   const receipt = { transactionHash: replacement, blockNumber: "0xa", blockHash: hash("33"), status: "0x1", logs: [] };
   const transaction = { hash: original, nonce: "0x0", from: account, to: recipient, value: "0x1", input: "0x", blockNumber: null };
-  let unrelated = false;
+  let immediateReceipt;
   t.mock.method(globalThis, "fetch", async (_url, { body }) => {
     const { method, params } = JSON.parse(body);
     switch (method) {
       case "eth_sendRawTransaction": return Response.json({ result: original });
-      case "eth_getTransactionReceipt": return Response.json({ result: unrelated || params[0] === replacement ? receipt : null });
+      case "eth_getTransactionReceipt": return Response.json({ result: immediateReceipt ?? (params[0] === replacement ? receipt : null) });
       case "eth_blockNumber": return Response.json({ result: "0xa" });
       case "eth_getTransactionByHash": return Response.json({ result: transaction });
       case "eth_getBlockByNumber": return Response.json({
@@ -621,11 +621,22 @@ test("broadcast_transaction distinguishes a mined replacement from an unrelated 
   assert.equal(replaced.replacement_status, "confirmed");
   assert.equal(replaced.block_number, undefined);
 
-  unrelated = true;
-  const pending = await call();
-  assert.match(pending.status, /confirmation pending/);
-  assert.equal(pending.transaction_hash, original);
-  assert.equal(pending.replacement_transaction_hash, undefined);
+  for (const invalid of [
+    receipt,
+    { ...receipt, transactionHash: original, status: undefined },
+    { ...receipt, transactionHash: original, status: "0x2" },
+    { ...receipt, transactionHash: original, blockNumber: null },
+    { ...receipt, transactionHash: original, blockHash: null },
+  ]) {
+    immediateReceipt = invalid;
+    const pending = await call();
+    assert.match(pending.status, /confirmation pending/);
+    assert.equal(pending.transaction_hash, original);
+    assert.equal(pending.block_number, undefined);
+    assert.equal(pending.replacement_transaction_hash, undefined);
+  }
+  immediateReceipt = { ...receipt, transactionHash: original, status: "0x0" };
+  assert.equal((await call()).status, "reverted");
 });
 
 test("receipt verification requires one matching EntryPoint event in a canonical successful bundle", async t => {
