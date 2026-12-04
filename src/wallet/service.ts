@@ -906,8 +906,9 @@ export class WalletService {
       const { option } = sized[0];
       const amount = BigInt(option.amount);
       if (amount > maxAmount) throw new WalletError("x402_price_above_max", `The resource asks ${formatUnits(amount, USDC_DECIMALS)} USDC, above max_amount ${formatUnits(maxAmount, USDC_DECIMALS)}; nothing was paid`);
-      const reasons = x402QuoteViolations(limits, xcfg.usdc, req.origin, option.payTo, option.amount);
-      throw new WalletError("policy_denied", `Local wallet policy refuses this payment: ${reasons.join(", ")}; nothing was paid`);
+      const reasons = x402Violations(limits, req.origin, option.payTo, option.amount);
+      if (reasons.length) throw new WalletError("policy_denied", `Local wallet policy refuses this payment: ${reasons.join(", ")}; nothing was paid`);
+      // Report the full spend-policy refusal for the cheapest price below.
     }
     // Refusals that need no built operation (the price against USDC limits, exposure and the balance) come before
     // anything is journaled, so an agent retrying a refused purchase under new request IDs cannot fill the journal.
@@ -919,7 +920,7 @@ export class WalletService {
     // Past this size, new payments wait so that transfers and recovery always have room; old ones are archived over time.
     if (journal.bytes > X402_JOURNAL_BYTES) throw new WalletError("policy_denied", "The wallet's operation history is nearly full, so x402 payments pause; transfers still work. Nothing was paid. The user can free room by clearing old archived payments with incentiv-mcp wallet x402 clear-archive in their own terminal");
     const paymentId = `0x${randomBytes(32).toString("hex")}` as Hex;
-    for (const { option: accepted } of allowed) {
+    for (const { option: accepted } of allowed.length ? allowed : sized.slice(0, 1)) {
       assertX402Active(signal);
       assertPolicyLive(limits, "nothing was paid");
       const payTo = getAddress(accepted.payTo).toLowerCase();
@@ -936,27 +937,27 @@ export class WalletService {
       });
       if (!parsed.success) continue;
       const intent = parsed.data;
-      const key = paymentNonceKey(paymentId, validUntil);
-      const [laneNonce, x402] = await Promise.all([this.chain.laneNonce(s.envelope, key, state.block), this.x402Loader()]);
-      // Built like a transfer, so the USDC gas fee follows the pinned paymaster's fee schedule (the reference
-      // client in @incentiv/x402 0.1.1 prices it from a CENT quote instead). It then has to pass that package's
-      // own check of the SPEC 4.3 shape, and this wallet's validator.
-      const prepared = await this.chain.build(s.envelope, intent, { ...state, nonce: laneNonce }).catch((error: unknown) => {
-        const failure = rpcOutage(error);
-        if (failure instanceof WalletError) throw failure;
-        throw new WalletError("validation_failed", `Could not prepare the payment: ${error instanceof Error ? error.message.slice(0, 300) : "unknown error"}`);
-      });
-      try { x402.checkPaysRequirements(x402.decodePaymentOp(prepared.op as Parameters<typeof x402.decodePaymentOp>[0], xcfg), accepted); }
-      catch { throw new WalletError("validation_failed", "The prepared payment does not pay exactly what the resource asked"); }
-      const wire = userOpToJson(prepared.op);
-      // EIP-191 signatures are 65 bytes. Check the full wire size before producing one.
-      const template = paymentHeader(accepted, required.resource, { ...wire, signature: `0x${"0".repeat(130)}` }, prepared.userOpHash, paymentId, validUntil);
-      if (!paymentHeadersFit(req, Buffer.byteLength(template))) continue;
-      assertX402Active(signal);
-      // The payment record now binds the request ID; its probe is no longer needed.
-      if (journal.data.probes) journal.data.probes = journal.data.probes.filter(p => p.requestId !== requestId);
-      const r = await journal.create(requestId, intent);
+      const r = journal.draft(requestId, intent);
+      const clearProbe = () => {
+        if (journal.data.probes) journal.data.probes = journal.data.probes.filter(p => p.requestId !== requestId);
+      };
       try {
+        const key = paymentNonceKey(paymentId, validUntil);
+        const [laneNonce, x402] = await Promise.all([this.chain.laneNonce(s.envelope, key, state.block), this.x402Loader()]);
+        // Built like a transfer, so the USDC gas fee follows the pinned paymaster's fee schedule (the reference
+        // client in @incentiv/x402 0.1.1 prices it from a CENT quote instead). It then has to pass that package's
+        // own check of the SPEC 4.3 shape, and this wallet's validator.
+        const prepared = await this.chain.build(s.envelope, intent, { ...state, nonce: laneNonce }).catch((error: unknown) => {
+          if (error instanceof WalletError || isTransportFailure(error) || error instanceof BundlerUnavailableError) throw error;
+          throw new WalletError("validation_failed", `Could not prepare the payment: ${error instanceof Error ? error.message.slice(0, 300) : "unknown error"}`);
+        });
+        try { x402.checkPaysRequirements(x402.decodePaymentOp(prepared.op as Parameters<typeof x402.decodePaymentOp>[0], xcfg), accepted); }
+        catch { throw new WalletError("validation_failed", "The prepared payment does not pay exactly what the resource asked"); }
+        const wire = userOpToJson(prepared.op);
+        // EIP-191 signatures are 65 bytes. Check the full wire size before producing one.
+        const template = paymentHeader(accepted, required.resource, { ...wire, signature: `0x${"0".repeat(130)}` }, prepared.userOpHash, paymentId, validUntil);
+        if (!paymentHeadersFit(req, Buffer.byteLength(template))) continue;
+        assertX402Active(signal);
         const validated = validateOperation(cfg, s.envelope, intent, wire, { nonce: laneNonce, deployed: state.deployed, hash: prepared.userOpHash });
         const used = journal.used();
         const violations = policyViolations(limits, { token: intent.token, amount: intent.amount, swap: false, slippage: 0, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken, gasCharge: validated.gasCharge, calls: validated.calls, x402: { origin: req.origin, payTo } });
@@ -973,19 +974,20 @@ export class WalletService {
         await this.canSubmit(s, r);
         assertX402Active(signal);
         r.operation.signature = signature;
+        // The payment record now binds the request ID, so its probe is no longer needed.
+        clearProbe();
         await journal.transition(r, "signed"); // fsync completes before the payment leaves this computer.
       } catch (error) {
-        if (error instanceof X402RequestCancelled && r.status === "preparing") {
-          journal.data.records = journal.data.records.filter(record => record !== r);
-          if (req.method === "POST") await bind("payment_required");
-          else await journal.save();
-          throw error;
-        }
-        // The record is closed below, so an outage, here or in the simulation, is retried under a new request ID.
+        if (error instanceof X402RequestCancelled && r.status === "preparing") throw error;
+        // A failure after choosing this candidate closes its request ID, as before. A size refusal skips it above.
         const mapped = rpcOutage(error);
         const failure = mapped instanceof WalletError && mapped.code === "rpc_unavailable" ? new WalletError("rpc_unavailable", "Could not reach the RPC or bundler while preparing the payment, so nothing was paid; retry with a new request ID")
           : mapped instanceof WalletError ? mapped : undefined;
-        if (r.status === "preparing") { r.lastError = failure?.code ?? "validation_failed"; await journal.transition(r, "failed"); }
+        if (r.status === "preparing") {
+          r.lastError = failure?.code ?? "validation_failed";
+          clearProbe();
+          await journal.transition(r, "failed");
+        }
         if (failure) throw failure;
         throw new WalletError("validation_failed", "Local x402 payment preparation failed");
       }

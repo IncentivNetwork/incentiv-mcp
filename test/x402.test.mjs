@@ -78,8 +78,8 @@ test("a 402 is read from its header or body, and only Incentiv USDC through the 
   const fromHeader = parsePaymentRequired({ status: 402, headers: { "payment-required": encodePaymentRequiredHeader(required) }, body: Buffer.alloc(0), truncated: false });
   const fromBody = parsePaymentRequired({ status: 402, headers: {}, body: Buffer.from(JSON.stringify(required)), truncated: false });
   assert.deepEqual(fromHeader, fromBody);
-  assert.equal(selectRequirements(fromHeader, MAINNET), fromHeader.accepts[5]);
-  assert.throws(() => selectRequirements({ ...required, accepts: required.accepts.slice(0, 5) }, MAINNET), { code: "x402_unsupported" });
+  assert.equal(sizeRequirements(fromHeader, MAINNET)[0].option, fromHeader.accepts[5]);
+  assert.throws(() => sizeRequirements({ ...required, accepts: required.accepts.slice(0, 5) }, MAINNET), { code: "x402_unsupported" });
   assert.throws(() => parsePaymentRequired({ status: 402, headers: {}, body: Buffer.from(JSON.stringify({ ...required, x402Version: 1 })), truncated: false }), { code: "x402_invalid_response" });
   assert.throws(() => parsePaymentRequired({ status: 402, headers: {}, body: Buffer.from("<html>"), truncated: false }), { code: "x402_invalid_response" });
   // A body cut at the size limit is refused even when what was kept parses; a header stands on its own.
@@ -1906,7 +1906,7 @@ test("a payment window too short to prepare and send in is refused before anythi
   f.service.http = async req => req.headers?.["payment-signature"] ? http(req) : { status: 402, headers: { "payment-required": encodePaymentRequiredHeader({ x402Version: 2, resource: { url: req.url }, accepts: [{ ...requirements, maxTimeoutSeconds: 5 }] }) }, body: Buffer.from("{}"), truncated: false };
   await assert.rejects(f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() }), e => e.code === "x402_unsupported" && /5 seconds/.test(e.message));
   assert.equal((await f.records()).length, 0);
-  assert.equal(selectRequirements({ x402Version: 2, accepts: [{ ...requirements, maxTimeoutSeconds: 30 }] }, MAINNET).maxTimeoutSeconds, 30);
+  assert.equal(sizeRequirements({ x402Version: 2, accepts: [{ ...requirements, maxTimeoutSeconds: 30 }] }, MAINNET)[0].option.maxTimeoutSeconds, 30);
 });
 
 test("a token the policy does not cover refuses a payment before anything is journaled", async t => {
