@@ -920,6 +920,9 @@ export class WalletService {
     // Past this size, new payments wait so that transfers and recovery always have room; old ones are archived over time.
     if (journal.bytes > X402_JOURNAL_BYTES) throw new WalletError("policy_denied", "The wallet's operation history is nearly full, so x402 payments pause; transfers still work. Nothing was paid. The user can free room by clearing old archived payments with incentiv-mcp wallet x402 clear-archive in their own terminal");
     const paymentId = `0x${randomBytes(32).toString("hex")}` as Hex;
+    const preparedOffers = new Map<string, {
+      validUntil: number; laneNonce: bigint; prepared: Awaited<ReturnType<WalletChain["build"]>>;
+    }>();
     let firstRefusal: { record: OperationRecord; error: WalletError } | undefined;
     const clearProbe = () => {
       if (journal.data.probes) journal.data.probes = journal.data.probes.filter(p => p.requestId !== requestId);
@@ -935,7 +938,11 @@ export class WalletService {
       if (priced.length) throw new WalletError("policy_denied", `Local wallet policy refuses this payment: ${priced.join(", ")}; nothing was paid`);
       if (!coversPrice) throw new WalletError("policy_denied", "Balance cannot cover the price beside other pending operations; nothing was paid");
 
-      const validUntil = Math.floor(Date.now() / 1000) + accepted.maxTimeoutSeconds;
+      const buildKey = JSON.stringify([payTo, accepted.amount, accepted.maxTimeoutSeconds]);
+      const now = Math.floor(Date.now() / 1000);
+      const previous = preparedOffers.get(buildKey);
+      const cached = previous && previous.validUntil > now + 5 ? previous : undefined;
+      const validUntil = cached?.validUntil ?? now + accepted.maxTimeoutSeconds;
       // The seller chooses the size of its terms; terms too large to journal are its error, not this wallet's.
       const parsed = intentSchema.safeParse({
         intentSchemaVersion: 1, kind: "x402_payment", token: xcfg.usdc.toLowerCase(), amount: accepted.amount, gasToken, to: payTo, slippageBps: 0, feeTier: 3000,
@@ -945,15 +952,19 @@ export class WalletService {
       const intent = parsed.data;
       const r = journal.draft(requestId, intent);
       try {
-        const key = paymentNonceKey(paymentId, validUntil);
-        const [laneNonce, x402] = await Promise.all([this.chain.laneNonce(s.envelope, key, state.block), this.x402Loader()]);
-        // Built like a transfer, so the USDC gas fee follows the pinned paymaster's fee schedule (the reference
-        // client in @incentiv/x402 0.1.1 prices it from a CENT quote instead). It then has to pass that package's
-        // own check of the SPEC 4.3 shape, and this wallet's validator.
-        const prepared = await this.chain.build(s.envelope, intent, { ...state, nonce: laneNonce }).catch((error: unknown) => {
-          if (error instanceof WalletError || isTransportFailure(error) || error instanceof BundlerUnavailableError) throw error;
-          throw new WalletError("validation_failed", `Could not prepare the payment: ${error instanceof Error ? error.message.slice(0, 300) : "unknown error"}`);
-        });
+        const build = async () => {
+          const key = paymentNonceKey(paymentId, validUntil);
+          const laneNonce = await this.chain.laneNonce(s.envelope, key, state.block);
+          // Only the recipient, amount and nonce lane vary between offers. Seller metadata still gets checked for each header.
+          const prepared = await this.chain.build(s.envelope, intent, { ...state, nonce: laneNonce }).catch((error: unknown) => {
+            if (error instanceof WalletError || isTransportFailure(error) || error instanceof BundlerUnavailableError) throw error;
+            throw new WalletError("validation_failed", `Could not prepare the payment: ${error instanceof Error ? error.message.slice(0, 300) : "unknown error"}`);
+          });
+          const candidate = { validUntil, laneNonce, prepared };
+          preparedOffers.set(buildKey, candidate);
+          return candidate;
+        };
+        const [{ laneNonce, prepared }, x402] = await Promise.all([cached ?? build(), this.x402Loader()]);
         try { x402.checkPaysRequirements(x402.decodePaymentOp(prepared.op as Parameters<typeof x402.decodePaymentOp>[0], xcfg), accepted); }
         catch { throw new WalletError("validation_failed", "The prepared payment does not pay exactly what the resource asked"); }
         const wire = userOpToJson(prepared.op);

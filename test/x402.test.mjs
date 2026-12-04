@@ -630,6 +630,30 @@ test("purchase checks offers inside the quote reserve before paying a higher pri
   }
 });
 
+test("equivalent x402 offers reuse the unsigned operation while checking each header", async t => {
+  const f = await x402Fixture(t), mock = f.service.http, build = f.chain.build, laneNonce = f.chain.laneNonce;
+  const oversized = { ...requirements, extra: { ...requirements.extra, data: "x".repeat(7_400) } };
+  const fitting = { ...requirements, extra: { ...requirements.extra, data: "x".repeat(5_700) } };
+  f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify({
+      x402Version: 2, resource: { url: URL_, description: "Weather" }, accepts: [oversized, fitting],
+    })), truncated: false,
+  });
+  let builds = 0, laneReads = 0;
+  f.chain.build = (...params) => { builds++; return build(...params); };
+  f.chain.laneNonce = (...params) => { laneReads++; return laneNonce(...params); };
+  const sign = f.service.signRaw.bind(f.service);
+  f.service.signRaw = (...params) => {
+    assert.equal(laneReads, 1);
+    return sign(...params);
+  };
+  const headers = { "x-pad-a": "x".repeat(1800), "x-pad-b": "x".repeat(1800) };
+  const result = await f.service.payX402({ url: URL_, headers, max_amount: "0.05", request_id: randomUUID() });
+  assert.equal(result.status, "submitted");
+  assert.equal(builds, 1);
+  assert.equal(f.seen.payments[0].accepted.extra.data, fitting.extra.data);
+});
+
 test("x402 skips a fitting offer whose operation exceeds local gas policy", async t => {
   const f = await x402Fixture(t), mock = f.service.http, build = f.chain.build;
   const cheap = { ...requirements, amount: "10000" };
