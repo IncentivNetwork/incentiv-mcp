@@ -536,7 +536,13 @@ export class WalletService {
    */
   private async pendingMainNonce(s: WalletSession, journal: Journal, next: string): Promise<ChainState> {
     const earliest = earliestMainNonce(journal);
-    const current = await this.chain.state(s.envelope).catch((error: unknown) => { throw earliest ? mainNoncePending(earliest, next) : rpcOutage(error); });
+    const current = await this.chain.state(s.envelope).catch((error: unknown) => {
+      const failure = rpcOutage(error);
+      if (earliest && (rpcFault(error) || (failure instanceof WalletError && failure.code === "rpc_unavailable"))) {
+        throw mainNoncePending(earliest, next);
+      }
+      throw failure;
+    });
     const holder = mainNonceHolder(journal, current);
     if (holder) throw mainNoncePending(holder, next);
     return current;

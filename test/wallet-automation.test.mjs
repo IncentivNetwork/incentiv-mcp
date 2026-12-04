@@ -419,8 +419,8 @@ test("a new request fills an unused nonce below a request a reorg reopened, whic
 test("filling an unused nonce below a reopened request deploys an account the reorg left undeployed, but waits for a lagging head or an unreadable RPC", async t => {
   const f = await fixture(t), reopened = randomUUID(), state = f.chain.state;
   const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
-  let nonce = 1n, deployed = true, block = 12n, canonical = blockHash, settled = true, readable = true;
-  f.chain.state = async () => { if (!readable) throw new Error("fetch failed"); return { ...await state(), nonce, block, deployed }; };
+  let nonce = 1n, deployed = true, block = 12n, canonical = blockHash, settled = true, stateError;
+  f.chain.state = async () => { if (stateError) throw stateError; return { ...await state(), nonce, block, deployed }; };
   f.chain.canonicalBlockHash = async () => canonical;
   f.chain.externalReceipt = async () => undefined;
   f.chain.receipt = async record => settled && record.requestId === reopened ? { transactionHash, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash: canonical } : undefined;
@@ -433,9 +433,11 @@ test("filling an unused nonce below a reopened request deploys an account the re
   assert.equal((await f.service.operation(reopened)).status, "submission_unknown");
 
   // An unreadable RPC, or a head below the block the reopened request was signed at, names it instead of filling the gap.
-  readable = false;
+  stateError = new Error("fetch failed");
   await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "operation_pending", message: new RegExp(reopened) });
-  readable = true; block = 11n;
+  stateError = new WalletError("validation_failed", "Deployed account ownership or factory mismatch");
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: stateError.code, message: stateError.message });
+  stateError = undefined; block = 11n;
   await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "operation_pending", message: new RegExp(reopened) });
   // Its own retry then says to wait as well, rather than sending the caller to a new request.
   await assert.rejects(f.service.send("transfer", args(reopened)), { code: "operation_pending", message: /wait for it to settle/ });
