@@ -246,6 +246,22 @@ test("a signed exception kept from relay by expiry names its replacement after r
   assert.equal((await f.service.replace(id, password, digest(replacement))).status, "superseding");
 });
 
+test("a signed exception refused for exposure while its approval is live is offered a retry", async t => {
+  const f = await fixture(t), id = randomUUID(), relay = f.chain.relay, balances = f.chain.balances;
+  const request = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+  await f.service.approve(id, password, digest((await f.service.review(id)).records[0]));
+  f.chain.relay = async wire => { await relay(wire); throw new Error("lost response"); };
+  assert.equal((await f.service.send("transfer", request)).status, "submission_unknown");
+  // Funds that arrive after approval break the exposure limit, but the approval stays valid, so the refusal does not say it cannot be approved again.
+  f.chain.balances = async (_wallet, tokens) => Object.fromEntries(tokens.map(token => [token.toLowerCase(), token === "native" ? "20000000" : "0"]));
+  await assert.rejects(f.service.send("transfer", request), { code: "policy_denied", message: `policy_denied: Current policy does not permit this signed operation; reservation preserved. Retry once the policy permits it, or review a same-nonce replacement with wallet operation resolve ${id} --replace in your local terminal` });
+  f.chain.balances = balances;
+  f.chain.relay = relay;
+  assert.equal((await f.service.send("transfer", request)).status, "submitted");
+  assert.deepEqual(f.submissions[0], f.submissions[1]);
+});
+
 test("a gas token the paymaster cannot take reaches the agent with its reason, not a generic failure", async t => {
   const f = await fixture(t), id = randomUUID();
   f.chain.build = async () => { throw new WalletError("gas_token_unavailable", "Could not price gas in USDT: no USDT/WCENT pool at the paymaster's 0.3% fee quotes it. Use a new request ID with gas in CENT or USDC"); };
