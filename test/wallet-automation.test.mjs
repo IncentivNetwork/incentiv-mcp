@@ -465,6 +465,31 @@ test("with two requests waiting above an unused nonce, the later one's retry nam
   await assert.rejects(f.service.send("transfer", args(later)), { code: "operation_pending", message: new RegExp(`A new request can use that nonce; once it settles, retry request ${earlier}`) });
 });
 
+test("a gap below reopened requests is not filled while the head is below where any of them was signed", async t => {
+  const f = await fixture(t), earlier = randomUUID(), later = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, block = 10n;
+  const settled = new Set();
+  f.chain.state = async () => ({ ...await state(), nonce, block, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled.has(record.requestId) ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash: canonical } : undefined;
+  for (const id of [earlier, later]) {
+    assert.equal((await f.service.send("transfer", args(id))).status, "submitted");
+    nonce++; settled.add(id);
+    assert.equal((await f.service.operation(id)).status, "confirmed");
+    block = 20n;
+  }
+  // The later request was signed at block 20, so a head at 15 may lag even though the earlier one was signed at 10.
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled.clear(); block = 15n;
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "operation_pending", message: new RegExp(earlier) });
+  await assert.rejects(f.service.send("transfer", args(later)), { code: "operation_pending", message: new RegExp(`${earlier} owns the account nonce`) });
+  assert.equal(f.submissions.length, 2);
+  block = 20n;
+  assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
+  assert.equal(BigInt(f.submissions.at(-1).nonce), 0n);
+});
+
 test("a reorg can replay the deploying operation before later pending operations", async t => {
   const f = await fixture(t), earlier = randomUUID(), later = randomUUID(), state = f.chain.state;
   const originalBlock = `0x${"11".repeat(32)}`, tx = `0x${"22".repeat(32)}`;

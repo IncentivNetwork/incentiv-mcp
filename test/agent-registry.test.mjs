@@ -1865,3 +1865,26 @@ test("a second agent link waits while a link a reorg reopened above an unused no
   await assert.rejects(f.service.send("link_agent", { request_id: randomUUID(), approval: second }), { code: "operation_pending", message: new RegExp(`Registry request ${id} still holds a nonce`) });
   assert.equal(f.submissions.length, 1);
 });
+
+test("a link awaiting review also waits while a reopened link holds a nonce above an unused one", async t => {
+  const f = await registryFixture(t), id = randomUUID(), queued = randomUUID(), base = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = true, down = false;
+  f.chain.state = async () => { if (down) { down = false; throw new WalletError("rpc_unavailable", "down"); } return { ...await base(), nonce, block: 12n, deployed: true }; };
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled && record.requestId === id ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash: canonical } : undefined;
+  // An outage sets the second link aside for a retry; it holds no nonce.
+  const second = { request_id: queued, approval: { ...f.approval, parent_nonce: "1" } };
+  down = true;
+  await assert.rejects(f.service.send("link_agent", second), { code: "rpc_unavailable" });
+  assert.equal((await f.service.operation(queued)).status, "approval_required");
+  assert.equal((await f.service.send("link_agent", { request_id: id, approval: f.approval })).status, "submitted");
+  nonce = 2n;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+  await assert.rejects(f.service.send("link_agent", second), { code: "operation_pending", message: new RegExp(`Registry request ${id} still holds a nonce`) });
+  assert.equal((await f.service.operation(queued)).status, "approval_required");
+  assert.equal(f.submissions.length, 1);
+});
