@@ -1888,3 +1888,32 @@ test("a link awaiting review also waits while a reopened link holds a nonce abov
   assert.equal((await f.service.operation(queued)).status, "approval_required");
   assert.equal(f.submissions.length, 1);
 });
+
+
+test("a link reopened by the balance recheck blocks another link before it is built", async t => {
+  const f = await registryFixture(t), first = randomUUID(), second = randomUUID(), state = f.chain.state;
+  let nonce = 1n, canonical = `0x${"11".repeat(32)}`;
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => record.requestId === first && nonce === 2n
+    ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash: canonical }
+    : undefined;
+  await f.service.send("link_agent", { request_id: first, approval: f.approval });
+  nonce = 2n;
+  assert.equal((await f.service.operation(first)).status, "confirmed");
+
+  // The early guard sees the settled request. The reorg happens before the balance snapshot.
+  f.chain.verifyRegistry = async () => { nonce = 0n; canonical = `0x${"33".repeat(32)}`; };
+  const build = f.chain.build;
+  let builds = 0;
+  f.chain.build = (...params) => { builds++; return build(...params); };
+  await assert.rejects(
+    f.service.send("link_agent", { request_id: second, approval: { ...f.approval, parent_nonce: "1" } }),
+    { code: "operation_pending", message: new RegExp(`Registry request ${first} still holds a nonce`) },
+  );
+  assert.equal(builds, 0);
+  assert.equal(f.submissions.length, 1);
+  assert.equal((await f.service.operation(first)).status, "submission_unknown");
+  assert.equal((await f.service.operation(second)).status, "approval_required");
+});

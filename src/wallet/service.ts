@@ -440,6 +440,7 @@ export class WalletService {
         const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state);
         const previous = mainNonceHolder(journal, state);
         if (previous) throw mainNoncePending(previous, "retry this request");
+        if (isRegistryIntent(intent)) assertNoPendingRegistry(journal);
         assertDeploysOnce(state.deployed, journal);
         const used = journal.used();
         // First policy evaluation precedes building; violations may build an unsigned review candidate.
@@ -475,6 +476,7 @@ export class WalletService {
         const freshBalances = await this.spendingBalances(journal, this.balanceTokens(limits), fresh);
         const reopened = mainNonceHolder(journal, fresh);
         if (reopened) throw mainNoncePending(reopened, "retry this request");
+        if (isRegistryIntent(intent)) assertNoPendingRegistry(journal);
         assertDeploysOnce(fresh.deployed, journal);
         assertSpendPolicyLive(limits, r);
         const finalViolations = policyViolations(limits, { ...this.registryPolicy(intent), token: intent.token, tokenOut: intent.tokenOut, amount: intent.amount, to: intent.to, swap: kind === "swap", slippage: intent.slippageBps, spend: validated.spend, used: journal.used(), balances: freshBalances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
