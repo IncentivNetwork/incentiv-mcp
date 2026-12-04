@@ -249,6 +249,14 @@ history and consumed spend. The journal records an approved manifest before the
 envelope activates it; interrupted updates remain retryable. Unsigned approvals
 are cancelled and policy is disabled until reviewed again.
 
+Under journal pressure, the wallet compacts final main-lane operations into
+authenticated summaries with their request IDs, hashes, and daily spend. Records
+from older releases without a receipt block are eligible once outside the 24-hour
+spend window. Compacted request IDs remain bound and status can still be looked up
+by operation hash. New operations pause at 12 MiB so pending settlement and
+recovery can write within the 16 MiB journal limit. Older builds cannot open
+journals or backups with compacted main-lane history.
+
 `wallet doctor` checks the network and the bundler without reading credentials
 or wallet storage.
 

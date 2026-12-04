@@ -1847,3 +1847,47 @@ test("a bundler's HTTP 400 keeps its RPC error's reason", async t => {
   await assert.rejects(bundlerRpc(ctx, "eth_estimateUserOperationGas", []), e => !(e instanceof BundlerUnavailableError) && /Bundler HTTP 400/.test(e.message));
   t.mock.restoreAll();
 });
+
+test("a compacted link keeps counting against its Portal approval's attempt cap", async t => {
+  const f = await registryFixture(t), first = randomUUID();
+  assert.equal((await f.service.send("link_agent", { request_id: first, approval: f.approval })).status, "submitted");
+  f.setReceipt({ success: true, actualGasCost: 200n, transactionHash: `0x${"11".repeat(32)}` });
+  assert.equal((await f.service.operation(first)).status, "confirmed");
+  const approvalHash = await f.store.session(async s => {
+    const journal = await Journal.open(s), [record] = journal.data.records;
+    record.settlementFinal = true; record.operation.padding = "0".repeat(9 * 1024 * 1024);
+    journal.data.sequence++; await journal.save();
+    return digest(record.intent.registryApproval);
+  });
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    await journal.save();
+    assert.equal(journal.data.records.length, 0);
+    const [archived] = journal.data.mainArchive;
+    assert.equal(archived.registryApprovalHash, approvalHash);
+    // Seven more archived attempts under the same approval make eight, the cap.
+    for (let i = 0; i < 7; i++) journal.data.mainArchive.push({ ...archived, requestId: randomUUID() });
+    journal.data.sequence++; await journal.save();
+  });
+  assert.equal((await f.service.operation(first)).archived, true);
+  await assert.rejects(f.service.send("link_agent", { request_id: randomUUID(), approval: f.approval }),
+    error => error.code === "policy_denied" && /tried too many times/.test(error.message));
+  assert.equal(f.submissions.length, 1);
+});
+
+test("a new registry request is not journaled once the journal is nearly full", async t => {
+  const f = await registryFixture(t), first = randomUUID(), next = randomUUID();
+  assert.equal((await f.service.send("link_agent", { request_id: first, approval: f.approval })).status, "submitted");
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    journal.data.records[0].operation.padding = "0".repeat(13 * 1024 * 1024);
+    journal.data.sequence++; await journal.save();
+  });
+  // Settled but not yet final, so compaction cannot free its room.
+  f.setReceipt({ success: true, actualGasCost: 200n, transactionHash: `0x${"11".repeat(32)}` });
+  assert.equal((await f.service.operation(first)).status, "confirmed");
+  await assert.rejects(f.service.send("link_agent", { request_id: next, approval: f.approval }), error => error.code === "policy_denied" && /nearly full/.test(error.message));
+  await assert.rejects(f.service.operation(next), { code: "operation_not_found" });
+  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).data.records.map(r => r.requestId), [first]));
+  assert.equal(f.submissions.length, 1);
+});
