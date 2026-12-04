@@ -85,6 +85,37 @@ test("changing policy requires reviewing the same request under the new limits b
   assert.equal(signatures, 1);
 });
 
+test("a new daily limit violation under the same policy needs review before signing", async t => {
+  const f = await fixture(t), id = randomUUID();
+  const transfer = { ...args(id), amount: "0.00000000000002" };
+  assert.deepEqual((await f.service.send("transfer", transfer)).reasons, ["per_transaction_limit"]);
+  const review = (await f.service.review(id, { forApproval: true })).records[0];
+  await f.service.approve(id, password, digest(review));
+
+  // Other settled spending can consume the daily allowance between review and signing.
+  const used = Journal.prototype.used;
+  let spent = false, signatures = 0;
+  const simulate = f.chain.simulate.bind(f.chain), sign = f.service.signRaw.bind(f.service);
+  t.mock.method(Journal.prototype, "used", function (...params) {
+    return spent ? { ...used.apply(this, params), native: limits.tokens.native.daily } : used.apply(this, params);
+  });
+  f.chain.simulate = async (...params) => { await simulate(...params); spent = true; };
+  f.service.signRaw = (...params) => { signatures++; return sign(...params); };
+  const retry = await f.service.send("transfer", transfer);
+  assert.equal(retry.status, "approval_required");
+  assert.deepEqual(new Set(retry.reasons), new Set(["per_transaction_limit", "daily_limit"]));
+  assert.equal(signatures, 0);
+  assert.equal(f.submissions.length, 0);
+  const refreshed = (await f.service.review(id, { forApproval: true })).records[0];
+  assert.equal(refreshed.reviewPolicyDigest, review.reviewPolicyDigest);
+  assert.equal(refreshed.userOpHash, review.userOpHash);
+  assert.equal(refreshed.approval, undefined);
+
+  await f.service.approve(id, password, digest(refreshed));
+  assert.equal((await f.service.send("transfer", transfer)).status, "submitted");
+  assert.equal(signatures, 1);
+});
+
 test("disable prevents new signatures and exact rebroadcast while allowing read-only reconciliation", async t => {
   const f = await fixture(t), id = randomUUID();
   await f.service.send("transfer", args(id)); await f.store.disable();

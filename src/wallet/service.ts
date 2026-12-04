@@ -98,7 +98,7 @@ export class WalletService {
       // Other signed bytes the policy refuses may pass once it changes, so their refusal offers a retry beside the replacement.
       const resolve = `review a same-nonce replacement with wallet operation resolve ${r.requestId} --replace in your local terminal`;
       const replace = r.approval && !approved && !r.approval.liveTest ? `. A signed request cannot be approved again, so ${resolve}` : "";
-      if (violations.includes("exposure_limit") || (violations.length && (!approved || r.approval?.liveTest))) throw new WalletError("policy_denied", `Current policy does not permit this signed operation; reservation preserved${replace || `. Retry once the policy permits it, or ${resolve}`}`);
+      if (violations.length && (!approved || hasUnapprovedViolations(r, violations))) throw new WalletError("policy_denied", `Current policy does not permit this signed operation; reservation preserved${replace || `. Retry once the policy permits it, or ${resolve}`}`);
       if (r.approval && !approved) throw new WalletError("approval_required", `Exact-operation approval expired or policy changed; reservation preserved${replace}`);
     };
     permitted();
@@ -453,9 +453,7 @@ export class WalletService {
         r.reservation = validated.spend;
         await this.chain.simulate(validated);
         assertSpendPolicyLive(limits, r);
-        // Exposure must be addressed by configuring limits or reducing wallet funding.
-        if (violations.includes("exposure_limit")) delete r.approval;
-        if (violations.length && (!r.approval || r.approval.liveTest)) {
+        if (hasUnapprovedViolations(r, violations)) {
           delete r.approval;
           r.reasons = violations; return await review(r);
         }
@@ -472,7 +470,7 @@ export class WalletService {
         assertDeploysOnce(fresh.deployed, journal);
         assertSpendPolicyLive(limits, r);
         const finalViolations = policyViolations(limits, { ...this.registryPolicy(intent), token: intent.token, tokenOut: intent.tokenOut, amount: intent.amount, to: intent.to, swap: kind === "swap", slippage: intent.slippageBps, spend: validated.spend, used: journal.used(), balances: freshBalances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
-        if (finalViolations.includes("exposure_limit") || (finalViolations.length && (!r.approval || r.approval.liveTest))) {
+        if (hasUnapprovedViolations(r, finalViolations)) {
           r.reasons = finalViolations; delete r.approval; return await review(r);
         }
         if (!covers(freshBalances, journal, validated.spend, r)) throw new WalletError("policy_denied", "Balance changed before signing");
@@ -1521,6 +1519,11 @@ export function assertNeedsApproval(r: OperationRecord) {
   if (r.status === "approval_required" && !r.reasons?.length) throw new WalletError("validation_failed", r.lastError === "policy_expired"
     ? `This request was set aside when the wallet policy expired, so it has nothing to approve until a retry reviews it again. Renew the policy with incentiv-mcp setup if it is still expired, then retry with the same request ID${r.intent.kind === "link_agent" ? " while the Portal approval is still valid" : ""}`
     : "This request does not need terminal approval; retry it with the same request ID");
+}
+
+/** Terminal approval covers only the displayed exceptions. Exposure cannot be approved per operation. */
+function hasUnapprovedViolations(record: OperationRecord, violations: string[]) {
+  return violations.some(reason => reason === "exposure_limit" || !record.approval || record.approval.liveTest || !record.reasons?.includes(reason));
 }
 
 function assertApprovalReview(record: OperationRecord, policyDigest: Hex) {
