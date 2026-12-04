@@ -16,7 +16,7 @@ import { Journal, digest, intentSchema } from "../src/wallet/journal.ts";
 import { limitsSchema, policyViolations, x402Violations } from "../src/wallet/policy.ts";
 import { checkHeaders, checkResourceUrl, isPublicAddress } from "../src/x402/http.ts";
 import { NOT_SENT } from "../src/x402/http.ts";
-import { parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, selectRequirements, x402Config, X402_NETWORK, X402_SCHEME } from "../src/x402/protocol.ts";
+import { parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, sizeRequirements, x402Config, X402_NETWORK, X402_SCHEME } from "../src/x402/protocol.ts";
 import { facilitatorUrl } from "../src/x402/discovery.ts";
 import { usdcAmount, x402Request } from "../src/x402/request.ts";
 import { registerX402Tools } from "../src/x402/tools.ts";
@@ -550,7 +550,7 @@ test("cancelling during x402 signing leaves only the retryable POST challenge", 
 test("the paid request budget includes the full request target", async () => {
   const required = { x402Version: 2, accepts: [requirements] };
   const request = { url: URL_ + "?value=" + "x".repeat(15 * 1024), headers: {} };
-  assert.throws(() => selectRequirements(required, MAINNET, undefined, false, request), { code: "x402_invalid_response" });
+  assert.throws(() => sizeRequirements(required, MAINNET, false, request), { code: "x402_invalid_response" });
 });
 
 test("quote sizing serializes the shared resource once and matches UTF-8 base64 at the header boundary", () => {
@@ -568,11 +568,11 @@ test("quote sizing serializes the shared resource once and matches UTF-8 base64 
   const shared = { url: URL_, get description() { resourceReads++; return resource.description; } };
   const alternate = { ...requirements, payTo: recipient };
   const required = { x402Version: 2, resource: shared, accepts: [requirements, alternate] };
-  assert.equal(selectRequirements(required, MAINNET, option => option === alternate, false, request), alternate);
+  assert.ok(sizeRequirements(required, MAINNET, false, request).every(option => option.estimatedFit));
   assert.equal(resourceReads, 1);
   request.headers["x-edge"] += "x";
   assert.equal(paymentHeadersFit(request, headerBytes), false);
-  assert.throws(() => selectRequirements(required, MAINNET, undefined, false, request), { code: "x402_invalid_response" });
+  assert.ok(sizeRequirements(required, MAINNET, false, request).every(option => !option.estimatedFit));
 });
 
 test("x402 quotes and payments reject oversized terms and still select a fitting offer", async t => {
@@ -596,6 +596,38 @@ test("x402 quotes and payments reject oversized terms and still select a fitting
   await f.service.payX402(purchase);
   assert.equal(f.seen.payments.length, 1);
   assert.equal(f.seen.payments[0].accepted.amount, requirements.amount);
+});
+
+test("purchase checks offers inside the quote reserve before paying a higher price", async t => {
+  const cheap = { ...requirements, amount: "10000", extra: { ...requirements.extra, data: "x".repeat(5_700) } };
+  const resource = { url: URL_, description: "Weather" };
+  const headers = { "x-pad-a": "x".repeat(1800), "x-pad-b": "x".repeat(1800) };
+  const request = { url: URL_, headers };
+  for (const accepts of [[requirements, cheap], [cheap], [cheap, requirements]]) {
+    const f = await x402Fixture(t);
+    const mock = f.service.http;
+    const fallback = accepts[0] === cheap && accepts.length === 2;
+    const offered = fallback ? [{ ...cheap, extra: { ...cheap.extra, data: "x".repeat(7_400) } }, requirements] : accepts;
+    f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+      status: 402, headers: {}, body: Buffer.from(JSON.stringify({ x402Version: 2, resource, accepts: offered })), truncated: false,
+    });
+    const sizing = sizeRequirements({ resource, accepts: offered }, MAINNET, false, request);
+    assert.equal(sizing[0].estimatedFit, false);
+    const quote = await f.service.x402Requirements(request);
+    assert.equal(quote.payable, true);
+    assert.equal(quote.exact_size_checked_at_purchase, true);
+    assert.match(quote.next_action, /exact header size at purchase/);
+    assert.equal(quote.price.amount_atomic, accepts.length === 1 ? cheap.amount : requirements.amount);
+    const built = [], signed = [];
+    const build = f.chain.build, sign = f.service.signRaw.bind(f.service);
+    f.chain.build = (...args) => { built.push(args[1].amount); return build(...args); };
+    f.service.signRaw = (...args) => { signed.push(args[1]); return sign(...args); };
+    const result = await f.service.payX402({ ...request, max_amount: "0.05", request_id: randomUUID() });
+    assert.equal(result.status, "submitted");
+    assert.deepEqual(built, fallback ? [cheap.amount, requirements.amount] : [cheap.amount]);
+    assert.equal(signed.length, 1);
+    assert.equal(f.seen.payments[0].accepted.amount, fallback ? requirements.amount : cheap.amount);
+  }
 });
 
 test("the exact signed header budget is enforced before signing", async t => {
@@ -622,12 +654,12 @@ test("the exact signed header budget is enforced before signing", async t => {
     return prepared;
   };
   assert.equal((await f.service.x402Requirements(purchase)).payable, true);
-  await assert.rejects(f.service.payX402(purchase), /prepared payment is too large to send.*new request ID/);
+  await assert.rejects(f.service.payX402(purchase), /too large to send.*same request ID/);
   assert.equal(signed, false);
   assert.equal(f.seen.payments.length, 0);
-  const [record] = await f.records();
-  assert.equal(record.status, "failed");
-  assert.equal(record.lastError, "x402_invalid_response");
+  assert.deepEqual(await f.records(), []);
+  f.chain.build = build;
+  assert.equal((await f.service.payX402(purchase)).status, "submitted");
 });
 
 test("a paid binary response over 64 KiB includes the payload on first delivery and on redelivery", async t => {

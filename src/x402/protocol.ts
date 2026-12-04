@@ -75,11 +75,8 @@ export function usableRequirements(accepts: unknown[], { usdc, entryPoint }: Pic
   return usable.sort((a, b) => BigInt(a.amount) < BigInt(b.amount) ? -1 : BigInt(a.amount) > BigInt(b.amount) ? 1 : 0);
 }
 
-/**
- * A payable live option, or a reason why the requested payment is unsupported: the cheapest one `allowed` accepts,
- * such as one local policy lets this wallet pay, or else the cheapest, so a refusal can name its reasons.
- */
-export function selectRequirements(required: PaymentRequired, cfg: Config, allowed: (option: PaymentRequirements) => boolean = () => true, showOfferedLabels = false, request?: Pick<X402Request, "url" | "headers">): PaymentRequirements {
+/** Compatible offers whose terms fit on their own, with the quote estimate for the operation. */
+export function sizeRequirements(required: PaymentRequired, cfg: Config, showOfferedLabels = false, request?: Pick<X402Request, "url" | "headers">) {
   const supported = usableRequirements(required.accepts, x402Config(cfg));
   if (!supported.length) {
     const short = required.accepts.find(r => r && r.scheme === X402_SCHEME && r.network === X402_NETWORK && Number.isInteger(r.maxTimeoutSeconds) && r.maxTimeoutSeconds < X402_MIN_TIMEOUT_SECONDS);
@@ -93,15 +90,15 @@ export function selectRequirements(required: PaymentRequired, cfg: Config, allow
   // with each offer's own serialized length. The exact signed-operation template is checked before signing.
   const envelope = { ...paymentPayload(supported[0], required.resource, {}, ZERO_HASH, ZERO_HASH, 9_999_999_999), accepted: null };
   const sharedBytes = Buffer.byteLength(JSON.stringify(envelope)) - 4;
-  const available = paymentHeaderBudget(request) - PAYMENT_OPERATION_HEADER_ROOM;
-  let cheapest: PaymentRequirements | undefined;
-  for (const option of supported) {
+  const available = paymentHeaderBudget(request);
+  const sized = supported.flatMap(option => {
     const jsonBytes = sharedBytes + Buffer.byteLength(JSON.stringify(option));
-    if (4 * Math.ceil(jsonBytes / 3) > available) continue;
-    cheapest ??= option;
-    if (allowed(option)) return option;
-  }
-  if (cheapest) return cheapest;
+    const headerBytes = 4 * Math.ceil(jsonBytes / 3);
+    return headerBytes <= available
+      ? [{ option, estimatedFit: headerBytes + PAYMENT_OPERATION_HEADER_ROOM <= available }]
+      : [];
+  });
+  if (sized.length) return sized;
   throw new WalletError("x402_invalid_response", "The payment terms and request headers are too large to send");
 }
 
