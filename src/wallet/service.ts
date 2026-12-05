@@ -908,7 +908,7 @@ export class WalletService {
       const key = paymentNonceKey(paymentId, validUntil);
       const [laneNonce, x402] = await Promise.all([this.chain.laneNonce(s.envelope, key, state.block), this.x402Loader()]);
       // Built like a transfer, so the USDC gas fee follows the pinned paymaster's fee schedule (the reference
-      // client in @incentiv/x402 0.1.1 prices it from a CENT quote instead). It then has to pass that package's
+      // client in @incentiv/x402 0.2.0 prices it from a CENT quote instead). It then has to pass that package's
       // own check of the SPEC 4.3 shape, and this wallet's validator.
       const prepared = await this.chain.build(s.envelope, intent, { ...state, nonce: laneNonce }).catch((error: unknown) => {
         if (error instanceof WalletError || isTransportFailure(error) || error instanceof BundlerUnavailableError) throw error;
