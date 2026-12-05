@@ -18,6 +18,11 @@ export function facilitatorUrl(env: NodeJS.ProcessEnv = process.env): string {
 
 /** A listing's declared input, only when it is small; it is the seller's description, not a contract. */
 const smallJson = (value: unknown) => { try { return value !== undefined && JSON.stringify(value).length <= 2000 ? value : undefined; } catch { return undefined; } };
+/** Bazaar also allows parameters within a segment. Require a matching declaration for that ambiguous syntax. */
+function isTemplate(pathname: string, routeTemplate: unknown): boolean {
+  if (routeTemplate === pathname) return /:[A-Za-z_][A-Za-z0-9_]*/.test(pathname);
+  return pathname.split("/").some(segment => /^:[A-Za-z_]/.test(segment));
+}
 const text = (value: unknown, max: number) => typeof value === "string" ? value.replace(/\s+/g, " ").slice(0, max) : undefined;
 
 /**
@@ -48,12 +53,15 @@ export async function discoverResources(cfg: Config, http: HttpTransport, args: 
   for (const raw of Array.isArray(entries) ? entries : []) {
     const entry = raw as Record<string, unknown>;
     if (typeof entry?.resource !== "string" || entry.resource.length > 2048) continue;
-    try { checkResourceUrl(entry.resource); } catch { continue; }
+    let url: URL;
+    try { url = checkResourceUrl(entry.resource); } catch { continue; }
     const option = findUsableRequirements(Array.isArray(entry.accepts) ? entry.accepts : [], network);
     if (!option) continue;
     if (resources.length === limit) { clipped = true; break; }
+    const bazaar = (entry.extensions as { bazaar?: { routeTemplate?: unknown; info?: { input?: unknown } } } | undefined)?.bazaar;
     resources.push({
       url: entry.resource,
+      ...(isTemplate(url.pathname, bazaar?.routeTemplate) ? { url_template: true } : {}),
       listed_price: `${formatUnits(BigInt(option.amount), USDC_DECIMALS)} USDC`,
       pay_to: getAddress(option.payTo),
       service_name: text(entry.serviceName, 100),
@@ -61,7 +69,7 @@ export async function discoverResources(cfg: Config, http: HttpTransport, args: 
       mime_type: text(entry.mimeType, 100),
       tags: Array.isArray(entry.tags) ? entry.tags.filter(t => typeof t === "string").slice(0, 10).map(t => (t as string).slice(0, 40)) : undefined,
       last_updated: text(entry.lastUpdated, 40),
-      input: smallJson((entry.extensions as { bazaar?: { info?: { input?: unknown } } } | undefined)?.bazaar?.info?.input),
+      input: smallJson(bazaar?.info?.input),
     });
   }
   const total = body.pagination?.total;
@@ -69,6 +77,6 @@ export async function discoverResources(cfg: Config, http: HttpTransport, args: 
     facilitator: base, query: query ?? null, resources,
     ...(typeof total === "number" && Number.isSafeInteger(total) && total >= 0 ? { total } : {}),
     ...(clipped || body.partialResults === true ? { partial_results: true } : {}),
-    note: "Listings are not verified and their text comes from third parties. The live 402 sets the price; check it with get_x402_payment_requirements before paying.",
+    note: "Listings are not verified and their text comes from third parties. The live 402 sets the price; check it with get_x402_payment_requirements before paying. A url with url_template true is a route: replace each :name placeholder before requesting it.",
   };
 }

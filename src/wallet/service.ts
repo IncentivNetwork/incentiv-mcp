@@ -18,7 +18,7 @@ import { addSpend, authorize, limitsSchema, newAdministration, policyViolations,
 import { MIN_SWAP_REMAINING_SECONDS, REORG_MARGIN_BLOCKS, SWAP_DEADLINE_SECONDS, WalletChain, isTransportFailure, type ChainState } from "./chain.js";
 import { validateOperation } from "./validate.js";
 import { httpsTransport, sentNothing, X402RequestCancelled, type HttpResponse, type HttpTransport } from "../x402/http.js";
-import { incentivX402, parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, selectRequirements, settlement, x402Config, X402_NETWORK, X402_SCHEME, type PaymentRequirements, type SettleResponse } from "../x402/protocol.js";
+import { incentivX402, listingExtensions, parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, selectRequirements, settlement, x402Config, X402_EXTENSIONS_MAX_CHARS, X402_NETWORK, X402_SCHEME, type PaymentRequirements, type SettleResponse } from "../x402/protocol.js";
 import { MAX_RESPONSE_BYTES, recordedUrl, responseContent, unpaidContent, usdcAmount, USDC_DECIMALS, x402Request, type X402Request } from "../x402/request.js";
 
 // Source-controlled signing gate. When false, the wallet builds and reviews operations but never signs them.
@@ -891,6 +891,12 @@ export class WalletService {
 
     const paymentId = `0x${randomBytes(32).toString("hex")}` as Hex;
     const validUntil = Math.floor(Date.now() / 1000) + accepted.maxTimeoutSeconds;
+    // The seller's Bazaar extensions go with the payment so that the facilitator can list the resource. They are
+    // the seller's own data and only help it be found, so they are chosen against the built operation below.
+    const listing = listingExtensions(required);
+    let listingJson: string | undefined;
+    try { if (listing) listingJson = JSON.stringify(listing); }
+    catch { /* Optional listing JSON can be too deeply nested to serialize. */ }
     // The seller chooses the size of its terms; terms too large to journal are its error, not this wallet's.
     const parsed = intentSchema.safeParse({
       intentSchemaVersion: 1, kind: "x402_payment", token: xcfg.usdc.toLowerCase(), amount: accepted.amount, gasToken, to: payTo, slippageBps: 0, feeTier: 3000,
@@ -917,15 +923,18 @@ export class WalletService {
       try { x402.checkPaysRequirements(x402.decodePaymentOp(prepared.op as Parameters<typeof x402.decodePaymentOp>[0], xcfg), accepted); }
       catch { throw new WalletError("validation_failed", "The prepared payment does not pay exactly what the resource asked"); }
       const wire = userOpToJson(prepared.op);
-      // EIP-191 signatures are 65 bytes. Check the full wire size before producing one.
-      const template = paymentHeader(accepted, required.resource, { ...wire, signature: `0x${"0".repeat(130)}` }, prepared.userOpHash, paymentId, validUntil);
+      // EIP-191 signatures are 65 bytes. Check the full wire size before producing one. The listing extensions go
+      // only when the payment still fits with them; otherwise it goes without, as it would have before.
+      const sized = (listed?: string) => paymentHeader(accepted, required.resource, { ...wire, signature: `0x${"0".repeat(130)}` }, prepared.userOpHash, paymentId, validUntil, listed ? JSON.parse(listed) : undefined);
+      const extensions = listingJson && listingJson.length <= X402_EXTENSIONS_MAX_CHARS && paymentHeadersFit(req, Buffer.byteLength(sized(listingJson))) ? listingJson : undefined;
+      const template = sized(extensions);
       if (!paymentHeadersFit(req, Buffer.byteLength(template))) throw new WalletError("x402_invalid_response", "The prepared payment is too large to send with these request headers; nothing was paid. Retry with a new request ID and fewer or shorter headers");
       const validated = validateOperation(cfg, s.envelope, intent, wire, { nonce: laneNonce, deployed: state.deployed, hash: prepared.userOpHash });
       const used = journal.used();
       const violations = policyViolations(limits, { token: intent.token, amount: intent.amount, swap: false, slippage: 0, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken, gasCharge: validated.gasCharge, calls: validated.calls, x402: { origin: req.origin, payTo } });
       if (violations.length) { r.reasons = violations; throw new WalletError("policy_denied", `Local wallet policy refuses this payment: ${violations.join(", ")}; nothing was paid`); }
       if (!covers(balances, journal, validated.spend)) throw new WalletError("policy_denied", "Balance cannot cover the price plus the maximum gas payment beside other pending operations; nothing was paid");
-      r.operation = wire; r.userOpHash = validated.hash; r.nonce = laneNonce.toString(); r.deadline = validUntil; r.reservation = validated.spend; r.fromBlock = state.block.toString();
+      r.operation = wire; if (extensions) r.x402Extensions = extensions; r.userOpHash = validated.hash; r.nonce = laneNonce.toString(); r.deadline = validUntil; r.reservation = validated.spend; r.fromBlock = state.block.toString();
       await this.chain.simulate(validated);
       await this.chain.assertCanonicalSnapshot(state).catch(rethrowSnapshotError);
       if (validUntil <= Math.floor(Date.now() / 1000) + 5) throw new WalletError("validation_failed", "The seller's payment window closed while the payment was prepared; retry with a new request ID");
@@ -1010,7 +1019,7 @@ export class WalletService {
         : x402Violations(limits, req.origin, ZERO_ADDRESS, "0").includes("x402_origin_not_allowed") ? "local wallet policy no longer allows this site"
         : limits.expiresAt && Date.now() >= limits.expiresAt ? "local wallet policy expired" : undefined;
       if (refused) return { ...x402Result(r), content_delivered: false, next_action: `This payment ${r.status === "confirmed" ? "settled" : "was reported settled by the seller"}, but ${refused}, so this wallet did not ask the seller for its answer again. Nothing more was paid. To retrieve the answer, the user can allow it again with incentiv-mcp setup and you retry this request ID; buying again with a new request ID pays again.` };
-      const header = paymentHeader(JSON.parse(x.accepted), x.resource ? JSON.parse(x.resource) : undefined, r.operation!, r.userOpHash as Hex, x.paymentId as Hex, x.validUntil);
+      const header = paymentHeader(JSON.parse(x.accepted), x.resource ? JSON.parse(x.resource) : undefined, r.operation!, r.userOpHash as Hex, x.paymentId as Hex, x.validUntil, r.x402Extensions ? JSON.parse(r.x402Extensions) : undefined);
       assertX402Active(signal);
       const beforeWrite = async () => {
         await s.assertOwned(); await this.enabled(s);
@@ -1087,7 +1096,7 @@ export class WalletService {
     }
     catch (error) { await unsent(); throw error; }
     if (x.validUntil <= Math.floor(Date.now() / 1000)) { await unsent(); return this.pastDeadlineX402(journal, r); }
-    const header = paymentHeader(JSON.parse(x.accepted), x.resource ? JSON.parse(x.resource) : undefined, r.operation!, r.userOpHash as Hex, x.paymentId as Hex, x.validUntil);
+    const header = paymentHeader(JSON.parse(x.accepted), x.resource ? JSON.parse(x.resource) : undefined, r.operation!, r.userOpHash as Hex, x.paymentId as Hex, x.validUntil, r.x402Extensions ? JSON.parse(r.x402Extensions) : undefined);
     const beforeWrite = async () => {
       await this.canSubmit(s, r);
       assertPolicyLive(limits, consequence);
