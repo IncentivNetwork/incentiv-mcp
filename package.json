@@ -35,11 +35,11 @@
     "incentiv-mcp": "dist/index.js"
   },
   "dependencies": {
-    "@incentiv/x402": "0.1.1",
+    "@incentiv/x402": "0.2.0",
     "@modelcontextprotocol/sdk": "1.32.1",
     "@napi-rs/keyring": "2.1.0",
     "@x402/core": "2.32.0",
-    "viem": "2.58.4",
+    "viem": "2.58.10",
     "zod": "4.6.7"
   },
   "devDependencies": {
