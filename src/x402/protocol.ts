@@ -16,6 +16,26 @@ export const X402_MAX_TIMEOUT_SECONDS = 300;
 /** A shorter payment window could close while the payment is built, simulated and sent, after it was journaled. */
 export const X402_MIN_TIMEOUT_SECONDS = 30;
 export const DEFAULT_FACILITATOR_URL = "https://x402.incentiv.io";
+/** The most UTF-16 code units of listing extensions a payment repeats and journals; the seller caps its whole 402 header at 8 KiB. */
+export const X402_EXTENSIONS_MAX_CHARS = 8192;
+
+/** A 402's extensions as a payment repeats them. */
+export type PaymentExtensions = Record<string, unknown>;
+
+/**
+ * The Bazaar extensions of a 402, which a payment repeats so that the facilitator can list or rank the resource in
+ * its catalog (`@incentiv/x402` SPEC 5.1): the seller's `bazaar` declaration and, with it, its signed
+ * `incentiv-listing` proof. They are repeated exactly as given, since the seller compares the copy with what it
+ * advertised. Other extensions are left out: one can ask the client to act (sign in, identify the payment), and a
+ * copy the seller did not expect fails its check. Without `bazaar` there is nothing to list, so nothing is repeated.
+ */
+export function listingExtensions(required: Pick<PaymentRequired, "extensions">): PaymentExtensions | undefined {
+  const all = required.extensions;
+  const object = (value: unknown) => !!value && typeof value === "object" && !Array.isArray(value);
+  if (!object(all) || !Object.hasOwn(all!, "bazaar") || !object(all!.bazaar)) return;
+  const proof = Object.hasOwn(all!, "incentiv-listing") ? all!["incentiv-listing"] : undefined;
+  return { bazaar: all!.bazaar, ...(object(proof) ? { "incentiv-listing": proof } : {}) };
+}
 
 /** The `@incentiv/x402` contract set for this network, built from the verified local configuration. */
 export function x402Config(cfg: Config) {
@@ -121,13 +141,22 @@ function paymentHeaderBudget(request: Pick<X402Request, "url" | "headers"> | und
   return PAYMENT_HEADERS_MAX_BYTES - targetBytes - bytes - Buffer.byteLength("payment-signature: \r\n");
 }
 
-function paymentPayload(accepted: PaymentRequirements, resource: PaymentRequired["resource"] | undefined, userOperation: Record<string, string>, userOpHash: Hex, paymentId: Hex, validUntil: number): PaymentPayload {
-  return { x402Version: 2, ...(resource ? { resource } : {}), accepted, payload: { userOperation, userOpHash, paymentId, validUntil } };
+function paymentPayload(accepted: PaymentRequirements, resource: PaymentRequired["resource"] | undefined, userOperation: Record<string, string>, userOpHash: Hex, paymentId: Hex, validUntil: number, extensions?: PaymentExtensions): PaymentPayload {
+  return { x402Version: 2, ...(resource ? { resource } : {}), accepted, payload: { userOperation, userOpHash, paymentId, validUntil }, ...(extensions ? { extensions } : {}) };
 }
 
-/** The `PAYMENT-SIGNATURE` header for a signed `incentiv-userop` payment (SPEC 4.2). */
-export function paymentHeader(accepted: PaymentRequirements, resource: PaymentRequired["resource"] | undefined, userOperation: Record<string, string>, userOpHash: Hex, paymentId: Hex, validUntil: number): string {
-  return encodePaymentSignatureHeader(paymentPayload(accepted, resource, userOperation, userOpHash, paymentId, validUntil));
+/**
+ * Whether a payment for `accepted` still leaves room for its signed operation when it also repeats `extensions`.
+ * The same room is kept as when an offer is chosen, so repeating them never costs a payment that would fit without.
+ */
+export function paymentExtensionsFit(accepted: PaymentRequirements, resource: PaymentRequired["resource"] | undefined, extensions: PaymentExtensions, request?: Pick<X402Request, "url" | "headers">): boolean {
+  const bytes = Buffer.byteLength(encodePaymentSignatureHeader(paymentPayload(accepted, resource, {}, ZERO_HASH, ZERO_HASH, 9_999_999_999, extensions)));
+  return bytes <= paymentHeaderBudget(request) - PAYMENT_OPERATION_HEADER_ROOM;
+}
+
+/** The `PAYMENT-SIGNATURE` header for a signed `incentiv-userop` payment (SPEC 4.2), with any listing extensions it repeats. */
+export function paymentHeader(accepted: PaymentRequirements, resource: PaymentRequired["resource"] | undefined, userOperation: Record<string, string>, userOpHash: Hex, paymentId: Hex, validUntil: number, extensions?: PaymentExtensions): string {
+  return encodePaymentSignatureHeader(paymentPayload(accepted, resource, userOperation, userOpHash, paymentId, validUntil, extensions));
 }
 
 /** The settlement the seller reports in `PAYMENT-RESPONSE`, or undefined when it sent none or it is unreadable. */

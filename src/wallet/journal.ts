@@ -12,12 +12,13 @@ import type { WalletSession } from "./store.js";
 
 const hash = z.string().regex(/^0x[0-9a-f]{64}$/);
 /**
- * What an x402 payment pays for and how it was signed. `accepted` and `resource` are the seller's JSON, kept
- * exactly so the payment payload repeats them; `request` binds the request UUID to the caller's request.
+ * What an x402 payment pays for and how it was signed. `accepted`, `resource` and `extensions` (the seller's Bazaar
+ * listing extensions) are the seller's JSON, kept exactly so the payment payload repeats them on every send;
+ * `request` binds the request UUID to the caller's request.
  */
 export const x402IntentSchema = z.strictObject({
   url: z.string().max(2048), origin: z.string().max(256), method: z.enum(["GET", "POST"]), request: hash, maxAmount: uint,
-  accepted: z.string().max(8192), resource: z.string().max(8192).optional(),
+  accepted: z.string().max(8192), resource: z.string().max(8192).optional(), extensions: z.string().max(8192).optional(),
   paymentId: hash, validUntil: z.number().int().positive(),
 });
 export const intentSchema = z.strictObject({

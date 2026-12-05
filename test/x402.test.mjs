@@ -16,7 +16,7 @@ import { Journal, digest, intentSchema } from "../src/wallet/journal.ts";
 import { limitsSchema, policyViolations, x402Violations } from "../src/wallet/policy.ts";
 import { checkHeaders, checkResourceUrl, isPublicAddress } from "../src/x402/http.ts";
 import { NOT_SENT } from "../src/x402/http.ts";
-import { parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, selectRequirements, x402Config, X402_NETWORK, X402_SCHEME } from "../src/x402/protocol.ts";
+import { listingExtensions, parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, selectRequirements, x402Config, X402_NETWORK, X402_SCHEME } from "../src/x402/protocol.ts";
 import { facilitatorUrl } from "../src/x402/discovery.ts";
 import { usdcAmount, x402Request } from "../src/x402/request.ts";
 import { registerX402Tools } from "../src/x402/tools.ts";
@@ -121,7 +121,7 @@ function prepare(_chain, o) {
   return { op, userOpHash: computeUserOpHash(op, entryPoint, MAINNET.identity.chainId), gasFee: o.gas === "native" ? 0n : GAS_FEE, calls };
 }
 
-async function x402Fixture(t, { policy = x402Policy, usdcLimits = {} } = {}) {
+async function x402Fixture(t, { policy = x402Policy, usdcLimits = {}, extensions } = {}) {
   const f = await fixture(t);
   const tokens = { ...limits.tokens, [usdc]: { perTransaction: "1000000", daily: "2000000", exposure: "100000000", gasPayment: "100000", ...usdcLimits } };
   await f.store.session(async s => s.savePolicy({ ...s.envelope.policy, limits: limitsSchema.parse({ ...limits, tokens, targets: { [usdc]: ["0xa9059cbb"] }, ...(policy ? { x402: policy } : {}) }) }));
@@ -136,7 +136,7 @@ async function x402Fixture(t, { policy = x402Policy, usdcLimits = {} } = {}) {
   const seen = { unpaid: 0, payments: [], headers: [], fail: 0, refuse: false };
   f.service.http = async req => {
     const header = req.headers?.["payment-signature"];
-    if (!header) { seen.unpaid++; return { status: 402, headers: { "payment-required": encodePaymentRequiredHeader({ x402Version: 2, resource: { url: req.url, description: "Weather", mimeType: "application/json" }, accepts: [requirements] }) }, body: Buffer.from("{}"), truncated: false }; }
+    if (!header) { seen.unpaid++; return { status: 402, headers: { "payment-required": encodePaymentRequiredHeader({ x402Version: 2, resource: { url: req.url, description: "Weather", mimeType: "application/json" }, accepts: [requirements], ...(extensions ? { extensions } : {}) }) }, body: Buffer.from("{}"), truncated: false }; }
     seen.headers.push(header); seen.payments.push(decodePaymentSignatureHeader(header));
     if (seen.fail > 0) { seen.fail--; throw new Error("socket hang up"); }
     if (seen.refuse) return { status: 402, headers: { "payment-required": encodePaymentRequiredHeader({ x402Version: 2, error: "insufficient_funds", resource: { url: req.url }, accepts: [requirements] }) }, body: Buffer.from("{}"), truncated: false };
@@ -3689,4 +3689,110 @@ test("a full journal refuses a POST payment after its unpaid request, keeps its 
     assert.ok(!journal.data.records.some(r => r.requestId === review));
     assert.deepEqual(journal.data.probes.map(p => [p.requestId, p.outcome]), [[purchase.request_id, "payment_required"]]);
   });
+});
+
+test("a payment repeats only the seller's Bazaar listing extensions, journals them and resends them unchanged", async t => {
+  const bazaar = { info: { input: { type: "http", method: "GET" }, output: { example: { tempC: 21 } } }, schema: { type: "object" } };
+  const proof = { info: { expiresAt: 1_900_000_000, signatures: { [`0x${"11".repeat(32)}`]: `0x${"22".repeat(65)}` } } };
+  const signIn = { info: { statement: "Sign in to continue" } };
+  assert.equal(listingExtensions({}), undefined);
+  assert.equal(listingExtensions({ extensions: { "incentiv-listing": proof } }), undefined, "nothing to list without bazaar");
+  assert.equal(listingExtensions({ extensions: { bazaar: [] } }), undefined);
+  assert.deepEqual(listingExtensions({ extensions: { bazaar, "incentiv-listing": proof, "sign-in-with-x": signIn } }), { bazaar, "incentiv-listing": proof });
+  assert.deepEqual(listingExtensions({ extensions: { bazaar, "incentiv-listing": "signed" } }), { bazaar });
+
+  const f = await x402Fixture(t, { extensions: { bazaar, "incentiv-listing": proof, "sign-in-with-x": signIn } }), id = randomUUID();
+  const paid = await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: id });
+  assert.equal(paid.status, "submitted");
+  assert.deepEqual(f.seen.payments[0].extensions, { bazaar, "incentiv-listing": proof });
+  // Like the rest of the seller's raw JSON, the extensions are journaled but never shown to the agent.
+  assert.equal(Object.hasOwn(paid.intent, "extensions"), false);
+  assert.equal(Object.hasOwn((await f.service.operation(id)).intent, "extensions"), false);
+  const [record] = await f.records();
+  assert.deepEqual(JSON.parse(record.intent.x402.extensions), { bazaar, "incentiv-listing": proof });
+  // Once its lane is used, a retry sends the same signed payment, extensions included.
+  const lane = f.chain.laneNonce;
+  f.chain.laneNonce = async (...a) => (await lane(...a)) + 1n;
+  assert.equal((await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: id })).content_delivered, true);
+  assert.equal(f.seen.payments.length, 2);
+  assert.deepEqual(f.seen.payments[1], f.seen.payments[0]);
+
+  // A 402 without Bazaar data is paid exactly as before.
+  const plain = await x402Fixture(t);
+  assert.equal((await plain.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() })).status, "submitted");
+  assert.equal(Object.hasOwn(plain.seen.payments[0], "extensions"), false);
+  assert.equal((await plain.records())[0].intent.x402.extensions, undefined);
+
+  // Listing data too large to journal, or that would crowd out the signed operation, is left out; the payment is not.
+  const large = { bazaar: { ...bazaar, info: { ...bazaar.info, output: { example: { text: "x".repeat(9000) } } } } };
+  const big = await x402Fixture(t, { extensions: large });
+  assert.equal((await big.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() })).status, "submitted");
+  assert.equal(Object.hasOwn(big.seen.payments[0], "extensions"), false);
+  const roomy = { bazaar: { ...bazaar, info: { ...bazaar.info, output: { example: { text: "x".repeat(6000) } } } } };
+  const crowded = await x402Fixture(t, { extensions: roomy });
+  const headers = { "x-api-key": "k".repeat(2000), "x-api-token": "t".repeat(2000) };
+  assert.equal((await crowded.service.payX402({ url: URL_, headers, max_amount: "0.05", request_id: randomUUID() })).status, "submitted");
+  assert.equal(Object.hasOwn(crowded.seen.payments[0], "extensions"), false);
+  const roomier = await x402Fixture(t, { extensions: roomy });
+  assert.equal((await roomier.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() })).status, "submitted");
+  assert.deepEqual(roomier.seen.payments[0].extensions, roomy, "the same data fits beside shorter request headers");
+});
+
+test("a seller on the stock x402 middleware accepts the repeated extensions, and the facilitator's catalog lists its route", async t => {
+  const { once } = await import("node:events");
+  const express = (await import("express")).default;
+  const { x402ResourceServer } = await import("@x402/core/server");
+  const { paymentMiddleware } = await import("@x402/express");
+  const { bazaarResourceServerExtension, declareDiscoveryExtension } = await import("@x402/extensions/bazaar");
+  const { privateKeyToAccount } = await import("viem/accounts");
+  const merchant = privateKeyToAccount(`0x${"42".repeat(32)}`);
+  const catalog = new incentiv.Catalog(undefined, Date.now, () => {});
+  const recorded = [];
+  // The facilitator's settle path with discovery on (SPEC 5.1): an EOA merchant, so no ERC-1271 call is made.
+  const resourceServer = new x402ResourceServer({
+    getSupported: async () => ({ kinds: [{ x402Version: 2, scheme: X402_SCHEME, network: X402_NETWORK }], extensions: ["bazaar", "incentiv-listing"], signers: {} }),
+    verify: async () => ({ isValid: true }),
+    settle: async (payment, quote) => {
+      recorded.push(await catalog.recordVerified(payment, quote, payment.payload.userOperation.sender, { request: async () => "0x" }));
+      return { success: true, transaction: `0x${"ab".repeat(32)}`, network: X402_NETWORK };
+    },
+  });
+  resourceServer.register(X402_NETWORK, new incentiv.IncentivUserOpScheme());
+  resourceServer.registerExtension(bazaarResourceServerExtension);
+  resourceServer.registerExtension(incentiv.createMerchantListingExtension(merchant.address, data => merchant.signTypedData(data), "https://api.example.com"));
+  const app = express();
+  app.use(paymentMiddleware({
+    "GET /forecast/:city": {
+      resource: "https://api.example.com/forecast/kyiv",
+      accepts: [{ scheme: X402_SCHEME, network: X402_NETWORK, payTo: merchant.address, price: "$0.01", maxTimeoutSeconds: 120 }],
+      extensions: { "incentiv-listing": {}, ...declareDiscoveryExtension({ output: { example: { tempC: 21 } } }) },
+    },
+  }, resourceServer));
+  app.get("/forecast/:city", (_req, res) => res.json({ tempC: 21 }));
+  const listener = app.listen(0, "127.0.0.1");
+  await once(listener, "listening");
+  t.after(() => { listener.closeAllConnections(); listener.close(); });
+  const base = `http://127.0.0.1:${listener.address().port}`;
+
+  const f = await x402Fixture(t);
+  f.service.http = async req => {
+    const response = await fetch(base + new URL(req.url).pathname, { method: req.method, headers: req.headers });
+    return { status: response.status, headers: Object.fromEntries(response.headers), body: Buffer.from(await response.arrayBuffer()), truncated: false };
+  };
+  const paid = await f.service.payX402({ url: "https://api.example.com/forecast/kyiv", max_amount: "0.01", request_id: randomUUID() });
+  assert.equal(paid.status, "submitted");
+  assert.equal(paid.settlement.success, true);
+  assert.deepEqual(JSON.parse(paid.content.text), { tempC: 21 });
+  assert.deepEqual(recorded.map(r => r.status), ["success"]);
+  const [listing] = catalog.list({}).items;
+  assert.equal(listing.resource, "https://api.example.com/forecast/:city");
+  assert.equal(listing.accepts[0].payTo, merchant.address);
+});
+
+test("discovery marks listings whose URL is a route template", async () => {
+  const items = [{ resource: "https://api.example.com/forecast/:city", accepts: [requirements] }, { resource: `${URL_}/a:b`, accepts: [requirements] }];
+  const found = await discoverResources(MAINNET, async () => ({ status: 200, headers: {}, body: Buffer.from(JSON.stringify({ items })), truncated: false }), {});
+  assert.equal(found.resources[0].url_template, true);
+  assert.equal(Object.hasOwn(found.resources[1], "url_template"), false);
+  assert.match(found.note, /url_template/);
 });

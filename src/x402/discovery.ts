@@ -18,6 +18,11 @@ export function facilitatorUrl(env: NodeJS.ProcessEnv = process.env): string {
 
 /** A listing's declared input, only when it is small; it is the seller's description, not a contract. */
 const smallJson = (value: unknown) => { try { return value !== undefined && JSON.stringify(value).length <= 2000 ? value : undefined; } catch { return undefined; } };
+/**
+ * Whether a listed URL is a route template, such as `https://api.example.com/forecast/:city`: the catalog lists a
+ * route under the template its seller declared (`@incentiv/x402` SPEC 5.1), not one request's path.
+ */
+const isTemplate = (url: string) => new URL(url).pathname.split("/").some(segment => /^:[A-Za-z_]/.test(segment));
 const text = (value: unknown, max: number) => typeof value === "string" ? value.replace(/\s+/g, " ").slice(0, max) : undefined;
 
 /**
@@ -54,6 +59,7 @@ export async function discoverResources(cfg: Config, http: HttpTransport, args: 
     if (resources.length === limit) { clipped = true; break; }
     resources.push({
       url: entry.resource,
+      ...(isTemplate(entry.resource) ? { url_template: true } : {}),
       listed_price: `${formatUnits(BigInt(option.amount), USDC_DECIMALS)} USDC`,
       pay_to: getAddress(option.payTo),
       service_name: text(entry.serviceName, 100),
@@ -69,6 +75,6 @@ export async function discoverResources(cfg: Config, http: HttpTransport, args: 
     facilitator: base, query: query ?? null, resources,
     ...(typeof total === "number" && Number.isSafeInteger(total) && total >= 0 ? { total } : {}),
     ...(clipped || body.partialResults === true ? { partial_results: true } : {}),
-    note: "Listings are not verified and their text comes from third parties. The live 402 sets the price; check it with get_x402_payment_requirements before paying.",
+    note: "Listings are not verified and their text comes from third parties. The live 402 sets the price; check it with get_x402_payment_requirements before paying. A url with url_template true is a route: replace each :name segment, as its input describes, before requesting it.",
   };
 }
