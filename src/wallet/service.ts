@@ -894,7 +894,9 @@ export class WalletService {
     // The seller's Bazaar extensions go with the payment so that the facilitator can list the resource. They are
     // the seller's own data and only help it be found, so they are chosen against the built operation below.
     const listing = listingExtensions(required);
-    const listingJson = listing && JSON.stringify(listing);
+    let listingJson: string | undefined;
+    try { if (listing) listingJson = JSON.stringify(listing); }
+    catch { /* Optional listing JSON can be too deeply nested to serialize. */ }
     // The seller chooses the size of its terms; terms too large to journal are its error, not this wallet's.
     const parsed = intentSchema.safeParse({
       intentSchemaVersion: 1, kind: "x402_payment", token: xcfg.usdc.toLowerCase(), amount: accepted.amount, gasToken, to: payTo, slippageBps: 0, feeTier: 3000,

@@ -3739,6 +3739,21 @@ test("a payment repeats only the seller's Bazaar listing extensions, journals th
   assert.deepEqual(roomier.seen.payments[0].extensions, roomy, "the same data fits beside shorter request headers");
 });
 
+test("a payment skips listing JSON that cannot be serialized", async t => {
+  const f = await x402Fixture(t);
+  const http = f.service.http;
+  const nested = "[".repeat(12000) + "null" + "]".repeat(12000);
+  const body = Buffer.from(`{"x402Version":2,"resource":{"url":${JSON.stringify(URL_)}},"accepts":${JSON.stringify([requirements])},"extensions":{"bazaar":{"example":${nested}}}}`);
+  f.service.http = async req => req.headers?.["payment-signature"]
+    ? http(req)
+    : { status: 402, headers: {}, body, truncated: false };
+
+  const paid = await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() });
+  assert.equal(paid.status, "submitted");
+  assert.equal(Object.hasOwn(f.seen.payments[0], "extensions"), false);
+  assert.equal((await f.records())[0].x402Extensions, undefined);
+});
+
 test("a seller on the stock x402 middleware accepts the repeated extensions, and the facilitator's catalog lists its route", async t => {
   const { once } = await import("node:events");
   const express = (await import("express")).default;
@@ -3791,9 +3806,13 @@ test("a seller on the stock x402 middleware accepts the repeated extensions, and
 });
 
 test("discovery marks listings whose URL is a route template", async () => {
-  const items = [{ resource: "https://api.example.com/forecast/:city", accepts: [requirements] }, { resource: `${URL_}/a:b`, accepts: [requirements] }];
+  const items = [
+    { resource: "https://api.example.com/forecast/:city", accepts: [requirements] },
+    { resource: `${URL_}/a:b`, accepts: [requirements] },
+    { resource: "https://api.example.com/forecast/city-:name.json", accepts: [requirements], extensions: { bazaar: { routeTemplate: "/forecast/city-:name.json" } } },
+    { resource: "https://api.example.com/forecast/city:kyiv", accepts: [requirements], extensions: { bazaar: { routeTemplate: "/other/city-:name" } } },
+  ];
   const found = await discoverResources(MAINNET, async () => ({ status: 200, headers: {}, body: Buffer.from(JSON.stringify({ items })), truncated: false }), {});
-  assert.equal(found.resources[0].url_template, true);
-  assert.equal(Object.hasOwn(found.resources[1], "url_template"), false);
+  assert.deepEqual(found.resources.map(resource => resource.url_template), [true, undefined, true, undefined]);
   assert.match(found.note, /url_template/);
 });
