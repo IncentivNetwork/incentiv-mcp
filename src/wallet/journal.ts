@@ -12,13 +12,12 @@ import type { WalletSession } from "./store.js";
 
 const hash = z.string().regex(/^0x[0-9a-f]{64}$/);
 /**
- * What an x402 payment pays for and how it was signed. `accepted`, `resource` and `extensions` (the seller's Bazaar
- * listing extensions) are the seller's JSON, kept exactly so the payment payload repeats them on every send;
- * `request` binds the request UUID to the caller's request.
+ * What an x402 payment pays for and how it was signed. `accepted` and `resource` are the seller's JSON, kept
+ * exactly so the payment payload repeats them; `request` binds the request UUID to the caller's request.
  */
 export const x402IntentSchema = z.strictObject({
   url: z.string().max(2048), origin: z.string().max(256), method: z.enum(["GET", "POST"]), request: hash, maxAmount: uint,
-  accepted: z.string().max(8192), resource: z.string().max(8192).optional(), extensions: z.string().max(8192).optional(),
+  accepted: z.string().max(8192), resource: z.string().max(8192).optional(),
   paymentId: hash, validUntil: z.number().int().positive(),
 });
 export const intentSchema = z.strictObject({
@@ -56,6 +55,9 @@ const recordSchema = z.strictObject({
   manifestId: hash.optional(),
   operation: z.record(z.string(), z.string()).optional(), userOpHash: hash.optional(), nonce: uint.optional(),
   deadline: z.number().int().positive().optional(),
+  // x402 only: the seller's Bazaar listing extensions as the signed payment repeats them, kept exactly so every send
+  // carries the same payload. Chosen once the operation is built, so they never cost a payment that fits without them.
+  x402Extensions: z.string().max(8192).optional(),
   reservation: z.record(tokenId, uint), consumed: z.record(tokenId, uint).optional(), consumedAt: z.number().int().optional(),
   reasons: z.array(z.string()).optional(), lastError: z.string().optional(),
   approval: z.strictObject({

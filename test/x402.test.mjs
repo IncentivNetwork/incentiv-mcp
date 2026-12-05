@@ -3706,10 +3706,11 @@ test("a payment repeats only the seller's Bazaar listing extensions, journals th
   assert.equal(paid.status, "submitted");
   assert.deepEqual(f.seen.payments[0].extensions, { bazaar, "incentiv-listing": proof });
   // Like the rest of the seller's raw JSON, the extensions are journaled but never shown to the agent.
-  assert.equal(Object.hasOwn(paid.intent, "extensions"), false);
-  assert.equal(Object.hasOwn((await f.service.operation(id)).intent, "extensions"), false);
+  for (const shown of [paid, await f.service.operation(id)]) assert.doesNotMatch(JSON.stringify(shown), /incentiv-listing|bazaar/);
   const [record] = await f.records();
-  assert.deepEqual(JSON.parse(record.intent.x402.extensions), { bazaar, "incentiv-listing": proof });
+  assert.deepEqual(JSON.parse(record.x402Extensions), { bazaar, "incentiv-listing": proof });
+  // They are delivery data, not part of what the request ID binds.
+  assert.equal(Object.hasOwn(record.intent.x402, "extensions"), false);
   // Once its lane is used, a retry sends the same signed payment, extensions included.
   const lane = f.chain.laneNonce;
   f.chain.laneNonce = async (...a) => (await lane(...a)) + 1n;
@@ -3721,7 +3722,7 @@ test("a payment repeats only the seller's Bazaar listing extensions, journals th
   const plain = await x402Fixture(t);
   assert.equal((await plain.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() })).status, "submitted");
   assert.equal(Object.hasOwn(plain.seen.payments[0], "extensions"), false);
-  assert.equal((await plain.records())[0].intent.x402.extensions, undefined);
+  assert.equal((await plain.records())[0].x402Extensions, undefined);
 
   // Listing data too large to journal, or that would crowd out the signed operation, is left out; the payment is not.
   const large = { bazaar: { ...bazaar, info: { ...bazaar.info, output: { example: { text: "x".repeat(9000) } } } } };

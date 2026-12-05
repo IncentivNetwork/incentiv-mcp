@@ -16,7 +16,7 @@ export const X402_MAX_TIMEOUT_SECONDS = 300;
 /** A shorter payment window could close while the payment is built, simulated and sent, after it was journaled. */
 export const X402_MIN_TIMEOUT_SECONDS = 30;
 export const DEFAULT_FACILITATOR_URL = "https://x402.incentiv.io";
-/** The most UTF-16 code units of listing extensions a payment repeats and journals; the seller caps its whole 402 header at 8 KiB. */
+/** The most UTF-16 code units of listing extensions a payment repeats and journals, as large as `accepted` may be. */
 export const X402_EXTENSIONS_MAX_CHARS = 8192;
 
 /** A 402's extensions as a payment repeats them. */
@@ -143,15 +143,6 @@ function paymentHeaderBudget(request: Pick<X402Request, "url" | "headers"> | und
 
 function paymentPayload(accepted: PaymentRequirements, resource: PaymentRequired["resource"] | undefined, userOperation: Record<string, string>, userOpHash: Hex, paymentId: Hex, validUntil: number, extensions?: PaymentExtensions): PaymentPayload {
   return { x402Version: 2, ...(resource ? { resource } : {}), accepted, payload: { userOperation, userOpHash, paymentId, validUntil }, ...(extensions ? { extensions } : {}) };
-}
-
-/**
- * Whether a payment for `accepted` still leaves room for its signed operation when it also repeats `extensions`.
- * The same room is kept as when an offer is chosen, so repeating them never costs a payment that would fit without.
- */
-export function paymentExtensionsFit(accepted: PaymentRequirements, resource: PaymentRequired["resource"] | undefined, extensions: PaymentExtensions, request?: Pick<X402Request, "url" | "headers">): boolean {
-  const bytes = Buffer.byteLength(encodePaymentSignatureHeader(paymentPayload(accepted, resource, {}, ZERO_HASH, ZERO_HASH, 9_999_999_999, extensions)));
-  return bytes <= paymentHeaderBudget(request) - PAYMENT_OPERATION_HEADER_ROOM;
 }
 
 /** The `PAYMENT-SIGNATURE` header for a signed `incentiv-userop` payment (SPEC 4.2), with any listing extensions it repeats. */
