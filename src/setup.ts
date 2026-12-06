@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { assertBridgeChainNames } from "./bridge.js";
 import { loadConfig } from "./config.js";
 import { Ctx } from "./context.js";
 import { verifyNetwork } from "./network.js";
@@ -143,6 +144,9 @@ export async function setupWallet(service: WalletService, root: string, io: Setu
 
 export async function runSetup(args: string[], profile = "default") {
   if (args.length) throw new WalletError("validation_failed", "Use incentiv-mcp [--wallet-profile NAME] setup without additional arguments");
+  // The server refuses this configuration too; refuse it before any prompt, wallet change or client update.
+  const config = loadConfig();
+  assertBridgeChainNames(config);
   requireTerminal(); checkRuntime();
   const io: SetupIO = { ask: textPrompt, tell: message => console.error(message), secret: secretPrompt, newSecret: confirmedSecret };
   const { ask, tell } = io;
@@ -152,7 +156,7 @@ export async function runSetup(args: string[], profile = "default") {
     if (!clients[value || "1"]) throw new Error();
     return clients[value || "1"];
   });
-  const config = loadConfig(), location = walletProfile(profile);
+  const location = walletProfile(profile);
   if (process.env.INCENTIV_ALLOW_FILE_KEY === "1") throw new WalletError("policy_denied", "Guided setup requires OS credential storage. Remove INCENTIV_ALLOW_FILE_KEY and rerun setup; existing wallets are preserved.");
   tell("Checking network identity and OS credential storage…");
   try { await verifyNetwork(config, undefined, "local"); }

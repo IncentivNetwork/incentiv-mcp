@@ -27,6 +27,7 @@ export function approveCapabilities(store: WalletStore, previous: Config, propos
     if (session.envelope.approvedCapabilityManifestId === proposed.manifest.manifestId) return { ...publicWallet(session.envelope), approval: "already_current" };
     const journal = await Journal.open(session);
     // x402 payments hold their own nonce lanes, and Journal.open accepts them pending under an earlier manifest.
+    // A main-lane request settled before this approval is accepted the same way if a reorg reopens it afterwards.
     const owning = journal.data.records.filter(holdsMainNonce);
     if (owning.length) {
       // A registry request signed under earlier pins cannot be resent before this approval, so only a replacement clears it.

@@ -202,6 +202,7 @@ incentiv-mcp wallet init
 incentiv-mcp wallet capabilities approve [--previous <config.json>]
 incentiv-mcp wallet recover
 incentiv-mcp wallet approve <request-id>
+incentiv-mcp wallet agent-consent revoke
 incentiv-mcp wallet disable
 incentiv-mcp wallet operation resolve <request-id>
 incentiv-mcp wallet operation resolve <request-id> --replace [--native-gas]
@@ -249,6 +250,14 @@ history and consumed spend. The journal records an approved manifest before the
 envelope activates it; interrupted updates remain retryable. Unsigned approvals
 are cancelled and policy is disabled until reviewed again.
 
+Under journal pressure, the wallet compacts final main-lane operations into
+authenticated summaries with their request IDs, hashes, and daily spend. Records
+from older releases without a receipt block are eligible once outside the 24-hour
+spend window. Compacted request IDs remain bound and status can still be looked up
+by operation hash. New operations pause at 12 MiB so pending settlement and
+recovery can write within the 16 MiB journal limit. Older builds cannot open
+journals or backups with compacted main-lane history.
+
 `wallet doctor` checks the network and the bundler without reading credentials
 or wallet storage.
 
@@ -266,10 +275,12 @@ the wallet refuses new approvals, signatures, and relay of original operations.
 Previously transmitted signatures can still settle. Status checks and locally
 reviewed same-nonce cancellation remain available. While an approval is valid,
 retrying the same request ID consumes it. After policy renewal, retry a pending
-unsigned request with the same ID to have it evaluated under the renewed policy.
-The journal
-keeps every signed request for the wallet's lifetime, except archived x402 payments
-you clear. Transfers and swaps are recorded only once they await review or are
+unsigned request with the same ID to have it evaluated under the renewed
+policy. A signed request that was never sent is relayed on retry only if it
+needed no exception approval and the renewed policy permits it; otherwise
+cancel it with a same-nonce replacement. The journal keeps every signed request
+for the wallet's lifetime, except archived x402 payments you clear. Transfers
+and swaps are recorded only once they await review or are
 signed. New review requests are refused while 32 unsigned ones await review or were
 refused after it. A review nobody approves is removed a day after it was first
 recorded (retries do not extend this), one refused after review ten minutes after it
@@ -278,14 +289,38 @@ until a day after it was first recorded or ten minutes after it was cancelled,
 whichever is later. A lapsed request is evaluated afresh on retry. Replacement
 review builds a zero-value self-transfer at the original nonce using the original operation’s gas token,
 or native gas with `--native-gas` when the token balance or paymaster cannot cover it;
-either original or replacement may win. Both reservations remain until a verified
-receipt resolves the nonce. When the bundler no longer reports a receipt, the
+either original or replacement may win. For each asset, the wallet reserves the
+largest amount one candidate can spend until a verified receipt resolves the nonce. When the bundler no longer reports a receipt, the
 wallet searches the EntryPoint's events from the block the operation was signed at
-once its nonce has been used. Disabling prevents either from being rebroadcast by this wallet; an x402 payment the seller holds can still be submitted by its facilitator until it is cancelled or expires.
+once its nonce has been used. Disabling prevents either from being rebroadcast by this wallet; an x402 payment the seller holds can still settle after its seller deadline if its nonce has yet to be consumed.
+For new settlements the wallet rechecks the receipt block and nonce until the
+settlement is 128 blocks deep. A reorg can reopen the request and restore its
+reservations. If a different canonical EntryPoint operation consumed the
+account's exact main nonce, the request becomes superseded and reports that
+operation's hash as `external_user_op_hash`. The most one of its signed candidates
+could have spent counts against the daily budget for 24 hours, because the wallet
+cannot account for what an outside signer authorized. While a settlement from the
+last hour is still being rechecked and an RPC cannot be read, reading or retrying
+a request fails with `rpc_unavailable`, as for x402 payments; older settlements
+still read from the journal.
+
 A signed token-paid replacement can become unsendable when the paymaster's terms
-move, since the bundler then refuses the same bytes. It can be replaced once more
-with `--native-gas`. The token-paid one is kept and may still win, so its hash is
-still checked and all three reservations remain until a verified receipt.
+move, since the bundler then refuses the same bytes. Use `--native-gas` to review
+a replacement. If a signed native replacement also becomes unrelayable, review
+another native fee bump at the same nonce. Every signed candidate may still win,
+so the wallet checks each hash until it verifies a receipt.
+Once a replacement settles, `settled_replacement_user_op_hash` identifies the
+confirmed candidate. `replacement_user_op_hash` shows the latest signed candidate.
+Once the journal stores earlier signed native candidates, records settlement of
+any replacement, including a token-paid replacement or an x402 cancellation, or
+records a search for, or the hash of, an operation another signer used the nonce
+for (`external_user_op_hash`), opening the journal or its backup requires a build
+that supports those records.
+The same applies once the journal records issued agent consent metadata or
+a consent revocation. Version 0.4.0 and earlier refuse such a journal with
+`Journal authentication or schema validation failed` and such a backup with
+`Backup, recovery passphrase, network identity or history is invalid`, even
+when the data and the recovery passphrase are intact.
 
 Backup refuses while any operation owns a nonce. The portable bundle encrypts
 the envelope, wrapping key and complete authenticated journal using scrypt
