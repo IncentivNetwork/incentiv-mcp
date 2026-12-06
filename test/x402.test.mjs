@@ -3724,12 +3724,19 @@ test("a payment repeats only the seller's Bazaar listing extensions, journals th
   assert.equal(Object.hasOwn(plain.seen.payments[0], "extensions"), false);
   assert.equal((await plain.records())[0].x402Extensions, undefined);
 
-  // Listing data too large to journal, or that would crowd out the signed operation, is left out; the payment is not.
-  const large = { bazaar: { ...bazaar, info: { ...bazaar.info, output: { example: { text: "x".repeat(9000) } } } } };
-  const big = await x402Fixture(t, { extensions: large });
+  // Listing data the catalog would refuse, too large to journal, or that would crowd out the signed operation, is
+  // left out; the payment is not.
+  const unlistable = { bazaar: { ...bazaar, info: { ...bazaar.info, output: { example: { text: "x".repeat(4200) } } } } };
+  const big = await x402Fixture(t, { extensions: unlistable });
   assert.equal((await big.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() })).status, "submitted");
-  assert.equal(Object.hasOwn(big.seen.payments[0], "extensions"), false);
-  const roomy = { bazaar: { ...bazaar, info: { ...bazaar.info, output: { example: { text: "x".repeat(6000) } } } } };
+  assert.equal(Object.hasOwn(big.seen.payments[0], "extensions"), false, "a bazaar over the catalog's limit is left out");
+  const padded = text => ({ bazaar, "incentiv-listing": { info: {}, pad: text } });
+  const pad = "x".repeat(8193 - JSON.stringify(padded("")).length);
+  assert.equal(JSON.stringify(padded(pad)).length, 8193);
+  const journalSized = await x402Fixture(t, { extensions: padded(pad) });
+  assert.equal((await journalSized.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() })).status, "submitted");
+  assert.equal(Object.hasOwn(journalSized.seen.payments[0], "extensions"), false, "listing data over the journal's limit is left out");
+  const roomy = padded("x".repeat(6000));
   const crowded = await x402Fixture(t, { extensions: roomy });
   const headers = { "x-api-key": "k".repeat(2000), "x-api-token": "t".repeat(2000) };
   assert.equal((await crowded.service.payX402({ url: URL_, headers, max_amount: "0.05", request_id: randomUUID() })).status, "submitted");

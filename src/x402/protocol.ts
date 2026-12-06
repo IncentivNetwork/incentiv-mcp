@@ -18,6 +18,8 @@ export const X402_MIN_TIMEOUT_SECONDS = 30;
 export const DEFAULT_FACILITATOR_URL = "https://x402.incentiv.io";
 /** The most UTF-16 code units of listing extensions a payment repeats and journals, as large as `accepted` may be. */
 export const X402_EXTENSIONS_MAX_CHARS = 8192;
+/** The facilitator's catalog refuses a `bazaar` declaration longer than this as JSON (`CATALOG_LIMITS.maxExtensionChars`). */
+export const X402_BAZAAR_MAX_CHARS = 4096;
 
 /** A 402's extensions as a payment repeats them. */
 export type PaymentExtensions = Record<string, unknown>;

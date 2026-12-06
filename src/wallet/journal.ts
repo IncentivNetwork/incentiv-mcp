@@ -6,6 +6,7 @@ import { keccak256, toHex } from "viem";
 import { canonicalJson } from "../config.js";
 import { CURRENT_ACCOUNT_NETWORK_ID, PREVIOUS_ACCOUNT_NETWORK_ID } from "../account-upgrade.js";
 import { WalletError } from "./keystore.js";
+import { X402_EXTENSIONS_MAX_CHARS } from "../x402/protocol.js";
 import { exists, readPrivate, replacePrivate } from "./files.js";
 import { address, tokenId, uint, addSpend, type Spend } from "./policy.js";
 import type { WalletSession } from "./store.js";
@@ -57,7 +58,7 @@ const recordSchema = z.strictObject({
   deadline: z.number().int().positive().optional(),
   // x402 only: the seller's Bazaar listing extensions as the signed payment repeats them, kept exactly so every send
   // carries the same payload. Chosen once the operation is built, so they never cost a payment that fits without them.
-  x402Extensions: z.string().max(8192).optional(),
+  x402Extensions: z.string().max(X402_EXTENSIONS_MAX_CHARS).optional(),
   reservation: z.record(tokenId, uint), consumed: z.record(tokenId, uint).optional(), consumedAt: z.number().int().optional(),
   reasons: z.array(z.string()).optional(), lastError: z.string().optional(),
   approval: z.strictObject({

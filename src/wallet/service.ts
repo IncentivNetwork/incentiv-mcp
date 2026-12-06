@@ -18,7 +18,7 @@ import { addSpend, authorize, limitsSchema, newAdministration, policyViolations,
 import { MIN_SWAP_REMAINING_SECONDS, REORG_MARGIN_BLOCKS, SWAP_DEADLINE_SECONDS, WalletChain, isTransportFailure, type ChainState } from "./chain.js";
 import { validateOperation } from "./validate.js";
 import { httpsTransport, sentNothing, X402RequestCancelled, type HttpResponse, type HttpTransport } from "../x402/http.js";
-import { incentivX402, listingExtensions, parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, selectRequirements, settlement, x402Config, X402_EXTENSIONS_MAX_CHARS, X402_NETWORK, X402_SCHEME, type PaymentRequirements, type SettleResponse } from "../x402/protocol.js";
+import { incentivX402, listingExtensions, parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, selectRequirements, settlement, x402Config, X402_BAZAAR_MAX_CHARS, X402_EXTENSIONS_MAX_CHARS, X402_NETWORK, X402_SCHEME, type PaymentRequirements, type SettleResponse } from "../x402/protocol.js";
 import { MAX_RESPONSE_BYTES, recordedUrl, responseContent, unpaidContent, usdcAmount, USDC_DECIMALS, x402Request, type X402Request } from "../x402/request.js";
 
 // Source-controlled signing gate. When false, the wallet builds and reviews operations but never signs them.
@@ -893,9 +893,10 @@ export class WalletService {
     const validUntil = Math.floor(Date.now() / 1000) + accepted.maxTimeoutSeconds;
     // The seller's Bazaar extensions go with the payment so that the facilitator can list the resource. They are
     // the seller's own data and only help it be found, so they are chosen against the built operation below.
+    // A declaration the facilitator cannot list would only add to the header, so it is left out.
     const listing = listingExtensions(required);
     let listingJson: string | undefined;
-    try { if (listing) listingJson = JSON.stringify(listing); }
+    try { if (listing && JSON.stringify(listing.bazaar).length <= X402_BAZAAR_MAX_CHARS) listingJson = JSON.stringify(listing); }
     catch { /* Optional listing JSON can be too deeply nested to serialize. */ }
     // The seller chooses the size of its terms; terms too large to journal are its error, not this wallet's.
     const parsed = intentSchema.safeParse({
