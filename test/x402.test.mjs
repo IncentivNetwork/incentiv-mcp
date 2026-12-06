@@ -3736,9 +3736,12 @@ test("a payment repeats only the seller's Bazaar listing extensions, journals th
   const journalSized = await x402Fixture(t, { extensions: padded(pad) });
   assert.equal((await journalSized.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() })).status, "submitted");
   assert.equal(Object.hasOwn(journalSized.seen.payments[0], "extensions"), false, "listing data over the journal's limit is left out");
-  const roomy = padded("x".repeat(6000));
+  const lineSized = await x402Fixture(t, { extensions: padded("x".repeat(4000)) });
+  assert.equal((await lineSized.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() })).status, "submitted");
+  assert.equal(Object.hasOwn(lineSized.seen.payments[0], "extensions"), false, "listing data never takes the header past 8 KiB");
+  const roomy = padded("x".repeat(2700));
   const crowded = await x402Fixture(t, { extensions: roomy });
-  const headers = { "x-api-key": "k".repeat(2000), "x-api-token": "t".repeat(2000) };
+  const headers = Object.fromEntries(["a", "b", "c", "d"].map(name => [`x-api-${name}`, name.repeat(2000)]));
   assert.equal((await crowded.service.payX402({ url: URL_, headers, max_amount: "0.05", request_id: randomUUID() })).status, "submitted");
   assert.equal(Object.hasOwn(crowded.seen.payments[0], "extensions"), false);
   const roomier = await x402Fixture(t, { extensions: roomy });
@@ -3818,8 +3821,9 @@ test("discovery marks listings whose URL is a route template", async () => {
     { resource: `${URL_}/a:b`, accepts: [requirements] },
     { resource: "https://api.example.com/forecast/city-:name.json", accepts: [requirements], extensions: { bazaar: { routeTemplate: "/forecast/city-:name.json" } } },
     { resource: "https://api.example.com/forecast/city:kyiv", accepts: [requirements], extensions: { bazaar: { routeTemplate: "/other/city-:name" } } },
+    { resource: "https://api.example.com/forecast/x-:id", accepts: [requirements], extensions: { bazaar: { routeTemplate: "/forecast/./x-:id" } } },
   ];
   const found = await discoverResources(MAINNET, async () => ({ status: 200, headers: {}, body: Buffer.from(JSON.stringify({ items })), truncated: false }), {});
-  assert.deepEqual(found.resources.map(resource => resource.url_template), [true, undefined, true, undefined]);
+  assert.deepEqual(found.resources.map(resource => resource.url_template), [true, undefined, true, undefined, true]);
   assert.match(found.note, /url_template/);
 });

@@ -20,6 +20,11 @@ export const DEFAULT_FACILITATOR_URL = "https://x402.incentiv.io";
 export const X402_EXTENSIONS_MAX_CHARS = 8192;
 /** The facilitator's catalog refuses a `bazaar` declaration longer than this as JSON (`CATALOG_LIMITS.maxExtensionChars`). */
 export const X402_BAZAAR_MAX_CHARS = 4096;
+/**
+ * The largest `PAYMENT-SIGNATURE` header that repeats listing extensions. Proxies commonly refuse a single header
+ * line over 8 KiB (nginx's default buffer), so listing data never takes a payment past it.
+ */
+export const X402_LISTING_HEADER_MAX_BYTES = 8192;
 
 /** A 402's extensions as a payment repeats them. */
 export type PaymentExtensions = Record<string, unknown>;

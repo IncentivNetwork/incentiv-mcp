@@ -18,10 +18,15 @@ export function facilitatorUrl(env: NodeJS.ProcessEnv = process.env): string {
 
 /** A listing's declared input, only when it is small; it is the seller's description, not a contract. */
 const smallJson = (value: unknown) => { try { return value !== undefined && JSON.stringify(value).length <= 2000 ? value : undefined; } catch { return undefined; } };
-/** Bazaar also allows parameters within a segment. Require a matching declaration for that ambiguous syntax. */
-function isTemplate(pathname: string, routeTemplate: unknown): boolean {
-  if (routeTemplate === pathname) return /:[A-Za-z_][A-Za-z0-9_]*/.test(pathname);
-  return pathname.split("/").some(segment => /^:[A-Za-z_]/.test(segment));
+/**
+ * Bazaar also allows parameters within a segment. Require a matching declaration for that ambiguous syntax,
+ * compared as a URL path, since the listed URL is normalized (`/./` removed) and the declaration is not.
+ */
+function isTemplate(url: URL, routeTemplate: unknown): boolean {
+  let declared: string | undefined;
+  try { if (typeof routeTemplate === "string" && routeTemplate.startsWith("/")) declared = new URL(url.origin + routeTemplate).pathname; } catch { /* not a path */ }
+  if (declared === url.pathname) return /:[A-Za-z_][A-Za-z0-9_]*/.test(url.pathname);
+  return url.pathname.split("/").some(segment => /^:[A-Za-z_]/.test(segment));
 }
 const text = (value: unknown, max: number) => typeof value === "string" ? value.replace(/\s+/g, " ").slice(0, max) : undefined;
 
@@ -61,7 +66,7 @@ export async function discoverResources(cfg: Config, http: HttpTransport, args: 
     const bazaar = (entry.extensions as { bazaar?: { routeTemplate?: unknown; info?: { input?: unknown } } } | undefined)?.bazaar;
     resources.push({
       url: entry.resource,
-      ...(isTemplate(url.pathname, bazaar?.routeTemplate) ? { url_template: true } : {}),
+      ...(isTemplate(url, bazaar?.routeTemplate) ? { url_template: true } : {}),
       listed_price: `${formatUnits(BigInt(option.amount), USDC_DECIMALS)} USDC`,
       pay_to: getAddress(option.payTo),
       service_name: text(entry.serviceName, 100),
