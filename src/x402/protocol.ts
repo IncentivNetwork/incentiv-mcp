@@ -21,10 +21,12 @@ export const X402_EXTENSIONS_MAX_CHARS = 8192;
 /** The facilitator's catalog refuses a `bazaar` declaration longer than this as JSON (`CATALOG_LIMITS.maxExtensionChars`). */
 export const X402_BAZAAR_MAX_CHARS = 4096;
 /**
- * The largest `PAYMENT-SIGNATURE` header that repeats listing extensions. Proxies commonly refuse a single header
- * line over 8 KiB (nginx's default buffer), so listing data never takes a payment past it.
+ * The longest `PAYMENT-SIGNATURE` header line, name and CRLF included, that repeats listing extensions. Proxies
+ * commonly refuse a single header line over 8 KiB (nginx's default buffer), so listing data never takes a payment
+ * past it.
  */
 export const X402_LISTING_HEADER_MAX_BYTES = 8192;
+const PAYMENT_SIGNATURE_LINE_BYTES = Buffer.byteLength("payment-signature: \r\n");
 
 /** A 402's extensions as a payment repeats them. */
 export type PaymentExtensions = Record<string, unknown>;
@@ -42,6 +44,25 @@ export function listingExtensions(required: Pick<PaymentRequired, "extensions">)
   if (!object(all) || !Object.hasOwn(all!, "bazaar") || !object(all!.bazaar)) return;
   const proof = Object.hasOwn(all!, "incentiv-listing") ? all!["incentiv-listing"] : undefined;
   return { bazaar: all!.bazaar, ...(object(proof) ? { "incentiv-listing": proof } : {}) };
+}
+
+/**
+ * The listing extensions a payment carries, as the JSON it journals so that every send repeats them exactly, or
+ * undefined to pay without them. They are the seller's own data and only help it be found, so they never cost a
+ * payment: they are left out when they cannot be serialized, when the catalog would refuse the declaration, when
+ * they are too large to journal, or when `header` (the payment header carrying them) would be a line a proxy may
+ * refuse or would not fit beside the request's own headers.
+ */
+export function listingToSend(listing: PaymentExtensions | undefined, request: Pick<X402Request, "url" | "headers"> | undefined, header: (extensions: PaymentExtensions) => string): string | undefined {
+  if (!listing) return;
+  let json: string;
+  try {
+    if (JSON.stringify(listing.bazaar).length > X402_BAZAAR_MAX_CHARS) return;
+    json = JSON.stringify(listing);
+  } catch { return; /* Optional listing JSON can be too deeply nested to serialize. */ }
+  if (json.length > X402_EXTENSIONS_MAX_CHARS) return;
+  const bytes = Buffer.byteLength(header(JSON.parse(json)));
+  return bytes + PAYMENT_SIGNATURE_LINE_BYTES <= X402_LISTING_HEADER_MAX_BYTES && paymentHeadersFit(request, bytes) ? json : undefined;
 }
 
 /** The `@incentiv/x402` contract set for this network, built from the verified local configuration. */
@@ -145,7 +166,7 @@ function paymentHeaderBudget(request: Pick<X402Request, "url" | "headers"> | und
   const url = request && new URL(request.url);
   const targetBytes = url ? Buffer.byteLength(url.pathname + url.search) : 0;
   const bytes = Object.entries(request?.headers ?? {}).reduce((sum, [name, value]) => sum + Buffer.byteLength(name) + Buffer.byteLength(value) + 4, 0);
-  return PAYMENT_HEADERS_MAX_BYTES - targetBytes - bytes - Buffer.byteLength("payment-signature: \r\n");
+  return PAYMENT_HEADERS_MAX_BYTES - targetBytes - bytes - PAYMENT_SIGNATURE_LINE_BYTES;
 }
 
 function paymentPayload(accepted: PaymentRequirements, resource: PaymentRequired["resource"] | undefined, userOperation: Record<string, string>, userOpHash: Hex, paymentId: Hex, validUntil: number, extensions?: PaymentExtensions): PaymentPayload {

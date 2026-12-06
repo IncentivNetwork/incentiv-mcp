@@ -18,7 +18,7 @@ import { addSpend, authorize, limitsSchema, newAdministration, policyViolations,
 import { MIN_SWAP_REMAINING_SECONDS, REORG_MARGIN_BLOCKS, SWAP_DEADLINE_SECONDS, WalletChain, isTransportFailure, type ChainState } from "./chain.js";
 import { validateOperation } from "./validate.js";
 import { httpsTransport, sentNothing, X402RequestCancelled, type HttpResponse, type HttpTransport } from "../x402/http.js";
-import { incentivX402, listingExtensions, parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, selectRequirements, settlement, x402Config, X402_BAZAAR_MAX_CHARS, X402_EXTENSIONS_MAX_CHARS, X402_LISTING_HEADER_MAX_BYTES, X402_NETWORK, X402_SCHEME, type PaymentRequirements, type SettleResponse } from "../x402/protocol.js";
+import { incentivX402, listingExtensions, listingToSend, parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, selectRequirements, settlement, x402Config, X402_NETWORK, X402_SCHEME, type PaymentExtensions, type PaymentRequirements, type SettleResponse } from "../x402/protocol.js";
 import { MAX_RESPONSE_BYTES, recordedUrl, responseContent, unpaidContent, usdcAmount, USDC_DECIMALS, x402Request, type X402Request } from "../x402/request.js";
 
 // Source-controlled signing gate. When false, the wallet builds and reviews operations but never signs them.
@@ -891,13 +891,6 @@ export class WalletService {
 
     const paymentId = `0x${randomBytes(32).toString("hex")}` as Hex;
     const validUntil = Math.floor(Date.now() / 1000) + accepted.maxTimeoutSeconds;
-    // The seller's Bazaar extensions go with the payment so that the facilitator can list the resource. They are
-    // the seller's own data and only help it be found, so they are chosen against the built operation below.
-    // A declaration the facilitator cannot list would only add to the header, so it is left out.
-    const listing = listingExtensions(required);
-    let listingJson: string | undefined;
-    try { if (listing && JSON.stringify(listing.bazaar).length <= X402_BAZAAR_MAX_CHARS) listingJson = JSON.stringify(listing); }
-    catch { /* Optional listing JSON can be too deeply nested to serialize. */ }
     // The seller chooses the size of its terms; terms too large to journal are its error, not this wallet's.
     const parsed = intentSchema.safeParse({
       intentSchemaVersion: 1, kind: "x402_payment", token: xcfg.usdc.toLowerCase(), amount: accepted.amount, gasToken, to: payTo, slippageBps: 0, feeTier: 3000,
@@ -924,13 +917,11 @@ export class WalletService {
       try { x402.checkPaysRequirements(x402.decodePaymentOp(prepared.op as Parameters<typeof x402.decodePaymentOp>[0], xcfg), accepted); }
       catch { throw new WalletError("validation_failed", "The prepared payment does not pay exactly what the resource asked"); }
       const wire = userOpToJson(prepared.op);
-      // EIP-191 signatures are 65 bytes. Check the full wire size before producing one. The listing extensions go
-      // only when the payment still fits with them, in a header no proxy is likely to refuse; otherwise it goes
-      // without, as it would have before.
-      const sized = (listed?: string) => paymentHeader(accepted, required.resource, { ...wire, signature: `0x${"0".repeat(130)}` }, prepared.userOpHash, paymentId, validUntil, listed ? JSON.parse(listed) : undefined);
-      const listedBytes = listingJson && listingJson.length <= X402_EXTENSIONS_MAX_CHARS ? Buffer.byteLength(sized(listingJson)) : undefined;
-      const extensions = listedBytes !== undefined && listedBytes <= X402_LISTING_HEADER_MAX_BYTES && paymentHeadersFit(req, listedBytes) ? listingJson : undefined;
-      const template = sized(extensions);
+      // EIP-191 signatures are 65 bytes. Check the full wire size before producing one. The seller's Bazaar
+      // extensions go so that the facilitator can list the resource, but only when the built payment fits with them.
+      const sized = (listed?: PaymentExtensions) => paymentHeader(accepted, required.resource, { ...wire, signature: `0x${"0".repeat(130)}` }, prepared.userOpHash, paymentId, validUntil, listed);
+      const extensions = listingToSend(listingExtensions(required), req, sized);
+      const template = sized(extensions ? JSON.parse(extensions) : undefined);
       if (!paymentHeadersFit(req, Buffer.byteLength(template))) throw new WalletError("x402_invalid_response", "The prepared payment is too large to send with these request headers; nothing was paid. Retry with a new request ID and fewer or shorter headers");
       const validated = validateOperation(cfg, s.envelope, intent, wire, { nonce: laneNonce, deployed: state.deployed, hash: prepared.userOpHash });
       const used = journal.used();

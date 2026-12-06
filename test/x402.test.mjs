@@ -16,7 +16,7 @@ import { Journal, digest, intentSchema } from "../src/wallet/journal.ts";
 import { limitsSchema, policyViolations, x402Violations } from "../src/wallet/policy.ts";
 import { checkHeaders, checkResourceUrl, isPublicAddress } from "../src/x402/http.ts";
 import { NOT_SENT } from "../src/x402/http.ts";
-import { listingExtensions, parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, selectRequirements, x402Config, X402_NETWORK, X402_SCHEME } from "../src/x402/protocol.ts";
+import { listingExtensions, listingToSend, parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, selectRequirements, x402Config, X402_NETWORK, X402_SCHEME } from "../src/x402/protocol.ts";
 import { facilitatorUrl } from "../src/x402/discovery.ts";
 import { usdcAmount, x402Request } from "../src/x402/request.ts";
 import { registerX402Tools } from "../src/x402/tools.ts";
@@ -3724,29 +3724,46 @@ test("a payment repeats only the seller's Bazaar listing extensions, journals th
   assert.equal(Object.hasOwn(plain.seen.payments[0], "extensions"), false);
   assert.equal((await plain.records())[0].x402Extensions, undefined);
 
-  // Listing data the catalog would refuse, too large to journal, or that would crowd out the signed operation, is
-  // left out; the payment is not.
+  // Listing data that does not fit is left out and the payment goes through; each limit is tested in listingToSend.
   const unlistable = { bazaar: { ...bazaar, info: { ...bazaar.info, output: { example: { text: "x".repeat(4200) } } } } };
   const big = await x402Fixture(t, { extensions: unlistable });
   assert.equal((await big.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() })).status, "submitted");
-  assert.equal(Object.hasOwn(big.seen.payments[0], "extensions"), false, "a bazaar over the catalog's limit is left out");
+  assert.equal(Object.hasOwn(big.seen.payments[0], "extensions"), false);
+  // Sized from the header without listing data, so a later change in the operation's size keeps both margins wide:
+  // with it the header is about 6,000 bytes, between the 8 KiB line limit and the room left beside five 2,000-byte
+  // request headers (about 5,300 bytes), which still holds the header without it.
+  const { encodePaymentSignatureHeader } = await import("@x402/core/http");
+  const base = encodePaymentSignatureHeader(plain.seen.payments[0]).length;
   const padded = text => ({ bazaar, "incentiv-listing": { info: {}, pad: text } });
-  const pad = "x".repeat(8193 - JSON.stringify(padded("")).length);
-  assert.equal(JSON.stringify(padded(pad)).length, 8193);
-  const journalSized = await x402Fixture(t, { extensions: padded(pad) });
-  assert.equal((await journalSized.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() })).status, "submitted");
-  assert.equal(Object.hasOwn(journalSized.seen.payments[0], "extensions"), false, "listing data over the journal's limit is left out");
-  const lineSized = await x402Fixture(t, { extensions: padded("x".repeat(4000)) });
-  assert.equal((await lineSized.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() })).status, "submitted");
-  assert.equal(Object.hasOwn(lineSized.seen.payments[0], "extensions"), false, "listing data never takes the header past 8 KiB");
-  const roomy = padded("x".repeat(2700));
+  const roomy = padded("x".repeat(Math.floor((6000 - base) * 3 / 4) - JSON.stringify(padded("")).length));
   const crowded = await x402Fixture(t, { extensions: roomy });
-  const headers = Object.fromEntries(["a", "b", "c", "d"].map(name => [`x-api-${name}`, name.repeat(2000)]));
+  const headers = Object.fromEntries(["a", "b", "c", "d", "e"].map(name => [`x-api-${name}`, name.repeat(2000)]));
   assert.equal((await crowded.service.payX402({ url: URL_, headers, max_amount: "0.05", request_id: randomUUID() })).status, "submitted");
   assert.equal(Object.hasOwn(crowded.seen.payments[0], "extensions"), false);
   const roomier = await x402Fixture(t, { extensions: roomy });
   assert.equal((await roomier.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() })).status, "submitted");
   assert.deepEqual(roomier.seen.payments[0].extensions, roomy, "the same data fits beside shorter request headers");
+});
+
+test("listingToSend leaves out listing data at each limit and keeps it just within", () => {
+  const listing = size => ({ bazaar: { pad: "x".repeat(size - JSON.stringify({ pad: "" }).length) } });
+  const header = bytes => () => "h".repeat(bytes);
+  const send = (value, bytes = 100, request) => listingToSend(value, request, header(bytes));
+  assert.equal(send(undefined), undefined);
+  assert.equal(send(listing(4096)), JSON.stringify(listing(4096)), "a declaration of 4,096 characters is listed");
+  assert.equal(send(listing(4097)), undefined, "the catalog refuses a longer declaration");
+  const withProof = size => ({ ...listing(100), "incentiv-listing": { pad: "x".repeat(size - JSON.stringify({ ...listing(100), "incentiv-listing": { pad: "" } }).length) } });
+  assert.equal(send(withProof(8192)).length, 8192);
+  assert.equal(send(withProof(8193)), undefined, "listing data over the journal's limit is left out");
+  const cyclic = { bazaar: {} }; cyclic.bazaar.self = cyclic.bazaar;
+  assert.equal(send(cyclic), undefined, "listing data that cannot be serialized is left out");
+  const line = Buffer.byteLength("payment-signature: \r\n");
+  assert.ok(send(listing(100), 8192 - line), "a header line of exactly 8 KiB is kept");
+  assert.equal(send(listing(100), 8193 - line), undefined, "a longer header line is left out");
+  const request = { url: "https://api.example.com/", headers: Object.fromEntries(["a", "b", "c", "d", "e", "f"].map(name => [`x-${name}`, name.repeat(2000)])) };
+  assert.ok(paymentHeadersFit(request, 2000) && !paymentHeadersFit(request, 5000));
+  assert.ok(send(listing(100), 2000, request));
+  assert.equal(send(listing(100), 5000, request), undefined, "listing data that would crowd out the request's headers is left out");
 });
 
 test("a payment skips listing JSON that cannot be serialized", async t => {
