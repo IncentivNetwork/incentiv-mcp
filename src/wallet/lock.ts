@@ -11,6 +11,10 @@ const gone = (pid: number) => {
   try { process.kill(pid, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
 };
 
+// Windows can report a pending unlink as a sharing error while the previous owner closes the file.
+const windowsFileBusy = (error: unknown) =>
+  process.platform === "win32" && ["EPERM", "EBUSY"].includes((error as NodeJS.ErrnoException).code ?? "");
+
 /** The one per-user lock serializes creation and every authenticated wallet session. */
 export async function creationLock(root: string, timeoutMs = 10_000) {
   const path = join(root, "wallet.create.lock");
@@ -21,10 +25,15 @@ export async function creationLock(root: string, timeoutMs = 10_000) {
   for (;;) {
     recovering = await exists(recovery); stale = false;
     if (!recovering) {
-      try { await writeNew(path, JSON.stringify(record)); break; } catch (error) { if (!isExists(error)) throw error; }
+      try { await writeNew(path, JSON.stringify(record)); break; } catch (error) {
+        if (!isExists(error) && !(windowsFileBusy(error) && (error as NodeJS.ErrnoException).syscall === "open")) throw error;
+      }
       // Never infer death merely from an expired heartbeat. PID reuse/live owners
       // remain locked; an unverifiable/foreign host requires explicit recovery.
-      const stat = await lstat(path).catch((error) => { if (isMissing(error)) return undefined; throw error; });
+      const stat = await lstat(path).catch((error: unknown) => {
+        if (isMissing(error) || windowsFileBusy(error)) return undefined;
+        throw error;
+      });
       stale = !!stat && Date.now() - stat.mtimeMs > 60_000;
       if (stale) {
         const old = lockSchema.safeParse(await readJson(path));

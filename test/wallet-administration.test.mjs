@@ -70,6 +70,23 @@ test("capability changes reject pending signatures, mismatched reviewed configur
   await assert.rejects(reviewCapabilities(new WalletStore(other, f.deps), MAINNET, other), { code: "wallet_network_mismatch" });
 });
 
+test("a wallet approved under a remote chain named incentiv settles its operations and approves the renamed configuration", async t => {
+  // Earlier releases accepted the name. Only the public tools refuse it, so the wallet CLI still loads such a configuration.
+  const legacy = structuredClone(MAINNET), { bridge } = legacy.manifest;
+  bridge.remoteChains.incentiv = bridge.remoteChains.base; delete bridge.remoteChains.base;
+  legacy.endpoints.remoteChains.incentiv = legacy.endpoints.remoteChains.base; delete legacy.endpoints.remoteChains.base;
+  for (const route of bridge.routes) if (route.remoteChain === "base") route.remoteChain = "incentiv";
+  legacy.manifest.manifestId = configurationId(legacy.manifest, "manifestId");
+  const f = await fixture(t, { config: legacy }), before = await f.store.createOrLoad(), store = new WalletStore(MAINNET, f.deps), id = randomUUID();
+  await f.service.send("transfer", args(id));
+  await assert.rejects(store.createOrLoad(), { code: "capability_manifest_unapproved" });
+  await assert.rejects(approveCapabilities(store, legacy, MAINNET, password, digest(await reviewCapabilities(store, legacy, MAINNET))), { code: "operation_pending" });
+  f.setReceipt({ success: true, actualGasCost: 200n, transactionHash: `0x${"33".repeat(32)}` });
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  const result = await approveCapabilities(store, legacy, MAINNET, password, digest(await reviewCapabilities(store, legacy, MAINNET)));
+  assert.equal(result.account, before.account); assert.equal(result.manifest_id, MAINNET.manifest.manifestId);
+});
+
 test("capability approval recovers at each durable boundary without replacing the wallet", async t => {
   for (const point of ["capability_journal_committed", "capability_envelope_committed"]) await t.test(point, async t => {
     const f = await fixture(t), before = await f.store.createOrLoad(), config = proposed();

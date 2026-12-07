@@ -1,5 +1,8 @@
+import { setTimeout as delay } from "node:timers/promises";
 import {
   concatHex,
+  createPublicClient,
+  http,
   encodeAbiParameters,
   encodeFunctionData,
   keccak256,
@@ -14,6 +17,7 @@ import type { Ctx, TokenInfo } from "./context.js";
 import { NATIVE, ZERO32 } from "./context.js";
 import { isTransportFailure } from "./agent-registry.js";
 import { WalletError } from "./wallet/errors.js";
+import { verifiedUserOperationReceipt } from "./userop-receipt.js";
 import {
   accountAbi,
   accountFactoryAbi,
@@ -169,15 +173,17 @@ const reportsRejection = (error: { code: number; message: string; data?: unknown
   || /revert|\bAA\d\d\b/i.test(error.message) || (typeof error.data === "string" && /^0x[0-9a-f]{8,}$/i.test(error.data));
 const wellFormedRpcError = (error: unknown) => !!error && typeof error === "object" && "code" in error && Number.isInteger(error.code) && "message" in error && typeof error.message === "string";
 
-export async function bundlerRpc(ctx: Ctx, method: string, params: unknown[]): Promise<unknown> {
+export async function bundlerRpc(ctx: Ctx, method: string, params: unknown[], signal?: AbortSignal): Promise<unknown> {
+  const sending = method === "eth_sendUserOperation";
   let res: Response;
   try {
+    const timeout = AbortSignal.timeout(30_000);
     res = await fetch(ctx.config.endpoints.bundlerUrl, {
       method: "POST",
       redirect: "error",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-      signal: AbortSignal.timeout(30_000),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
   } catch (error) { throw new BundlerUnavailableError(`Bundler unreachable: ${(error as Error).message}`); }
   // Busy, or not a usable endpoint at all (a wrong URL or an expired key): neither says anything about the operation.
@@ -186,10 +192,22 @@ export async function bundlerRpc(ctx: Ctx, method: string, params: unknown[]): P
   if (unusable) throw new BundlerUnavailableError(`Bundler HTTP ${res.status}`);
   // Another error status is about the request; its body, if it is an RPC error, says why.
   const refused = !busy && !res.ok;
-  const unreadable = (detail: string) => busy ? new BundlerUnavailableError(`Bundler HTTP ${res.status}`) : refused ? new Error(`Bundler HTTP ${res.status}`) : new BundlerUnavailableError(detail);
+  const unreadable = (detail: string) => {
+    if (!res.ok) {
+      const message = `Bundler HTTP ${res.status}`;
+      return busy || sending ? new BundlerUnavailableError(message) : new Error(message);
+    }
+    return new BundlerUnavailableError(detail);
+  };
   let body: unknown;
   try { body = await res.json(); } catch { throw unreadable("Bundler answer is not valid JSON"); }
   if (!body || typeof body !== "object" || Array.isArray(body)) throw unreadable("Bundler answer is not an RPC response");
+  if (("id" in body && body.id !== 1) || (sending && !("id" in body))) {
+    throw new BundlerUnavailableError("Bundler answer does not match the RPC request ID");
+  }
+  if (sending && "jsonrpc" in body && body.jsonrpc !== "2.0") {
+    throw new BundlerUnavailableError("Bundler answer has an invalid RPC version");
+  }
   // A success may carry "error": null, and an error may carry "result": null.
   const errorOnly = "error" in body && body.error != null && wellFormedRpcError(body.error) && (!("result" in body) || body.result === null);
   // Some bundlers send a rejected operation's RPC error with HTTP 500. Any other busy answer, a rate limiter's own
@@ -202,8 +220,18 @@ export async function bundlerRpc(ctx: Ctx, method: string, params: unknown[]): P
         !("message" in error) || typeof error.message !== "string") throw new BundlerUnavailableError("Bundler answer has an invalid RPC error");
     const data = "data" in error && error.data ? ` ${JSON.stringify(error.data)}` : "";
     // An internal error or exceeded limit says nothing about the operation, as for the chain RPC, unless it reports a revert.
-    if (BUNDLER_RETRYABLE_CODES.includes(error.code as number) && !bundlerRejection(error.code as number, error.message, "data" in error ? error.data : undefined)) throw new BundlerUnavailableError(`Bundler error ${error.code}: ${error.message}${data}`);
-    throw new Error(`Bundler error ${error.code}: ${error.message}${data}`);
+    const code = error.code as number;
+    const revert = bundlerRejection(code, error.message, "data" in error ? error.data : undefined);
+    const message = `Bundler error ${code}: ${error.message}${data}`;
+    if (sending) {
+      // Rundler returns "already known" as invalid params (-32602) even though it has the operation.
+      if (/\balready known\b/i.test(error.message) || (!BUNDLER_REJECTION_CODES.includes(code) && code !== -32602 && !revert)) {
+        throw new BundlerUnavailableError(message);
+      }
+    } else if (BUNDLER_RETRYABLE_CODES.includes(code) && !revert) {
+      throw new BundlerUnavailableError(message);
+    }
+    throw new Error(message);
   }
   if (!("result" in body)) throw new BundlerUnavailableError("Bundler answer omitted its RPC result");
   return body.result;
@@ -219,13 +247,6 @@ export async function estimateUserOpGas(ctx: Ctx, op: UserOp) {
     throw new BundlerUnavailableError("Bundler answer has an invalid or missing gas estimate field");
   };
   return { callGasLimit: gas(fields.callGasLimit), verificationGasLimit: gas(fields.verificationGasLimit ?? fields.verificationGas), preVerificationGas: gas(fields.preVerificationGas) };
-}
-
-function asBigInt(v: unknown): bigint {
-  if (typeof v === "bigint") return v;
-  if (typeof v === "number") return BigInt(v);
-  if (typeof v === "string") return BigInt(v);
-  throw new Error(`Cannot parse gas value: ${String(v)}`);
 }
 
 export interface FeeData {
@@ -571,53 +592,59 @@ export async function broadcastUserOp(ctx: Ctx, op: UserOp): Promise<Hex> {
   return result as Hex;
 }
 
-export interface OpReceipt {
-  userOpHash: Hex;
-  success?: boolean;
-  transactionHash?: Hex;
-  blockNumber?: string;
-  actualGasCost?: string;
-  reason?: string;
-  raw?: unknown;
+/** Keep the public broadcast tool's total budget below the MCP SDK's 60-second request timeout. */
+export const USER_OP_BROADCAST_TIMEOUT_MS = 45_000;
+
+/** Use provider data only to locate a bundle. Its outcome comes from the canonical EntryPoint event. */
+export async function waitForUserOp(ctx: Ctx, op: UserOp, userOpHash: Hex, timeoutMs = USER_OP_BROADCAST_TIMEOUT_MS) {
+  if (timeoutMs <= 0) return;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<undefined>(resolve => {
+    timer = setTimeout(() => { controller.abort(); resolve(undefined); }, timeoutMs);
+  });
+  try {
+    return await Promise.race([pollUserOp(ctx, op, userOpHash, controller.signal), deadline]);
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
 }
 
-/** Poll for the operation receipt until it lands or times out. */
-export async function waitForUserOp(ctx: Ctx, userOpHash: Hex, timeoutMs = 90_000): Promise<OpReceipt | undefined> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const r = (await bundlerRpc(ctx, "eth_getUserOperationReceipt", [userOpHash])) as Record<string, unknown> | null;
-      if (r) {
-        const receipt = (r.receipt ?? {}) as Record<string, unknown>;
-        return {
-          userOpHash,
-          success: r.success === true || r.success === "0x1" || r.success === "true",
-          transactionHash: (receipt.transactionHash ?? r.transactionHash) as Hex | undefined,
-          blockNumber: String(receipt.blockNumber ?? r.blockNumber ?? ""),
-          actualGasCost: r.actualGasCost !== undefined ? String(asBigInt(r.actualGasCost)) : undefined,
-          reason: typeof r.reason === "string" ? r.reason : undefined,
-        };
-      }
-    } catch {
-      // Bundler may not support receipt lookups; the explorer covers it.
+async function pollUserOp(ctx: Ctx, op: UserOp, userOpHash: Hex, signal: AbortSignal) {
+  const clients = [ctx.client, ...ctx.config.endpoints.rpcUrls.slice(1).map(url =>
+    createPublicClient({ transport: http(url, { fetchOptions: { redirect: "error" }, timeout: 20_000, retryCount: 0 }) }),
+  )];
+  const entryPoint = ctx.config.identity.entryPoint.address;
+  const checked = new Map<Hex, ReturnType<typeof verifiedUserOperationReceipt>>();
+  const verify = async (hint: unknown) => {
+    signal.throwIfAborted();
+    if (typeof hint !== "string" || !/^0x[0-9a-f]{64}$/i.test(hint)) return;
+    const hash = hint.toLowerCase() as Hex;
+    const existing = checked.get(hash);
+    if (existing) return existing;
+    const pending = verifiedUserOperationReceipt(clients, entryPoint, hash, { ...op, userOpHash }, signal);
+    checked.set(hash, pending);
+    try { return await pending; }
+    finally { checked.delete(hash); }
+  };
+  const locate = async (read: () => Promise<unknown>) => {
+    while (!signal.aborted) {
+      try {
+        const receipt = await verify(await read());
+        if (receipt) return receipt;
+      } catch { /* Try again while this locator is active. */ }
+      await delay(3_000, undefined, { signal }).catch(() => undefined);
     }
-    try {
-      const uo = (await ctx.indexer.getUserOperation(userOpHash)) as Record<string, unknown> | null;
-      if (uo && (uo.hash || uo.blockNumber)) {
-        return {
-          userOpHash,
-          success: uo.success === true || uo.status === "success",
-          transactionHash: uo.transactionHash as Hex | undefined,
-          blockNumber: uo.blockNumber !== undefined ? String(uo.blockNumber) : undefined,
-          actualGasCost: uo.fee !== undefined ? String(uo.fee) : undefined,
-          reason: typeof uo.revertReason === "string" && uo.revertReason ? uo.revertReason : undefined,
-          raw: uo,
-        };
-      }
-    } catch {
-      /* not indexed yet */
-    }
-    await new Promise((r) => setTimeout(r, 3000));
-  }
-  return undefined;
+    throw signal.reason;
+  };
+  // Each locator retries on its own schedule. A slow provider cannot delay polling another provider.
+  return Promise.any([
+    locate(async () => {
+      const result = await bundlerRpc(ctx, "eth_getUserOperationReceipt", [userOpHash], signal);
+      const hint = result as { receipt?: { transactionHash?: unknown }; transactionHash?: unknown } | null | undefined;
+      return hint?.receipt?.transactionHash ?? hint?.transactionHash;
+    }),
+    locate(async () => (await ctx.indexer.getUserOperation(userOpHash, signal))?.transactionHash),
+  ]).catch(() => undefined);
 }

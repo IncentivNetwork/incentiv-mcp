@@ -102,25 +102,25 @@ export class Ctx {
   }
 
   /** Resolve a symbol, address, or the native symbol to a token. */
-  async resolveToken(ref: string): Promise<TokenInfo> {
+  async resolveToken(ref: string, { loadExplorer = true } = {}): Promise<TokenInfo> {
     const trimmed = ref.trim();
     if (trimmed.toUpperCase() === this.config.identity.nativeSymbol || trimmed.toLowerCase() === "native") {
       return this.nativeToken();
     }
     if (isAddress(trimmed)) {
       const key = trimmed.toLowerCase();
-      if (!this.tokenCache.has(key)) await this.loadTokenList();
+      if (loadExplorer && !this.tokenCache.has(key)) await this.loadTokenList();
       const listed = this.tokenCache.get(key);
       const address = getAddress(trimmed);
       const [symbol, name, decimals] = await Promise.all([
-        listed?.symbol ?? this.client.readContract({ address, abi: erc20Abi, functionName: "symbol" }).catch(() => "?"),
-        listed?.name ?? this.client.readContract({ address, abi: erc20Abi, functionName: "name" }).catch(() => "?"),
+        listed?.symbol ?? this.client.readContract({ address, abi: erc20Abi, functionName: "symbol" }).catch(() => undefined),
+        listed?.name ?? this.client.readContract({ address, abi: erc20Abi, functionName: "name" }).catch(() => undefined),
         this.tokenDecimals.get(key) ?? this.client.readContract({ address, abi: erc20Abi, functionName: "decimals" }),
       ]);
       if (!Number.isInteger(decimals) || decimals < 0 || decimals > 255) throw new Error("Invalid on-chain token decimals");
-      const info: TokenInfo = { ...listed, address, symbol, name, decimals };
+      const info: TokenInfo = { ...listed, address, symbol: symbol ?? "?", name: name ?? "?", decimals };
       this.tokenDecimals.set(key, decimals);
-      this.tokenCache.set(key, info);
+      if (symbol !== undefined && name !== undefined) this.tokenCache.set(key, info);
       return info;
     }
     // Canonical addresses win outright; the open token list contains duplicates.
