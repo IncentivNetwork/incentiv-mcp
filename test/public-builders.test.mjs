@@ -72,9 +72,12 @@ test("gas options survive explorer errors and bound optional token discovery", a
   const rateLimited = () => new RpcRequestError({ url: "https://rpc.example.test", status: 429, body: {}, error: { code: -32007, message: "request rate exceeded" } });
   let explorerRequests = 0, cancelled = false, pageSize = optional.length, nextPage = true;
   const explorerDeadline = new AbortController(), timeout = AbortSignal.timeout;
-  let explorerAborted = false;
+  let explorerAborted = false, useExplorerDeadline = true;
   t.mock.method(AbortSignal, "timeout", ms => {
-    if (ms === 5_000 && explorerFailure === "timeout") return explorerDeadline.signal;
+    if (ms === 5_000 && explorerFailure === "timeout" && useExplorerDeadline) {
+      useExplorerDeadline = false;
+      return explorerDeadline.signal;
+    }
     return timeout(ms);
   });
   t.mock.method(globalThis, "fetch", async (url, { signal }) => {
@@ -313,15 +316,20 @@ test("gas options abort a hanging fee or paymaster read and keep the priced opti
   assert.equal(aborted, 4);
 });
 
-test("stalled seed reads leave other slots available for explorer tokens", { timeout: 2_000 }, async t => {
+test("stalled token reads leave or release queue slots for explorer tokens", { timeout: 2_000 }, async t => {
   const ctx = new Ctx(structuredClone(MAINNET)), optional = indivisible;
   const wcent = ctx.config.manifest.contracts.wcent.address;
-  let deadline;
+  let deadline, mode;
+  const slowTokens = ["0x0000000000000000000000000000000000000011", "0x0000000000000000000000000000000000000012"];
   const timeout = AbortSignal.timeout;
-  t.mock.method(AbortSignal, "timeout", ms => ms === 45_000 ? deadline.signal : timeout(ms));
-  ctx.indexer.sampleAssetAddresses = async () => ({ addresses: [optional], truncated: false });
-  let mode, stalled, optionalBalance;
-  ctx.deadlineClient = () => ({
+  t.mock.method(AbortSignal, "timeout", ms => {
+    if (ms === 45_000) return mode === "all-price" ? AbortSignal.any([deadline.signal, timeout(500)]) : deadline.signal;
+    return timeout(mode === "all-price" && ms === 5_000 ? 50 : ms);
+  });
+  ctx.indexer.sampleAssetAddresses = async () => ({ addresses: mode === "all-price" ? [...slowTokens, optional] : [optional], truncated: false });
+  let stalled, optionalBalance;
+  const stalledPrices = [];
+  ctx.deadlineClient = signal => ({
     getBlock: async () => ({ baseFeePerGas: 1n }),
     getBalance: async () => 1n,
     readContract: async ({ address, functionName, args }) => {
@@ -332,7 +340,8 @@ test("stalled seed reads leave other slots available for explorer tokens", { tim
         case "maxVerificationGas": return 1_000_000n;
         case "requiredPaymentUsdc": return 50_000n;
         case "decimals":
-          if (mode === "price" && address === usdc) {
+          if ((mode === "price" && address === usdc) || (mode === "all-price" && address !== optional)) {
+            stalledPrices.push(signal);
             stalled.resolve();
             return new Promise(() => {});
           }
@@ -354,19 +363,26 @@ test("stalled seed reads leave other slots available for explorer tokens", { tim
     },
   });
   const client = await connect(t, ctx);
-  for (mode of ["price", "balance"]) {
+  for (mode of ["all-price", "price", "balance"]) {
     deadline = new AbortController();
     stalled = Promise.withResolvers();
     optionalBalance = Promise.withResolvers();
     const response = client.callTool({ name: "get_gas_payment_options", arguments: { address: account } });
     await stalled.promise;
-    await optionalBalance.promise;
+    assert.equal(await Promise.race([optionalBalance.promise.then(() => true), response.then(() => false)]), true);
     await new Promise(resolve => setImmediate(resolve));
+    if (mode === "all-price") {
+      assert.ok(stalledPrices.filter(signal => signal.aborted).length >= 4);
+    }
     deadline.abort();
     const result = data(await response);
     assert.deepEqual(result.options.map(option => option.token),
-      mode === "price" ? ["CENT", "WCENT", "OPTIONAL"] : ["CENT", "USDC", "WCENT", "OPTIONAL"]);
-    assert.deepEqual(result.temporarily_unavailable, mode === "price" ? [usdc] : []);
+      mode === "all-price" ? ["CENT", "OPTIONAL"] : mode === "price" ? ["CENT", "WCENT", "OPTIONAL"] : ["CENT", "USDC", "WCENT", "OPTIONAL"]);
+    if (mode === "all-price") {
+      const seeds = Object.values(ctx.config.manifest.canonicalTokens).map(pin => getAddress(pin.address));
+      assert.deepEqual(new Set(result.temporarily_unavailable), new Set([getAddress(usdc), getAddress(wcent), ...seeds, ...slowTokens]));
+    }
+    else assert.deepEqual(result.temporarily_unavailable, mode === "price" ? [usdc] : []);
     if (mode === "balance") assert.equal(result.options.find(option => option.token === "USDC").balance_available, false);
     assert.equal(result.options.find(option => option.token === "OPTIONAL").balance_available, true);
   }

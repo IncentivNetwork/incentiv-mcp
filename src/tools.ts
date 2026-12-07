@@ -95,6 +95,8 @@ async function parseTokenAmount(ctx: Ctx, tokenRef: string, amount: string): Pro
   return { token, raw };
 }
 
+const GAS_OPTION_READ_TIMEOUT_MS = 5_000;
+
 async function tokenBalance(ctx: Pick<Ctx, "client">, token: TokenInfo, account: Address): Promise<bigint> {
   if (token.address === NATIVE) return ctx.client.getBalance({ address: account });
   return ctx.client.readContract({ address: token.address as Address, abi: erc20Abi, functionName: "balanceOf", args: [account] });
@@ -614,6 +616,24 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         ? Promise.resolve(undefined)
         : Promise.race([read(), expired]);
       const rpc = { config: cfg, client: ctx.deadlineClient(signal) };
+      // Release each price or balance slot promptly if a token stalls, so queued tokens can still be tried.
+      const withinSlot = async <T>(read: (client: typeof rpc, signal: AbortSignal) => Promise<T>) => {
+        if (signal.aborted) return;
+        const finished = new AbortController();
+        const slot = AbortSignal.any([signal, finished.signal, AbortSignal.timeout(GAS_OPTION_READ_TIMEOUT_MS)]);
+        const expired = new Promise<undefined>(resolve => slot.addEventListener("abort", () => resolve(undefined), { once: true }));
+        try {
+          return await Promise.race([
+            read({ config: cfg, client: ctx.deadlineClient(slot) }, slot).catch(error => {
+              if (!slot.aborted) throw error;
+              return undefined;
+            }),
+            expired,
+          ]);
+        } finally {
+          finished.abort();
+        }
+      };
       const transportFallback = (error: unknown) => {
         if (!signal.aborted && !isTransportFailure(error)) throw error;
         return undefined;
@@ -622,7 +642,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const discover = withinDeadline(() => ctx.indexer.sampleAssetAddresses(maxAdditionalTokens + configuredTokens.length + 2, signal))
         .catch(() => undefined);
       const readBalance = (token: TokenInfo) => account
-        ? withinDeadline(() => tokenBalance(rpc, token, account)).catch(() => undefined)
+        ? withinSlot(client => tokenBalance(client, token, account)).catch(() => undefined)
         : undefined;
       const priceNative = async () => {
         const fees = await withinDeadline(() => getFees(rpc)).catch(transportFallback);
@@ -663,10 +683,10 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         const readPrice = async (address: Address) => {
           if (!pricing) return {};
           try {
-            const priced = await withinDeadline(async () => {
-              const token = await ctx.resolveToken(address, { loadExplorer: false, client: rpc.client });
-              signal.throwIfAborted();
-              return { token, amount: await computeGasTokenAmount(rpc, pricing.pmCfg, token, pricing.requiredUsdc) };
+            const priced = await withinSlot(async (scopedRpc, slotSignal) => {
+              const token = await ctx.resolveToken(address, { loadExplorer: false, client: scopedRpc.client });
+              slotSignal.throwIfAborted();
+              return { token, amount: await computeGasTokenAmount(scopedRpc, pricing.pmCfg, token, pricing.requiredUsdc) };
             });
             if (!priced) return { unavailable: address };
             const balance = queueBalance(async () => readBalance(priced.token));
