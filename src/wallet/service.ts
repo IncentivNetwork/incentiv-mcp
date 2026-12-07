@@ -113,7 +113,9 @@ export class WalletService {
       if (r.approval && !approved) throw new WalletError("approval_required", `Exact-operation approval expired or policy changed; reservation preserved${replace}`);
     };
     permitted();
-    if (!covers(balances, journal, validated.spend, r)) throw new WalletError("policy_denied", "Balance cannot cover input plus maximum gas beside other pending operations");
+    if (!covers(balances, journal, validated.spend, r)) throw new WalletError("policy_denied", revocationDraft
+      ? "Native CENT balance cannot cover maximum revocation gas. Nothing was signed"
+      : "Balance cannot cover input plus maximum gas beside other pending operations");
     if (state.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", revocationDraft
       ? "Gas fee no longer covers the current base fee. Nothing was signed. Review revocation again"
       : "Gas fee no longer covers the current base fee");
@@ -710,6 +712,7 @@ export class WalletService {
       const { record, registry } = review;
       const changed = () => new WalletError("approval_required", "Registry consent, account nonce or wallet policy changed. Nothing was signed. Review revocation again");
       const checkReview = async (state: ChainState) => {
+        if (!state.deployed) throw new WalletError("validation_failed", "The agent account is no longer deployed. Nothing was signed. Review revocation again once the account is deployed");
         const nonce = (await this.chain.registryConsentNonce(s.envelope, state)).toString();
         if (record.nonce !== state.nonce.toString() || nonce !== record.intent.registryNonce ||
           digest(this.consentsAt(journal, registry, nonce, state.timestamp)) !== digest(review.outstanding)) throw changed();
@@ -720,7 +723,7 @@ export class WalletService {
       await checkReview(await this.chain.state(s.envelope));
       await journal.reserveNewOperation();
       await this.revalidate(s, journal, record);
-      // The registry and EntryPoint can advance while the bundler simulates the reviewed bytes.
+      // Deployment or nonce state can change while the bundler simulates the reviewed bytes.
       const state = await this.chain.state(s.envelope);
       await checkReview(state);
       await this.chain.assertCanonicalSnapshot(state).catch(rethrowSnapshotError);

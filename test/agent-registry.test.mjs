@@ -1906,6 +1906,11 @@ test("revocation refusals describe the unsigned review before signing", async t 
       return true;
     });
   };
+  const balances = f.chain.balances;
+  f.chain.balances = async () => ({ native: "0" });
+  await rejectedDraft(() => f.service.reviewAgentConsentRevocation(), "policy_denied", /Native CENT balance cannot cover maximum revocation gas/);
+  f.chain.balances = balances;
+
   const verify = f.chain.verifyRegistry;
   f.chain.verifyRegistry = async () => { throw new WalletError("registry_link_changed", "Reviewed registry nonce changed"); };
   await rejectedDraft(() => f.service.reviewAgentConsentRevocation(), "registry_link_changed", /nonce changed/);
@@ -1975,6 +1980,20 @@ test("revocation leaves a transfer reopened during revalidation in charge of its
     const records = (await Journal.open(s)).data.records;
     assert.deepEqual(records.map(r => [r.requestId, r.status, r.nonce]), [[transferId, "submission_unknown", "0"]]);
   });
+});
+
+test("a deployment rollback during revocation simulation leaves no signed request", async t => {
+  const f = await signedLinkFixture(t), state = f.chain.state;
+  let deployed = true;
+  f.chain.state = async () => ({ ...await state(), deployed, nonce: 0n });
+  f.chain.registryConsentNonce = async () => 0n;
+  const review = await f.service.reviewAgentConsentRevocation();
+  f.chain.simulate = async () => { deployed = false; };
+
+  await assert.rejects(f.service.revokeAgentConsent(review, password),
+    error => error.code === "validation_failed" && /no longer deployed.*Nothing was signed/.test(error.detail));
+  assert.equal(f.submissions.length, 0);
+  assert.deepEqual(await f.store.session(async s => (await Journal.open(s)).data.records), []);
 });
 
 test("a base fee rise during revocation simulation prevents signing", async t => {
