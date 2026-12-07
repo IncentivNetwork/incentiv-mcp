@@ -3847,14 +3847,53 @@ test("credential storage failure at paid write or completion preserves its cause
   assert.equal(signed.status, "signed");
   assert.equal(signed.attempts, 0);
 
-  // Also verify completion propagates credential storage failure immediately without retrying as lock busy.
+  // Transient credential storage failure during paid POST completion recovers without resending.
+  const f2 = await x402Fixture(t), original2 = f2.service.http, session2 = f2.store.session.bind(f2.store);
+  let postFailCreds = false, postOnce = false, postPaidCalls = 0;
+  t.mock.method(f2.store, "session", async work => {
+    if (postFailCreds) {
+      if (postOnce) postFailCreds = false;
+      throw new WalletError("wallet_locked", "OS credential storage is unavailable or locked");
+    }
+    return session2(work);
+  });
+  f2.service.http = async req => {
+    const answer = await original2(req);
+    if (req.headers?.["payment-signature"]) {
+      postPaidCalls++;
+      postFailCreds = true; postOnce = true;
+    }
+    return answer;
+  };
+  const postArgs = { url: URL_, request_id: randomUUID(), method: "POST", body: "{}", max_amount: "0.05" };
+  const recovered = await f2.service.payX402(postArgs);
+  assert.equal(postPaidCalls, 1);
+  assert.equal(recovered.status, "submitted");
+  assert.equal(recovered.content.text, '{"tempC":21}');
+  assert.equal((await f2.service.operation(postArgs.request_id)).transaction_hash, `0x${"ab".repeat(32)}`);
+
+  // Persistent credential storage failure at completion preserves its cause and warns the payment may have been sent.
+  const now = performance.now.bind(performance);
+  let skew = 0;
+  t.mock.method(performance, "now", () => now() + skew);
+  t.mock.method(f.store, "session", async work => {
+    if (failCreds) {
+      skew += 3_000;
+      throw new WalletError("wallet_locked", "OS credential storage is unavailable or locked");
+    }
+    return session(work);
+  });
   once = false;
   f.service.http = async req => {
     const answer = await original(req);
     if (req.headers?.["payment-signature"]) failCreds = true;
     return answer;
   };
-  await assert.rejects(f.service.payX402(args), e => e.code === "wallet_locked" && /OS credential storage is unavailable or locked/.test(e.message));
+  await assert.rejects(f.service.payX402(args), e =>
+    e.code === "wallet_locked" &&
+    /OS credential storage is unavailable or locked/.test(e.message) &&
+    /payment may already have been sent/.test(e.message) &&
+    /get_agent_operation/.test(e.message));
 });
 
 test("a busy wallet after an unpaid answer points the caller to the seller, not get_agent_operation", async t => {
