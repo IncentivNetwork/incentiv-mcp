@@ -1,4 +1,4 @@
-import { AGENT_LINK_MIN_SECONDS, assertRegistryApproved, isRegistryIntent, registryCapability, linkBlocker } from "../agent-registry.js";
+import { AGENT_LINK_MIN_SECONDS, MAX_BLOCK_AGE_SECONDS, assertRegistryApproved, isRegistryIntent, registryCapability, linkBlocker } from "../agent-registry.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { formatUnits, getAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
@@ -643,8 +643,9 @@ export class WalletService {
         assertSpendPolicyLive(limits);
         const registry = registryCapability(this.ctx.config).proxy.address.toLowerCase();
         const nonce = consent.nonce.toString(), deadline = consent.deadline.toString();
+        const cutoff = consentRetentionCutoff();
         const outstanding = (journal.data.agentConsents ?? []).filter(issued =>
-          BigInt(issued.deadline) > BigInt(Math.floor(Date.now() / 1000)) && issued.digest !== consent.digest);
+          BigInt(issued.deadline) >= cutoff && issued.digest !== consent.digest);
         // A registry nonce can roll back. Keep consent metadata through the signed deadline.
         if (outstanding.length >= 256) throw new WalletError("policy_denied", "The wallet has 256 unexpired registry consents recorded. Wait for a recorded consent to expire before signing another");
         journal.data.agentConsents = [...outstanding, { registry, parent: requested.toLowerCase(), nonce, deadline, digest: consent.digest }];
@@ -664,9 +665,9 @@ export class WalletService {
         next_action: "Give this URL to the user and tell them the connection is permanent: once made, neither Portal nor this wallet offers a way to disconnect it. In Portal they trust this agent, then submit the connection from their account and pay its fee. Do not call link_agent. Check get_agent_registry_status afterwards. The request expires at agent_deadline, which is never later than local policy expiry, or earlier if this agent's registry nonce changes. To withdraw outstanding requests, use wallet agent-consent revoke in your local terminal." };
     });
   }
-  private consentsAt(journal: Journal, registry: string, nonce: string) {
-    const now = BigInt(Math.floor(Date.now() / 1000));
-    return (journal.data.agentConsents ?? []).filter(consent => consent.registry === registry && consent.nonce === nonce && BigInt(consent.deadline) > now);
+  private consentsAt(journal: Journal, registry: string, nonce: string, blockTime: number) {
+    return (journal.data.agentConsents ?? []).filter(consent =>
+      consent.registry === registry && consent.nonce === nonce && BigInt(consent.deadline) >= BigInt(blockTime));
   }
 
   async reviewAgentConsentRevocation() {
@@ -687,7 +688,7 @@ export class WalletService {
       const validated = validateOperation(this.ctx.config, s.envelope, intent, record.operation, { nonce: state.nonce, deployed: true, hash: built.userOpHash });
       record.reservation = validated.spend;
       await this.revalidate(s, journal, record);
-      return { record, registry, outstanding: this.consentsAt(journal, registry, nonce), policyDigest: digest(s.envelope.policy), expiresAt: Date.now() + 300_000 };
+      return { record, registry, outstanding: this.consentsAt(journal, registry, nonce, state.timestamp), policyDigest: digest(s.envelope.policy), expiresAt: Date.now() + 300_000 };
     });
   }
 
@@ -699,20 +700,20 @@ export class WalletService {
       if (holder) throw mainNoncePending(holder, "retry revocation");
       const { record, registry } = review;
       const changed = () => new WalletError("approval_required", "Registry consent, account nonce or wallet policy changed. Nothing was signed. Review revocation again");
-      const checkNonces = async (state: ChainState) => {
-        if (record.nonce !== state.nonce.toString() ||
-          (await this.chain.registryConsentNonce(s.envelope, state)).toString() !== record.intent.registryNonce) throw changed();
+      const checkReview = async (state: ChainState) => {
+        const nonce = (await this.chain.registryConsentNonce(s.envelope, state)).toString();
+        if (record.nonce !== state.nonce.toString() || nonce !== record.intent.registryNonce ||
+          digest(this.consentsAt(journal, registry, nonce, state.timestamp)) !== digest(review.outstanding)) throw changed();
       };
       if (record.intent.kind !== "revoke_agent_consent" || !record.operation || !record.userOpHash ||
         review.policyDigest !== digest(s.envelope.policy) || review.expiresAt <= Date.now() ||
-        registry !== registryCapability(this.ctx.config).proxy.address.toLowerCase() ||
-        digest(this.consentsAt(journal, registry, record.intent.registryNonce!)) !== digest(review.outstanding)) throw changed();
-      await checkNonces(await this.chain.state(s.envelope));
+        registry !== registryCapability(this.ctx.config).proxy.address.toLowerCase()) throw changed();
+      await checkReview(await this.chain.state(s.envelope));
       await journal.reserveNewOperation();
       await this.revalidate(s, journal, record);
       // The registry and EntryPoint can advance while the bundler simulates the reviewed bytes.
       const state = await this.chain.state(s.envelope);
-      await checkNonces(state);
+      await checkReview(state);
       await this.chain.assertCanonicalSnapshot(state).catch(rethrowSnapshotError);
       const checkExpiry = () => {
         if (review.expiresAt <= Date.now()) throw new WalletError("approval_required", "Revocation review expired. Review revocation again");
@@ -731,9 +732,9 @@ export class WalletService {
 
   private consentParentsOutsidePolicy(journal: Journal, limits: Limits) {
     const registry = this.ctx.config.manifest.agentRegistry?.proxy.address.toLowerCase();
-    const now = BigInt(Math.floor(Date.now() / 1000));
+    const cutoff = consentRetentionCutoff();
     return [...new Set((journal.data.agentConsents ?? []).filter(consent =>
-      consent.registry === registry && BigInt(consent.deadline) > now && !registryParentAllowed(limits, consent.parent)).map(consent => consent.parent))];
+      consent.registry === registry && BigInt(consent.deadline) >= cutoff && !registryParentAllowed(limits, consent.parent)).map(consent => consent.parent))];
   }
 
   async agentConsentsRemovedBy(limits: Limits) {
@@ -1742,6 +1743,11 @@ function assertDeploysOnce(deployed: boolean, journal: Journal, current?: Operat
  * local policy. The user is allowed as long again to sign it.
  */
 const PORTAL_APPROVAL_WINDOW_SECONDS = 2 * AGENT_LINK_MIN_SECONDS;
+// Offline warnings and pruning allow for the lag accepted by fresh registry reads.
+function consentRetentionCutoff(): bigint {
+  return BigInt(Math.floor(Date.now() / 1000) - MAX_BLOCK_AGE_SECONDS);
+}
+
 function assertOutlastsApproval(limits: Limits) {
   if (limits.expiresAt && limits.expiresAt < Date.now() + PORTAL_APPROVAL_WINDOW_SECONDS * 1000) throw new WalletError("policy_expired", `Local wallet policy expires within ${PORTAL_APPROVAL_WINDOW_SECONDS / 60} minutes. A Portal approval lasts ${AGENT_LINK_MIN_SECONDS / 60} minutes from when it is signed, and link_agent refuses one that outlasts the policy. Renew it with incentiv-mcp setup in your local terminal`);
 }

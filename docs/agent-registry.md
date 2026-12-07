@@ -76,7 +76,10 @@ or policy refuses the review, use `incentiv-mcp setup` to re-enable the wallet o
 adjust the limits. An enabled wallet may revoke after policy expiry. Check
 `get_agent_operation` for confirmation. Revocation also covers consents issued
 before the wallet started tracking them. A parent can submit its consent first
-while revocation is pending, and completed connections remain permanent.
+while revocation is pending, and completed connections remain permanent. The
+registry invalidates the nonce current at execution. If the nonce advances after
+submission, a late revocation can invalidate the newer nonce and the wallet reports
+`registry_event_missing` for the reviewed nonce.
 
 If an operation succeeds on-chain but its registry event can't be found, it settles as `confirmed` with `registry_error: registry_event_missing`; check `get_agent_registry_status` before relying on it. A failed on-chain execution consumes the user-operation nonce and gas but does not consume registry consent. If abandoning the approval, use Portal's **Cancel outstanding approvals**, which sends `invalidateNonce()` from the parent and invalidates all its pending approvals. Clearing JSON or cancelling a local request does not revoke on-chain consent.
 

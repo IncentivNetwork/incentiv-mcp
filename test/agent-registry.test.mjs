@@ -1961,6 +1961,28 @@ test("consent at an earlier registry nonce stays in the review after a rollback"
   assert.deepEqual(outstanding.map(item => item.digest), [digestToSign]);
 });
 
+test("wallet clock skew does not drop consent before it expires on chain", async t => {
+  const f = await signedLinkFixture(t), state = f.chain.state;
+  const now = Math.floor(Date.now() / 1000), deadline = now - 60;
+  let timestamp = now - 120;
+  f.chain.state = async () => ({ ...await state(), deployed: true, timestamp });
+  f.chain.registryConsentNonce = async () => 4n;
+  const earlier = {
+    registry: cap.proxy.address.toLowerCase(), parent: agent.toLowerCase(), nonce: "4",
+    deadline: String(deadline), digest: digest("earlier consent"),
+  };
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    journal.data.agentConsents = [earlier];
+    await journal.save();
+  });
+  assert.ok((await f.service.agentConsentsRemovedBy(limits)).includes(agent.toLowerCase()));
+  assert.equal((await f.service.signAgentLink(parent)).agent_signed, true);
+  assert.ok((await f.service.reviewAgentConsentRevocation()).outstanding.some(item => item.digest === earlier.digest));
+  timestamp = deadline + 1;
+  assert.ok(!(await f.service.reviewAgentConsentRevocation()).outstanding.some(item => item.digest === earlier.digest));
+});
+
 test("registry revocation verifies the voided nonce, registry, and agent in the receipt", () => {
   const revocation = intentSchema.parse({ intentSchemaVersion: 1, kind: "revoke_agent_consent", token: "native",
     amount: "0", gasToken: "native", slippageBps: 0, feeTier: 3000, registryNonce: "4" });

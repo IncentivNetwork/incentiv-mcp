@@ -199,7 +199,7 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
   if (args.join(" ") === "agent-consent revoke") {
     requireTerminal();
     const review = await service.reviewAgentConsentRevocation();
-    console.error("Revocation spends native gas and invalidates all outstanding consents at this registry nonce. Existing connections remain permanent.");
+    console.error("Revocation spends native gas and invalidates the registry nonce current at execution. If the nonce changes after submission, it can invalidate the newer nonce. Existing connections remain permanent.");
     console.error(JSON.stringify({ registry: review.registry, outstanding: review.outstanding, operation: review.record }, null, 2));
     if (await textPrompt("Type REVOKE to authorize this registry operation: ") !== "REVOKE") throw new WalletError("policy_denied", "Revocation cancelled");
     const administration = await secretPrompt("Existing wallet administration passphrase: ");
