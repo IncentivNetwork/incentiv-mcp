@@ -1200,10 +1200,13 @@ export class WalletService {
   }
 
   private async finishX402Redelivery(journal: Journal, r: OperationRecord, req: X402Request, response?: HttpResponse) {
+    const served = response !== undefined && httpSucceeded(response.status) && !response.incomplete;
     if (r.status !== "confirmed" && r.status !== "submitted") {
-      return { ...x402Result(r), content_delivered: false, next_action: "The payment status changed while waiting for the seller. Check get_agent_operation before retrying." };
+      // As with a first delivery, an answer the seller served is already here, so it goes back with the new status.
+      if (served && !r.delivered) { r.delivered = true; r.sequence = ++journal.data.sequence; await journal.save(); }
+      return { ...x402Result(r), content_delivered: served, ...(served ? { content: responseContent(response) } : {}), next_action: "The payment status changed while waiting for the seller. Check get_agent_operation before retrying." };
     }
-    if (response && httpSucceeded(response.status) && !response.incomplete) {
+    if (served) {
       r.delivered = true; r.sequence = ++journal.data.sequence; await journal.save();
       return { ...x402Result(r), content_delivered: true, content: responseContent(response), next_action: "This payment had settled without its answer; the seller has now served it. Nothing more was paid." };
     }

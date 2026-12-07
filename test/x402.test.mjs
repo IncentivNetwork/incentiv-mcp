@@ -4013,6 +4013,35 @@ test("x402 keeps the seller answer and receipt hint when cancellation starts dur
   assert.equal(record.transactionHash, `0x${"ab".repeat(32)}`);
 });
 
+test("x402 keeps a redelivered answer when the payment status changes during the request", async t => {
+  const f = await x402Fixture(t), original = f.service.http;
+  let lose = true;
+  f.service.http = async req => {
+    if (!req.headers?.["payment-signature"]) return original(req);
+    if (lose) return { ...await original(req), truncated: true, incomplete: true };
+    await req.authorizeWrite(() => {});
+    // A status lookup meanwhile finds a reorganization and moves the settled payment to its signed cancellation.
+    await f.store.session(async s => {
+      const journal = await Journal.open(s);
+      await journal.transition(journal.data.records[0], "superseding");
+    });
+    return original(req);
+  };
+  const args = { url: URL_, request_id: randomUUID(), max_amount: "0.05" };
+  assert.equal((await f.service.payX402(args)).content, undefined);
+  assert.equal((await f.records())[0].delivered, undefined);
+  await f.settle({ success: true, actualGasCost: 1n, transactionHash: `0x${"ab".repeat(32)}` });
+  assert.equal((await f.service.operation(args.request_id)).status, "confirmed");
+  lose = false;
+  const redelivery = await f.service.payX402(args);
+  assert.equal(redelivery.status, "superseding");
+  assert.equal(redelivery.content_delivered, true);
+  assert.equal(redelivery.content.text, '{"tempC":21}');
+  assert.match(redelivery.next_action, /status changed/);
+  const [record] = await f.records();
+  assert.equal(record.delivered, true);
+});
+
 test("a dead x402 owner leaves a paid POST uncertain without sending it twice", async t => {
   const { hostIdentity } = await import("../src/wallet/files.ts");
   const f = await x402Fixture(t), id = randomUUID();
