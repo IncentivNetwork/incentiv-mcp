@@ -37,6 +37,7 @@ const linkRefusal = (status: object, [code, message]: [string, string]) => ({ ..
 // Longer than normal request and wallet-session waits, but finite even if the recorded PID still exists.
 const X402_FLIGHT_MAX_AGE_MS = 10 * 60_000;
 const X402_COMPLETION_RETRY_MS = 30_000;
+const X402_WRITE_BUSY = "Another wallet operation held the wallet when this x402 request was due to be sent, so this attempt sent nothing and paid nothing. Retry with the same request ID: it reuses any payment already signed for it, and an unsent payment expires unpaid";
 type X402Flight = NonNullable<JournalData["x402Flights"]>[number];
 type HttpOutcome = { response: HttpResponse } | { error: unknown };
 type X402Dispatch = {
@@ -834,7 +835,9 @@ export class WalletService {
         let writeSession: Promise<void> | undefined;
         const outcome = await this.http({
           ...request, authorizeWrite: write => {
+            let entered = false;
             writeSession = authenticated(async (s, journal) => {
+              entered = true;
               const checkDeadline = await authorize(s, journal);
               await s.assertOwned();
               // Emergency disable writes its marker without taking the wallet lock.
@@ -843,6 +846,10 @@ export class WalletService {
               assertX402Active(request.signal);
               checkDeadline();
               write();
+            }).catch((error: unknown) => {
+              // A lock held elsewhere stopped only this send. Earlier phases may already have signed a payment.
+              if (!entered && error instanceof WalletError && error.code === "wallet_locked") throw new WalletError("wallet_locked", X402_WRITE_BUSY);
+              throw error;
             });
             return writeSession;
           },

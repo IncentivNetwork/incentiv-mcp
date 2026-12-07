@@ -3798,6 +3798,33 @@ test("x402 records a fast paid response after its write lock releases and retrie
   assert.equal((await f.service.operation(id)).transaction_hash, `0x${"ab".repeat(32)}`);
 });
 
+test("a busy wallet at the paid write keeps the signed payment and says this attempt sent nothing", async t => {
+  const f = await x402Fixture(t), original = f.service.http, session = f.store.session.bind(f.store);
+  let busy = false, writes = 0;
+  t.mock.method(f.store, "session", async work => {
+    if (busy) {
+      busy = false;
+      throw new WalletError("wallet_locked", "Another wallet operation is in progress. Nothing was changed; retry shortly (reusing a request ID is safe)");
+    }
+    return session(work);
+  });
+  f.service.http = async req => {
+    if (!req.headers?.["payment-signature"]) return original(req);
+    busy = true;
+    return req.authorizeWrite(() => { writes++; });
+  };
+  const args = { url: URL_, request_id: randomUUID(), max_amount: "0.05" };
+  await assert.rejects(f.service.payX402(args), e => e.code === "wallet_locked" && /sent nothing/.test(e.message) && !/Nothing was changed/.test(e.message));
+  assert.equal(writes, 0);
+  const [signed] = await f.records();
+  assert.equal(signed.status, "signed");
+  assert.equal(signed.attempts, 0);
+  f.service.http = original;
+  assert.equal((await f.service.payX402(args)).status, "submitted");
+  assert.equal(f.seen.payments.length, 1);
+  assert.deepEqual(f.seen.payments[0].payload.userOperation, signed.operation);
+});
+
 test("an x402 request loses write and completion authority when its claim is replaced", async t => {
   const f = await x402Fixture(t), original = f.service.http;
   const request = { url: URL_, request_id: randomUUID(), max_amount: "0.05" };
