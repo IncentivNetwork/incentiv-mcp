@@ -1238,7 +1238,13 @@ export class WalletService {
       const approvedAt = Date.now();
       assertSpendPolicyLive(limits, r, approvedAt);
       assertReviewCurrent(r, approvedAt);
-      r.approval = { intentHash: r.intentHash, userOpHash: r.userOpHash, operationDigest: digest(unsigned), policyDigest, expiresAt: Math.min(approvedAt + 300_000, limits.expiresAt ?? Infinity, r.deadline ? (r.deadline - MIN_SWAP_REMAINING_SECONDS) * 1000 : Infinity), ...(liveTest ? { liveTest: { requestId: r.requestId, policyDigest } } : {}) };
+      const usableUntil = r.deadline ? (r.deadline - MIN_SWAP_REMAINING_SECONDS) * 1000 : Infinity;
+      if (usableUntil <= Math.max(approvedAt, fresh.timestamp * 1000)) {
+        if (r.intent.kind === "link_agent") throw new WalletError("registry_approval_expired", "The reviewed Portal approval expired or is too close to expiry. Obtain a fresh Portal approval and use a new request ID");
+        throw new WalletError("approval_required", "The reviewed swap deadline passed or is too close. Retry with the same request ID to review a fresh swap");
+      }
+      const expiresAt = Math.min(approvedAt + 300_000, limits.expiresAt ?? Infinity, usableUntil);
+      r.approval = { intentHash: r.intentHash, userOpHash: r.userOpHash, operationDigest: digest(unsigned), policyDigest, expiresAt, ...(liveTest ? { liveTest: { requestId: r.requestId, policyDigest } } : {}) };
       r.sequence = ++journal.data.sequence; await journal.save();
     });
   }
