@@ -11,7 +11,7 @@ import { Ctx } from "../context.js";
 import { NetworkError } from "../network.js";
 import { BundlerUnavailableError, userOpToJson } from "../userop.js";
 import { publicWallet, unlockWallet, WalletError } from "./keystore.js";
-import { RpcDisagreementError } from "./errors.js";
+import { RpcDisagreementError, WalletLockBusyError } from "./errors.js";
 import { rpcOutage } from "./outage.js";
 import { localWalletStore, type WalletSession, type WalletStore } from "./store.js";
 import { archivedSchema, Journal, digest, holdsMainNonce, intentSchema, ownsNonce, pendingReservation, signedReplacements, terminal, unsignedReviewLapsed, type ArchivedMainOperation, type Intent, type OperationRecord } from "./journal.js";
@@ -960,7 +960,7 @@ export class WalletService {
               write();
             }).catch((error: unknown) => {
               // A lock held elsewhere stopped only this send. Earlier phases may already have signed a payment.
-              if (!entered && error instanceof WalletError && error.code === "wallet_locked") throw new WalletError("wallet_locked", X402_WRITE_BUSY);
+              if (!entered && error instanceof WalletLockBusyError) throw new WalletLockBusyError(X402_WRITE_BUSY);
               throw error;
             });
             return writeSession;
@@ -974,7 +974,7 @@ export class WalletService {
             entered = true;
             return complete(s, journal, outcome);
           }).catch((error: unknown) => {
-            if (!entered && error instanceof WalletError && error.code === "wallet_locked") return undefined;
+            if (!entered && error instanceof WalletLockBusyError) return undefined;
             throw error;
           });
         }, busy);

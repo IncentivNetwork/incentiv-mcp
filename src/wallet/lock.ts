@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { exists, hostIdentity, isExists, isMissing, readJson, removeOwned, writeNew } from "./files.js";
-import { WalletError } from "./keystore.js";
+import { WalletError, WalletLockBusyError } from "./errors.js";
 
 const lockSchema = z.strictObject({ token: z.string().uuid(), pid: z.number().int().positive(), host: z.string().min(1), startedAt: z.number().positive() });
 const gone = (pid: number) => {
@@ -53,7 +53,7 @@ export async function creationLock(root: string, timeoutMs = 10_000) {
         }
       }
     }
-    if (Date.now() >= deadline) throw new WalletError("wallet_locked", recovering
+    if (Date.now() >= deadline) throw new WalletLockBusyError(recovering
       ? "A lock recovery is in progress on this wallet; retry shortly, or inspect recovery evidence if this persists"
       // Not refreshed for a minute, yet its recorded process is alive: a hung owner, or its PID was reused.
       : stale ? "The wallet lock has not been refreshed for over a minute, but the process that took it still appears to run. If no wallet process is running, inspect recovery evidence; nothing was changed"

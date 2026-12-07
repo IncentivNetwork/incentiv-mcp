@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { RpcDisagreementError, WalletError } from "../src/wallet/errors.ts";
+import { RpcDisagreementError, WalletError, WalletLockBusyError } from "../src/wallet/errors.ts";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { BlockNotFoundError, encodeAbiParameters, encodeEventTopics, encodeFunctionData, erc20Abi, getAddress, HttpRequestError, parseAbiItem, recoverMessageAddress, RpcRequestError, TimeoutError } from "viem";
@@ -3773,10 +3773,10 @@ test("x402 records a fast paid response after its write lock releases and retrie
   t.mock.method(f.store, "session", async work => {
     if (open) {
       overlap = true;
-      throw new WalletError("wallet_locked", "The same session still holds the wallet lock. Nothing was changed");
+      throw new WalletLockBusyError("The same session still holds the wallet lock. Nothing was changed");
     }
     if (paidWrites && busyAttempts++ === 0) {
-      throw new WalletError("wallet_locked", "Another process holds the wallet lock. Nothing was changed");
+      throw new WalletLockBusyError("Another process holds the wallet lock. Nothing was changed");
     }
     open = true;
     try { return await session(work); } finally { open = false; }
@@ -3804,7 +3804,7 @@ test("a busy wallet at the paid write keeps the signed payment and says this att
   t.mock.method(f.store, "session", async work => {
     if (busy) {
       busy = false;
-      throw new WalletError("wallet_locked", "Another wallet operation is in progress. Nothing was changed; retry shortly (reusing a request ID is safe)");
+      throw new WalletLockBusyError("Another wallet operation is in progress. Nothing was changed; retry shortly (reusing a request ID is safe)");
     }
     return session(work);
   });
@@ -3825,6 +3825,38 @@ test("a busy wallet at the paid write keeps the signed payment and says this att
   assert.deepEqual(f.seen.payments[0].payload.userOperation, signed.operation);
 });
 
+test("credential storage failure at paid write or completion preserves its cause instead of reporting lock busy", async t => {
+  const f = await x402Fixture(t), original = f.service.http, session = f.store.session.bind(f.store);
+  let failCreds = false, once = false, writes = 0;
+  t.mock.method(f.store, "session", async work => {
+    if (failCreds) {
+      if (once) failCreds = false;
+      throw new WalletError("wallet_locked", "OS credential storage is unavailable or locked");
+    }
+    return session(work);
+  });
+  f.service.http = async req => {
+    if (!req.headers?.["payment-signature"]) return original(req);
+    failCreds = true; once = true;
+    return req.authorizeWrite(() => { writes++; });
+  };
+  const args = { url: URL_, request_id: randomUUID(), max_amount: "0.05" };
+  await assert.rejects(f.service.payX402(args), e => e.code === "wallet_locked" && /OS credential storage is unavailable or locked/.test(e.message) && !/sent nothing/.test(e.message));
+  assert.equal(writes, 0);
+  const [signed] = await f.records();
+  assert.equal(signed.status, "signed");
+  assert.equal(signed.attempts, 0);
+
+  // Also verify completion propagates credential storage failure immediately without retrying as lock busy.
+  once = false;
+  f.service.http = async req => {
+    const answer = await original(req);
+    if (req.headers?.["payment-signature"]) failCreds = true;
+    return answer;
+  };
+  await assert.rejects(f.service.payX402(args), e => e.code === "wallet_locked" && /OS credential storage is unavailable or locked/.test(e.message));
+});
+
 test("a busy wallet after an unpaid answer points the caller to the seller, not get_agent_operation", async t => {
   for (const method of ["GET", "POST"]) await t.test(method, async t => {
     const f = await x402Fixture(t), session = f.store.session.bind(f.store), now = performance.now.bind(performance);
@@ -3834,7 +3866,7 @@ test("a busy wallet after an unpaid answer points the caller to the seller, not 
       if (answered && busy) {
         // Each refused attempt moves the clock past the completion retry window.
         skew += 31_000;
-        throw new WalletError("wallet_locked", "Another wallet operation is in progress. Nothing was changed; retry shortly (reusing a request ID is safe)");
+        throw new WalletLockBusyError("Another wallet operation is in progress. Nothing was changed; retry shortly (reusing a request ID is safe)");
       }
       return session(work);
     });
