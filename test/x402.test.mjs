@@ -3850,6 +3850,67 @@ test("aged x402 claims from another host or a still-live PID allow safe recovery
   }
 });
 
+test("x402 operation status finds a confirmed receipt while the seller answer is pending", async t => {
+  const f = await x402Fixture(t), original = f.service.http;
+  const sent = Promise.withResolvers(), release = Promise.withResolvers();
+  f.service.http = async req => {
+    if (req.headers?.["payment-signature"]) {
+      await req.authorizeWrite(() => sent.resolve());
+      await release.promise;
+    }
+    return original(req);
+  };
+  const id = randomUUID();
+  const pending = f.service.payX402({ url: URL_, request_id: id, max_amount: "0.05" });
+  const transactionHash = `0x${"cd".repeat(32)}`;
+  try {
+    await Promise.race([sent.promise, pending]);
+    const [record] = await f.records();
+    assert.equal((await f.service.operation(id)).status, "submitting");
+    await f.settle({ success: true, actualGasCost: 1n, transactionHash });
+    const result = await f.service.operation(record.userOpHash);
+    assert.equal(result.status, "confirmed");
+    assert.equal(result.transaction_hash, transactionHash);
+  } finally {
+    release.resolve();
+    await pending;
+  }
+  const payment = await pending;
+  assert.equal(payment.status, "confirmed");
+  assert.equal(payment.settlement_confirmed, true);
+  assert.equal(payment.transaction_hash, transactionHash);
+  assert.equal(payment.content.text, '{"tempC":21}');
+});
+
+test("x402 cancellation before the seller write counts only the replacement attempt", async t => {
+  const f = await x402Fixture(t), original = f.service.http;
+  const connecting = Promise.withResolvers(), release = Promise.withResolvers();
+  let writes = 0;
+  f.service.http = async req => {
+    if (req.headers?.["payment-signature"]) {
+      connecting.resolve();
+      await release.promise;
+      await req.authorizeWrite(() => { writes++; });
+    }
+    return original(req);
+  };
+  const id = randomUUID();
+  const pending = f.service.payX402({ url: URL_, request_id: id, max_amount: "0.05" });
+  try {
+    await Promise.race([connecting.promise, pending]);
+    const [review] = (await f.service.reviewReplacement(id, true)).records;
+    assert.equal((await f.service.replace(id, password, digest(review))).status, "superseding");
+  } finally {
+    release.resolve();
+    await pending;
+  }
+  assert.equal(writes, 0);
+  assert.equal(f.seen.payments.length, 0);
+  const result = await f.service.operation(id);
+  assert.equal(result.status, "superseding");
+  assert.equal(result.attempts, 1);
+});
+
 test("x402 keeps the seller answer and receipt hint when cancellation starts during delivery", async t => {
   const f = await x402Fixture(t), original = f.service.http;
   const sent = Promise.withResolvers(), release = Promise.withResolvers();

@@ -236,7 +236,7 @@ export class WalletService {
     await journal.transition(r, status);
   }
 
-  private async reconcile(journal: Journal, forSpending = false): Promise<void> {
+  private async reconcile(journal: Journal, forSpending = false, requestedOperation?: string): Promise<void> {
     await this.reconcileSettlements(journal, forSpending);
     // Connections are permanent: an unlink an earlier build left awaiting approval can never be approved, so it is cancelled.
     for (const r of journal.data.records) if (r.intent.kind === "unlink_agent" && (r.status === "preparing" || r.status === "approval_required")) {
@@ -258,8 +258,12 @@ export class WalletService {
     let shared: Promise<ChainState> | undefined;
     const state = () => shared ??= this.chain.state(journal.session.envelope);
     for (const r of journal.data.records.filter(r => ownsNonce(r.status))) {
-      if (r.status === "submitting" && r.intent.kind === "x402_payment" &&
-        journal.data.x402Flights?.some(flight => flight.requestId === r.requestId)) continue;
+      const delivering = r.status === "submitting" && r.intent.kind === "x402_payment" &&
+        journal.data.x402Flights?.some(flight => flight.requestId === r.requestId);
+      // An explicit status lookup can find a receipt before the seller answers. Other wallet calls
+      // skip that lookup, and a missing receipt leaves the live delivery in submitting.
+      if (delivering && (requestedOperation === undefined ||
+        (requestedOperation !== r.requestId && requestedOperation !== r.userOpHash))) continue;
       if (r.status === "signed" && r.intent.kind === "x402_payment") await this.reconcileSignedX402(journal, r, state);
       if (!ownsNonce(r.status)) continue;
       if (r.status === "signed") {
@@ -271,7 +275,7 @@ export class WalletService {
         if (!current || current.nonce <= BigInt(r.nonce!)) continue;
         await journal.transition(r, "submission_unknown");
       }
-      if (r.status === "submitting") await journal.transition(r, "submission_unknown");
+      if (r.status === "submitting" && !delivering) await journal.transition(r, "submission_unknown");
       try {
         const searched = searchProgress(r);
         // Search each signed candidate independently. Report lookup failures only if none yields a receipt.
@@ -1282,14 +1286,20 @@ export class WalletService {
     const statusChanged = r.status !== "submitting";
     const checkStatus = "The payment status changed while waiting for the seller. Check get_agent_operation before retrying.";
     if ("error" in outcome) {
-      if (statusChanged) return { ...x402Result(r), next_action: checkStatus };
       const error = outcome.error;
       if (neverSent(error)) {
-        r.attempts--; await journal.transition(r, before);
+        r.attempts--;
+        if (statusChanged) {
+          r.sequence = ++journal.data.sequence;
+          await journal.save();
+          return { ...x402Result(r), next_action: checkStatus };
+        }
+        await journal.transition(r, before);
         if (error instanceof WalletError && error.code === "x402_payment_expired") return this.pastDeadlineX402(journal, r);
         if (error instanceof WalletError) throw error;
         throw new WalletError("x402_request_failed", `The seller could not be reached, so this attempt sent nothing: ${error instanceof Error ? error.message.slice(0, 200) : "unknown error"}. ${before === "signed" ? "Retry with the same request ID while the deadline is open; an unsent payment expires unpaid." : X402_UNKNOWN_ACTION(r.requestId)}`);
       }
+      if (statusChanged) return { ...x402Result(r), next_action: checkStatus };
       r.lastError = "submission_unknown"; await journal.transition(r, "submission_unknown");
       return { ...x402Result(r), next_action: `The seller did not answer, so the payment may or may not settle. ${replayable(req) ? "Retry pay_x402_resource with the same request ID while the deadline is open; " : ""}${X402_UNKNOWN_ACTION(r.requestId)}` };
     }
@@ -1353,8 +1363,8 @@ export class WalletService {
   }
   async operation(id: string) {
     return this.store.session(async s => {
-      const journal = await Journal.open(s); await this.reconcile(journal);
       const key = id.toLowerCase();
+      const journal = await Journal.open(s); await this.reconcile(journal, false, key);
       const r = journal.data.records.find(r => r.requestId === key || r.userOpHash === key ||
         r.replacement?.userOpHash === key || signedReplacements(r).some(candidate => candidate.userOpHash === key));
       const archived = r ? undefined : journal.data.archived?.find(a => a.requestId === key || a.userOpHash === key ||
