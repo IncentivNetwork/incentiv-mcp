@@ -3757,6 +3757,9 @@ test("listingToSend leaves out listing data at each limit and keeps it just with
   assert.equal(send(withProof(8193)), undefined, "listing data over the journal's limit is left out");
   const cyclic = { bazaar: {} }; cyclic.bazaar.self = cyclic.bazaar;
   assert.equal(send(cyclic), undefined, "listing data that cannot be serialized is left out");
+  assert.equal(listingToSend(listing(100), undefined, () => {
+    throw new RangeError("Maximum call stack size exceeded");
+  }), undefined, "listing data that cannot be serialized in the header is left out");
   const line = Buffer.byteLength("payment-signature: \r\n");
   assert.ok(send(listing(100), 8192 - line), "a header line of exactly 8 KiB is kept");
   assert.equal(send(listing(100), 8193 - line), undefined, "a longer header line is left out");
@@ -3834,13 +3837,14 @@ test("a seller on the stock x402 middleware accepts the repeated extensions, and
 
 test("discovery marks listings whose URL is a route template", async () => {
   const items = [
-    { resource: "https://api.example.com/forecast/:city", accepts: [requirements] },
+    { resource: "https://api.example.com/forecast/:city", accepts: [requirements], extensions: { bazaar: { routeTemplate: "/forecast/:city" } } },
+    { resource: "https://api.example.com/files/:readme", accepts: [requirements] },
     { resource: `${URL_}/a:b`, accepts: [requirements] },
     { resource: "https://api.example.com/forecast/city-:name.json", accepts: [requirements], extensions: { bazaar: { routeTemplate: "/forecast/city-:name.json" } } },
     { resource: "https://api.example.com/forecast/city:kyiv", accepts: [requirements], extensions: { bazaar: { routeTemplate: "/other/city-:name" } } },
     { resource: "https://api.example.com/forecast/x-:id", accepts: [requirements], extensions: { bazaar: { routeTemplate: "/forecast/./x-:id" } } },
   ];
   const found = await discoverResources(MAINNET, async () => ({ status: 200, headers: {}, body: Buffer.from(JSON.stringify({ items })), truncated: false }), {});
-  assert.deepEqual(found.resources.map(resource => resource.url_template), [true, undefined, true, undefined, true]);
+  assert.deepEqual(found.resources.map(resource => resource.url_template), [true, undefined, undefined, true, undefined, true]);
   assert.match(found.note, /url_template/);
 });

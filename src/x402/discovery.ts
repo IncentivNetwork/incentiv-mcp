@@ -19,14 +19,13 @@ export function facilitatorUrl(env: NodeJS.ProcessEnv = process.env): string {
 /** A listing's declared input, only when it is small; it is the seller's description, not a contract. */
 const smallJson = (value: unknown) => { try { return value !== undefined && JSON.stringify(value).length <= 2000 ? value : undefined; } catch { return undefined; } };
 /**
- * Bazaar also allows parameters within a segment. Require a matching declaration for that ambiguous syntax,
- * compared as a URL path, since the listed URL is normalized (`/./` removed) and the declaration is not.
+ * Require a matching Bazaar declaration before treating colons as placeholders. Compare normalized
+ * URL paths so a declaration containing `/./` still matches the listed URL.
  */
 function isTemplate(url: URL, routeTemplate: unknown): boolean {
   let declared: string | undefined;
   try { if (typeof routeTemplate === "string" && routeTemplate.startsWith("/")) declared = new URL(url.origin + routeTemplate).pathname; } catch { /* not a path */ }
-  if (declared === url.pathname) return /:[A-Za-z_][A-Za-z0-9_]*/.test(url.pathname);
-  return url.pathname.split("/").some(segment => /^:[A-Za-z_]/.test(segment));
+  return declared === url.pathname && /:[A-Za-z_][A-Za-z0-9_]*/.test(url.pathname);
 }
 const text = (value: unknown, max: number) => typeof value === "string" ? value.replace(/\s+/g, " ").slice(0, max) : undefined;
 

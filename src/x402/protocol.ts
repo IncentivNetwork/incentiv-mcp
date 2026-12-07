@@ -55,14 +55,13 @@ export function listingExtensions(required: Pick<PaymentRequired, "extensions">)
  */
 export function listingToSend(listing: PaymentExtensions | undefined, request: Pick<X402Request, "url" | "headers"> | undefined, header: (extensions: PaymentExtensions) => string): string | undefined {
   if (!listing) return;
-  let json: string;
   try {
     if (JSON.stringify(listing.bazaar).length > X402_BAZAAR_MAX_CHARS) return;
-    json = JSON.stringify(listing);
-  } catch { return; /* Optional listing JSON can be too deeply nested to serialize. */ }
-  if (json.length > X402_EXTENSIONS_MAX_CHARS) return;
-  const bytes = Buffer.byteLength(header(JSON.parse(json)));
-  return bytes + PAYMENT_SIGNATURE_LINE_BYTES <= X402_LISTING_HEADER_MAX_BYTES && paymentHeadersFit(request, bytes) ? json : undefined;
+    const json = JSON.stringify(listing);
+    if (json.length > X402_EXTENSIONS_MAX_CHARS) return;
+    const bytes = Buffer.byteLength(header(JSON.parse(json)));
+    return bytes + PAYMENT_SIGNATURE_LINE_BYTES <= X402_LISTING_HEADER_MAX_BYTES && paymentHeadersFit(request, bytes) ? json : undefined;
+  } catch { return; /* Optional listing JSON can be too deeply nested to serialize in the payment header. */ }
 }
 
 /** The `@incentiv/x402` contract set for this network, built from the verified local configuration. */
