@@ -96,6 +96,7 @@ async function parseTokenAmount(ctx: Ctx, tokenRef: string, amount: string): Pro
 }
 
 const GAS_OPTION_READ_TIMEOUT_MS = 5_000;
+const GAS_OPTION_LABEL_TIMEOUT_MS = 1_000;
 
 async function tokenBalance(ctx: Pick<Ctx, "client">, token: TokenInfo, account: Address): Promise<bigint> {
   if (token.address === NATIVE) return ctx.client.getBalance({ address: account });
@@ -684,7 +685,9 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           if (!pricing) return {};
           try {
             const priced = await withinSlot(async (scopedRpc, slotSignal) => {
-              const token = await ctx.resolveToken(address, { loadExplorer: false, client: scopedRpc.client });
+              // A ticker or name is optional. Leave most of the slot available for units and price discovery.
+              const labelSignal = AbortSignal.any([slotSignal, AbortSignal.timeout(GAS_OPTION_LABEL_TIMEOUT_MS)]);
+              const token = await ctx.resolveToken(address, { loadExplorer: false, client: scopedRpc.client, labelSignal });
               slotSignal.throwIfAborted();
               return { token, amount: await computeGasTokenAmount(scopedRpc, pricing.pmCfg, token, pricing.requiredUsdc) };
             });

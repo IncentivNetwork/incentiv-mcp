@@ -317,18 +317,20 @@ test("gas options abort a hanging fee or paymaster read and keep the priced opti
 });
 
 test("stalled token reads leave or release queue slots for explorer tokens", { timeout: 2_000 }, async t => {
-  const ctx = new Ctx(structuredClone(MAINNET)), optional = indivisible;
+  const ctx = new Ctx(structuredClone(MAINNET));
+  let optional = indivisible;
   const wcent = ctx.config.manifest.contracts.wcent.address;
   let deadline, mode;
   const slowTokens = ["0x0000000000000000000000000000000000000011", "0x0000000000000000000000000000000000000012"];
   const timeout = AbortSignal.timeout;
   t.mock.method(AbortSignal, "timeout", ms => {
-    if (ms === 45_000) return mode === "all-price" ? AbortSignal.any([deadline.signal, timeout(500)]) : deadline.signal;
-    return timeout(mode === "all-price" && ms === 5_000 ? 50 : ms);
+    if (ms === 45_000) return ["all-price", "symbol"].includes(mode) ? AbortSignal.any([deadline.signal, timeout(500)]) : deadline.signal;
+    return timeout((mode === "all-price" && ms === 5_000) || (mode === "symbol" && ms === 1_000) ? 50 : ms);
   });
   ctx.indexer.sampleAssetAddresses = async () => ({ addresses: mode === "all-price" ? [...slowTokens, optional] : [optional], truncated: false });
   let stalled, optionalBalance;
   const stalledPrices = [];
+  let stalledLabel;
   ctx.deadlineClient = signal => ({
     getBlock: async () => ({ baseFeePerGas: 1n }),
     getBalance: async () => 1n,
@@ -347,6 +349,12 @@ test("stalled token reads leave or release queue slots for explorer tokens", { t
           }
           return 6;
         case "symbol":
+          if (mode === "symbol" && address === optional) {
+            stalledLabel = signal;
+            stalled.resolve();
+            return new Promise(() => {});
+          }
+          return address === wcent ? "WCENT" : address === usdc ? "USDC" : "OPTIONAL";
         case "name": return address === wcent ? "WCENT" : address === usdc ? "USDC" : "OPTIONAL";
         case "allowedPaymentToken": return args[0] === optional;
         case "quoteExactOutputSingle": return [1_000_000n];
@@ -363,13 +371,14 @@ test("stalled token reads leave or release queue slots for explorer tokens", { t
     },
   });
   const client = await connect(t, ctx);
-  for (mode of ["all-price", "price", "balance"]) {
+  for (mode of ["all-price", "price", "balance", "symbol"]) {
+    optional = mode === "symbol" ? "0x0000000000000000000000000000000000000013" : indivisible;
     deadline = new AbortController();
     stalled = Promise.withResolvers();
     optionalBalance = Promise.withResolvers();
     const response = client.callTool({ name: "get_gas_payment_options", arguments: { address: account } });
-    await stalled.promise;
-    assert.equal(await Promise.race([optionalBalance.promise.then(() => true), response.then(() => false)]), true);
+    assert.equal(await Promise.race([stalled.promise.then(() => true), response.then(() => false)]), true, mode);
+    assert.equal(await Promise.race([optionalBalance.promise.then(() => true), response.then(() => false)]), true, mode);
     await new Promise(resolve => setImmediate(resolve));
     if (mode === "all-price") {
       assert.ok(stalledPrices.filter(signal => signal.aborted).length >= 4);
@@ -377,14 +386,17 @@ test("stalled token reads leave or release queue slots for explorer tokens", { t
     deadline.abort();
     const result = data(await response);
     assert.deepEqual(result.options.map(option => option.token),
-      mode === "all-price" ? ["CENT", "OPTIONAL"] : mode === "price" ? ["CENT", "WCENT", "OPTIONAL"] : ["CENT", "USDC", "WCENT", "OPTIONAL"]);
+      mode === "all-price" ? ["CENT", "OPTIONAL"] : mode === "price" ? ["CENT", "WCENT", "OPTIONAL"]
+        : ["CENT", "USDC", "WCENT", mode === "symbol" ? "?" : "OPTIONAL"]);
     if (mode === "all-price") {
       const seeds = Object.values(ctx.config.manifest.canonicalTokens).map(pin => getAddress(pin.address));
       assert.deepEqual(new Set(result.temporarily_unavailable), new Set([getAddress(usdc), getAddress(wcent), ...seeds, ...slowTokens]));
     }
     else assert.deepEqual(result.temporarily_unavailable, mode === "price" ? [usdc] : []);
     if (mode === "balance") assert.equal(result.options.find(option => option.token === "USDC").balance_available, false);
-    assert.equal(result.options.find(option => option.token === "OPTIONAL").balance_available, true);
+    const option = result.options.find(option => option.address === optional);
+    assert.equal(option.balance_available, true);
+    if (mode === "symbol") assert.equal(stalledLabel.aborted, true);
   }
 });
 

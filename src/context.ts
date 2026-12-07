@@ -118,7 +118,7 @@ export class Ctx {
   }
 
   /** Resolve a symbol, address, or the native symbol to a token. */
-  async resolveToken(ref: string, { loadExplorer = true, client = this.client } = {}): Promise<TokenInfo> {
+  async resolveToken(ref: string, { loadExplorer = true, client = this.client, labelSignal }: { loadExplorer?: boolean; client?: PublicClient; labelSignal?: AbortSignal } = {}): Promise<TokenInfo> {
     const trimmed = ref.trim();
     if (trimmed.toUpperCase() === this.config.identity.nativeSymbol || trimmed.toLowerCase() === "native") {
       return this.nativeToken();
@@ -128,9 +128,19 @@ export class Ctx {
       if (loadExplorer && !this.tokenCache.has(key)) await this.loadTokenList();
       const listed = this.tokenCache.get(key);
       const address = getAddress(trimmed);
+      const labelClient = labelSignal && (!listed?.symbol || !listed?.name) && !labelSignal.aborted
+        ? this.deadlineClient(labelSignal) : client;
+      const labelsExpired = labelSignal && new Promise<undefined>(resolve => {
+        labelSignal.addEventListener("abort", () => resolve(undefined), { once: true });
+      });
+      const readLabel = (functionName: "symbol" | "name") => {
+        if (labelSignal?.aborted) return;
+        const read = labelClient.readContract({ address, abi: erc20Abi, functionName }).catch(() => undefined);
+        return labelsExpired ? Promise.race([read, labelsExpired]) : read;
+      };
       const [symbol, name, decimals] = await Promise.all([
-        listed?.symbol ?? client.readContract({ address, abi: erc20Abi, functionName: "symbol" }).catch(() => undefined),
-        listed?.name ?? client.readContract({ address, abi: erc20Abi, functionName: "name" }).catch(() => undefined),
+        listed?.symbol ?? readLabel("symbol"),
+        listed?.name ?? readLabel("name"),
         this.tokenDecimals.get(key) ?? client.readContract({ address, abi: erc20Abi, functionName: "decimals" }),
       ]);
       if (!Number.isInteger(decimals) || decimals < 0 || decimals > 255) throw new Error("Invalid on-chain token decimals");
