@@ -90,6 +90,13 @@ export class WalletService {
     const validated = validateOperation(this.ctx.config, s.envelope, r.intent, { ...r.operation, signature: "0x" }, { nonce: state.nonce, deployed: state.deployed, hash: r.userOpHash, deadline: r.deadline });
     if (digest(validated.spend) !== digest(r.reservation)) throw new WalletError("wallet_recovery_required", "Operation reservation does not match the signed spend");
     const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state), used = journal.used();
+    if (r.intent.kind === "revoke_agent_consent") {
+      // The spending read can reopen a settled operation. Never let revocation replace it at the same nonce.
+      const reopened = earliestMainNonce(journal, r);
+      if (reopened && (revocationDraft || BigInt(reopened.nonce!) <= validated.op.nonce)) {
+        throw mainNoncePending(reopened, "retry revocation");
+      }
+    }
     assertDeploysOnce(state.deployed, journal, r);
     if (ownsNonce(r.status)) for (const [token, amount] of Object.entries(pendingReservation(r))) addSpend(used, token, -BigInt(amount));
     const policyInput = { ...this.registryPolicy(r.intent), token: r.intent.token, tokenOut: r.intent.tokenOut, amount: r.intent.amount, to: r.intent.to, swap: r.intent.kind === "swap", slippage: r.intent.slippageBps, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: r.intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls };
@@ -107,7 +114,9 @@ export class WalletService {
     };
     permitted();
     if (!covers(balances, journal, validated.spend, r)) throw new WalletError("policy_denied", "Balance cannot cover input plus maximum gas beside other pending operations");
-    if (state.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", "Gas fee no longer covers the current base fee");
+    if (state.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", revocationDraft
+      ? "Gas fee no longer covers the current base fee. Nothing was signed. Review revocation again"
+      : "Gas fee no longer covers the current base fee");
     if (isRegistryIntent(r.intent)) await this.chain.verifyRegistry(s.envelope, r.intent, state).catch((error: unknown) => {
       // These signed bytes can never succeed, yet they still hold the nonce, so a fresh request would be refused until they are replaced.
       // Other refusals, such as an unverifiable read or a full parent, can clear, so the request stays retryable as it is.
@@ -715,6 +724,9 @@ export class WalletService {
       const state = await this.chain.state(s.envelope);
       await checkReview(state);
       await this.chain.assertCanonicalSnapshot(state).catch(rethrowSnapshotError);
+      if (state.fees.baseFeePerGas > BigInt(record.operation.maxFeePerGas)) {
+        throw new WalletError("validation_failed", "Gas fee no longer covers the current base fee. Nothing was signed. Review revocation again");
+      }
       const checkExpiry = () => {
         if (review.expiresAt <= Date.now()) throw new WalletError("approval_required", "Revocation review expired. Review revocation again");
       };
@@ -1753,10 +1765,10 @@ function assertOutlastsApproval(limits: Limits) {
 }
 
 /** A reorg can reopen several records at once. Resolve them in account nonce order. */
-function earliestMainNonce(journal: Journal): OperationRecord | undefined {
+function earliestMainNonce(journal: Journal, except?: OperationRecord): OperationRecord | undefined {
   let earliest: OperationRecord | undefined;
   for (const record of journal.data.records) {
-    if (holdsMainNonce(record) && (!earliest || BigInt(record.nonce!) < BigInt(earliest.nonce!))) earliest = record;
+    if (record !== except && holdsMainNonce(record) && (!earliest || BigInt(record.nonce!) < BigInt(earliest.nonce!))) earliest = record;
   }
   return earliest;
 }

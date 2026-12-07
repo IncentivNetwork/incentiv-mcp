@@ -1944,6 +1944,56 @@ test("a nonce move during revocation simulation leaves no signed request", async
   }
 });
 
+test("revocation leaves a transfer reopened during revalidation in charge of its nonce", async t => {
+  const f = await signedLinkFixture(t), state = f.chain.state, build = f.chain.build;
+  const settledBlockHash = `0x${"ab".repeat(32)}`;
+  let nonce = 0n, reorgAfterSnapshot = false;
+  f.chain.state = async () => {
+    const snapshot = { ...await state(), deployed: true, block: 12n, nonce };
+    if (reorgAfterSnapshot) { reorgAfterSnapshot = false; nonce = 0n; }
+    return snapshot;
+  };
+  f.chain.registryConsentNonce = async () => 4n;
+  f.chain.canonicalBlockHash = async () => settledBlockHash;
+  f.chain.build = async (wallet, intent, currentState) => intent.kind === "transfer"
+    ? unsigned(wallet, intent, currentState) : build(wallet, intent, currentState);
+
+  const review = await f.service.reviewAgentConsentRevocation();
+  const transferId = randomUUID();
+  assert.equal((await f.service.send("transfer", transfer(transferId))).status, "submitted");
+  nonce = 1n;
+  f.setReceipt({ success: true, actualGasCost: 200n, transactionHash: `0x${"cd".repeat(32)}`, blockNumber: 11n, blockHash: settledBlockHash });
+  assert.equal((await f.service.operation(transferId)).status, "confirmed");
+
+  // The initial reconciliation still sees the transfer's settlement. The spending read sees the rollback.
+  f.setReceipt(undefined);
+  reorgAfterSnapshot = true;
+  await assert.rejects(f.service.revokeAgentConsent(review, password),
+    error => error.code === "operation_pending" && error.detail.includes(transferId));
+  assert.equal(f.submissions.length, 1);
+  await f.store.session(async s => {
+    const records = (await Journal.open(s)).data.records;
+    assert.deepEqual(records.map(r => [r.requestId, r.status, r.nonce]), [[transferId, "submission_unknown", "0"]]);
+  });
+});
+
+test("a base fee rise during revocation simulation prevents signing", async t => {
+  const f = await signedLinkFixture(t), state = f.chain.state;
+  let baseFeePerGas = 1n;
+  f.chain.state = async () => {
+    const snapshot = await state();
+    return { ...snapshot, deployed: true, fees: { ...snapshot.fees, baseFeePerGas } };
+  };
+  f.chain.registryConsentNonce = async () => 4n;
+  const review = await f.service.reviewAgentConsentRevocation();
+  f.chain.simulate = async () => { baseFeePerGas = 2n; };
+
+  await assert.rejects(f.service.revokeAgentConsent(review, password),
+    error => error.code === "validation_failed" && /base fee/.test(error.detail) && /Nothing was signed/.test(error.detail));
+  assert.equal(f.submissions.length, 0);
+  assert.deepEqual(await f.store.session(async s => (await Journal.open(s)).data.records), []);
+});
+
 test("consent at an earlier registry nonce stays in the review after a rollback", async t => {
   const f = await signedLinkFixture(t), state = f.chain.state, consent = f.chain.agentLinkConsent;
   f.chain.state = async () => ({ ...await state(), deployed: true });
