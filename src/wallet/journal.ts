@@ -21,15 +21,19 @@ export const x402IntentSchema = z.strictObject({
   paymentId: hash, validUntil: z.number().int().positive(),
 });
 export const intentSchema = z.strictObject({
-  intentSchemaVersion: z.literal(1), kind: z.enum(["transfer", "swap", "link_agent", "unlink_agent", "x402_payment"]),
+  intentSchemaVersion: z.literal(1), kind: z.enum(["transfer", "swap", "link_agent", "unlink_agent", "revoke_agent_consent", "x402_payment"]),
   token: tokenId, amount: uint, gasToken: tokenId, to: address.optional(),
   tokenOut: tokenId.optional(), minimumOut: uint.optional(), slippageBps: z.number().int().min(0).max(1000),
   feeTier: z.number().int().min(1).max(1_000_000),
-  registryParent: address.optional(), registryApproval: registryApprovalSchema.optional(),
+  registryParent: address.optional(), registryNonce: uint.optional(), registryApproval: registryApprovalSchema.optional(),
   x402: x402IntentSchema.optional(),
 }).superRefine((intent, ctx) => {
   if (intent.kind === "x402_payment" ? (!intent.x402 || !intent.to || intent.token === "native" || intent.tokenOut !== undefined || intent.minimumOut !== undefined || BigInt(intent.amount) > BigInt(intent.x402.maxAmount)) : intent.x402 !== undefined) {
     ctx.addIssue({ code: "custom", message: "Invalid x402 intent" });
+  }
+  if (intent.kind === "revoke_agent_consent" ? intent.registryNonce === undefined || intent.token !== "native" || intent.gasToken !== "native" ||
+    intent.amount !== "0" || intent.to !== undefined || intent.tokenOut !== undefined || intent.minimumOut !== undefined : intent.registryNonce !== undefined) {
+    ctx.addIssue({ code: "custom", message: "Invalid consent revocation intent" });
   }
   const registry = intent.kind === "link_agent" || intent.kind === "unlink_agent";
   if (registry ? (!intent.registryParent || intent.amount !== "0" || intent.token !== intent.gasToken || intent.to !== undefined || intent.tokenOut !== undefined || intent.minimumOut !== undefined || (intent.kind === "link_agent" ? !intent.registryApproval : !!intent.registryApproval)) : (intent.registryParent !== undefined || intent.registryApproval !== undefined)) {
@@ -157,6 +161,7 @@ function archiveMainOperation(record: OperationRecord, now: number): ArchivedMai
 }
 export const journalSchema = z.strictObject({
   schemaVersion: z.literal(1), walletId: z.string().uuid(), networkId: hash, manifestId: hash,
+  agentConsents: z.array(z.strictObject({ registry: address, parent: address, nonce: uint, deadline: uint, digest: hash })).max(256).optional(),
   approvedManifestIds: z.array(hash).optional(),
   mainArchive: z.array(mainArchiveSchema).optional(),
   approvedNetworkIds: z.array(hash).optional(),
