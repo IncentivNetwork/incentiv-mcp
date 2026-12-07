@@ -698,20 +698,30 @@ export class WalletService {
       const holder = earliestMainNonce(journal);
       if (holder) throw mainNoncePending(holder, "retry revocation");
       const { record, registry } = review;
-      const state = await this.chain.state(s.envelope);
+      const changed = () => new WalletError("approval_required", "Registry consent, account nonce or wallet policy changed. Nothing was signed. Review revocation again");
+      const checkNonces = async (state: ChainState) => {
+        if (record.nonce !== state.nonce.toString() ||
+          (await this.chain.registryConsentNonce(s.envelope, state)).toString() !== record.intent.registryNonce) throw changed();
+      };
       if (record.intent.kind !== "revoke_agent_consent" || !record.operation || !record.userOpHash ||
         review.policyDigest !== digest(s.envelope.policy) || review.expiresAt <= Date.now() ||
         registry !== registryCapability(this.ctx.config).proxy.address.toLowerCase() ||
-        (await this.chain.registryConsentNonce(s.envelope, state)).toString() !== record.intent.registryNonce ||
-        digest(this.consentsAt(journal, registry, record.intent.registryNonce!)) !== digest(review.outstanding)) {
-        throw new WalletError("approval_required", "Registry consent or wallet policy changed. Nothing was signed. Review revocation again");
-      }
+        digest(this.consentsAt(journal, registry, record.intent.registryNonce!)) !== digest(review.outstanding)) throw changed();
+      await checkNonces(await this.chain.state(s.envelope));
       await journal.reserveNewOperation();
       await this.revalidate(s, journal, record);
-      if (review.expiresAt <= Date.now()) throw new WalletError("approval_required", "Revocation review expired before signing");
+      // The registry and EntryPoint can advance while the bundler simulates the reviewed bytes.
+      const state = await this.chain.state(s.envelope);
+      await checkNonces(state);
+      await this.chain.assertCanonicalSnapshot(state).catch(rethrowSnapshotError);
+      const checkExpiry = () => {
+        if (review.expiresAt <= Date.now()) throw new WalletError("approval_required", "Revocation review expired. Review revocation again");
+      };
       await this.canSubmit(s, record);
+      checkExpiry();
       const signature = await this.signRaw(s, record.userOpHash as Hex);
       await this.canSubmit(s, record);
+      checkExpiry();
       const saved = { ...record, operation: { ...record.operation, signature }, fromBlock: state.block.toString() };
       await journal.transition(saved, "signed");
       await this.submit(s, journal, saved);

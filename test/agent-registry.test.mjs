@@ -1924,6 +1924,26 @@ test("revocation refusals describe the unsigned review before signing", async t 
   assert.equal(f.submissions.length, 0);
 });
 
+test("a nonce move during revocation simulation leaves no signed request", async t => {
+  for (const moved of ["registry", "entrypoint"]) {
+    const f = await signedLinkFixture(t), state = f.chain.state;
+    let registryNonce = 4n, entryPointNonce = 0n;
+    f.chain.state = async () => ({ ...await state(), deployed: true, nonce: entryPointNonce });
+    f.chain.registryConsentNonce = async () => registryNonce;
+    f.chain.verifyRegistry = async (_wallet, intent) => {
+      if (BigInt(intent.registryNonce) !== registryNonce) throw new WalletError("registry_link_changed", "Reviewed registry nonce changed");
+    };
+    const review = await f.service.reviewAgentConsentRevocation();
+    f.chain.simulate = async () => {
+      if (moved === "registry") registryNonce = 5n;
+      else entryPointNonce = 1n;
+    };
+    await assert.rejects(f.service.revokeAgentConsent(review, password), /changed.*Nothing was signed/);
+    assert.equal(f.submissions.length, 0);
+    assert.deepEqual(await f.store.session(async s => (await Journal.open(s)).data.records), []);
+  }
+});
+
 test("consent at an earlier registry nonce stays in the review after a rollback", async t => {
   const f = await signedLinkFixture(t), state = f.chain.state, consent = f.chain.agentLinkConsent;
   f.chain.state = async () => ({ ...await state(), deployed: true });
