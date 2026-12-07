@@ -1661,6 +1661,21 @@ test("a seller's HTTP payment refusal cannot report success in MCP metadata", as
   assert.equal(answer._meta, undefined);
 });
 
+test("x402 settlement metadata respects the wallet's known outcome", async () => {
+  const tools = {};
+  const transaction = `0x${"ee".repeat(32)}`;
+  const settlement = { success: true, transaction, network: X402_NETWORK };
+  let result;
+  registerX402Tools({ registerTool: (name, _config, handler) => { tools[name] = handler; } },
+    { payX402: async () => result }, { fields: item => item });
+  for (const [status, advertised] of [["submitted", true], ["confirmed", true], ["reverted", false], ["superseded", false]]) {
+    result = { status, settlement, seller_reported_settlement: true, transaction_hash: transaction };
+    const answer = await tools.pay_x402_resource({});
+    assert.deepEqual(answer._meta, advertised ? { "x402/payment-response": settlement } : undefined, status);
+    assert.deepEqual(JSON.parse(answer.content[0].text).settlement, settlement);
+  }
+});
+
 test("refused requests do not accumulate in the journal, and bindings that are kept for good are capped", async t => {
   // A price above the USDC daily limit is refused before a payment record exists.
   const daily = await x402Fixture(t, { usdcLimits: { perTransaction: "40000", daily: "40000" } });
@@ -3860,8 +3875,10 @@ test("x402 operation status finds a confirmed receipt while the seller answer is
     }
     return original(req);
   };
+  const tools = {};
+  registerX402Tools({ registerTool: (name, _config, handler) => { tools[name] = handler; } }, f.service);
   const id = randomUUID();
-  const pending = f.service.payX402({ url: URL_, request_id: id, max_amount: "0.05" });
+  const pending = tools.pay_x402_resource({ url: URL_, request_id: id, max_amount: "0.05" });
   const transactionHash = `0x${"cd".repeat(32)}`;
   try {
     await Promise.race([sent.promise, pending]);
@@ -3875,7 +3892,11 @@ test("x402 operation status finds a confirmed receipt while the seller answer is
     release.resolve();
     await pending;
   }
-  const payment = await pending;
+  const answer = await pending;
+  const payment = JSON.parse(answer.content[0].text);
+  assert.equal(answer._meta, undefined);
+  assert.equal(payment.seller_reported_settlement, true);
+  assert.equal(payment.settlement.transaction, `0x${"ab".repeat(32)}`);
   assert.equal(payment.status, "confirmed");
   assert.equal(payment.settlement_confirmed, true);
   assert.equal(payment.transaction_hash, transactionHash);
