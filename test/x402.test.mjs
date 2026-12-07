@@ -3825,6 +3825,34 @@ test("a busy wallet at the paid write keeps the signed payment and says this att
   assert.deepEqual(f.seen.payments[0].payload.userOperation, signed.operation);
 });
 
+test("a busy wallet after an unpaid answer points the caller to the seller, not get_agent_operation", async t => {
+  for (const method of ["GET", "POST"]) await t.test(method, async t => {
+    const f = await x402Fixture(t), session = f.store.session.bind(f.store), now = performance.now.bind(performance);
+    let answered = false, busy = true, writes = 0, skew = 0;
+    t.mock.method(performance, "now", () => now() + skew);
+    t.mock.method(f.store, "session", async work => {
+      if (answered && busy) {
+        // Each refused attempt moves the clock past the completion retry window.
+        skew += 31_000;
+        throw new WalletError("wallet_locked", "Another wallet operation is in progress. Nothing was changed; retry shortly (reusing a request ID is safe)");
+      }
+      return session(work);
+    });
+    f.service.http = async req => {
+      await req.authorizeWrite(() => { writes++; });
+      answered = true;
+      return { status: 200, headers: { "content-type": "text/plain" }, body: Buffer.from("free answer"), truncated: false };
+    };
+    const args = { url: URL_, request_id: randomUUID(), max_amount: "0.05", ...(method === "POST" ? { method, body: "{}" } : {}) };
+    await assert.rejects(f.service.payX402(args), e => e.code === "operation_pending" && /Nothing was paid/.test(e.message) && !/get_agent_operation/.test(e.message) &&
+      (method === "POST" ? /may already have acted on this POST/.test(e.message) : /Retry with the same request ID/.test(e.message)));
+    busy = false;
+    if (method === "POST") await assert.rejects(f.service.payX402(args), { code: "x402_request_uncertain" });
+    else assert.equal((await f.service.payX402(args)).status, "not_required");
+    assert.equal(writes, method === "POST" ? 1 : 2);
+  });
+});
+
 test("an x402 request loses write and completion authority when its claim is replaced", async t => {
   const f = await x402Fixture(t), original = f.service.http;
   const request = { url: URL_, request_id: randomUUID(), max_amount: "0.05" };

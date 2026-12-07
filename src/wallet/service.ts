@@ -44,6 +44,8 @@ type X402Dispatch = {
   request: HttpRequest;
   authorize: (session: WalletSession, journal: Journal) => Promise<() => void>;
   complete: (session: WalletSession, journal: Journal, outcome: HttpOutcome) => Promise<object>;
+  /** What the caller learns if the wallet stays busy after the answer; by default, to look up the payment. */
+  busy?: string;
 };
 // This also lets the same process recover a flight if a lock timeout interrupted its final cleanup.
 const localFlightOwner = randomUUID();
@@ -831,7 +833,7 @@ export class WalletService {
         return this.payX402In(s, journal, requestId, req, request, maxAmount, gasToken, signal);
       });
       while ("dispatch" in phase) {
-        const { request, authorize, complete } = phase.dispatch as X402Dispatch;
+        const { request, authorize, complete, busy } = phase.dispatch as X402Dispatch;
         let writeSession: Promise<void> | undefined;
         const outcome = await this.http({
           ...request, authorizeWrite: write => {
@@ -865,7 +867,7 @@ export class WalletService {
             if (!entered && error instanceof WalletError && error.code === "wallet_locked") return undefined;
             throw error;
           });
-        });
+        }, busy);
       }
       return phase;
     } catch (error) {
@@ -885,13 +887,13 @@ export class WalletService {
       });
     }
   }
-  private async completeX402Dispatch(tryComplete: () => Promise<object | undefined>): Promise<object> {
+  private async completeX402Dispatch(tryComplete: () => Promise<object | undefined>, busy = "The wallet stayed busy while recording the x402 outcome. The seller may already have received the request. Check get_agent_operation for this request ID before retrying"): Promise<object> {
     const deadline = performance.now() + X402_COMPLETION_RETRY_MS;
     for (;;) {
       const result = await tryComplete();
       if (result !== undefined) return result;
       if (performance.now() >= deadline) {
-        throw new WalletError("operation_pending", "The wallet stayed busy while recording the x402 outcome. The seller may already have received the request. Check get_agent_operation for this request ID before retrying");
+        throw new WalletError("operation_pending", busy);
       }
       await delay(100);
     }
@@ -973,6 +975,8 @@ export class WalletService {
       request: { ...req, signal, maxBytes: MAX_RESPONSE_BYTES, timeoutMs: UNPAID_REQUEST_TIMEOUT_MS },
       authorize,
       complete: (current, history, outcome) => this.finishUnpaidX402(current, history, requestId, req, request, maxAmount, gasToken, listedAtSend, probe, outcome, signal),
+      // Nothing is paid in this phase, so get_agent_operation has no record of it.
+      busy: `The wallet stayed busy while recording the seller's answer, so it is not returned. Nothing was paid. ${replayable(req) ? "Retry with the same request ID." : "The resource may already have acted on this POST, and this wallet does not send it again under this request ID; check with the seller before sending it under a new one."}`,
     });
   }
 
