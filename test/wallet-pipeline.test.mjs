@@ -105,6 +105,26 @@ test("terminal approval refuses policy exceptions that appeared after review", a
   assert.equal((await f.service.send("transfer", transfer)).status, "submitted");
 });
 
+test("terminal approval rechecks exceptions after simulation", async t => {
+  const f = await fixture(t), id = randomUUID();
+  const transfer = { ...args(id), amount: "0.00000000000002" };
+  assert.deepEqual((await f.service.send("transfer", transfer)).reasons, ["per_transaction_limit"]);
+  const [reviewed] = (await f.service.review(id, { forApproval: true })).records;
+
+  const used = Journal.prototype.used;
+  let spent = false;
+  t.mock.method(Journal.prototype, "used", function (...params) {
+    return spent ? { ...used.apply(this, params), native: limits.tokens.native.daily } : used.apply(this, params);
+  });
+  f.chain.simulate = async () => { spent = true; };
+
+  await assert.rejects(f.service.approve(id, password, digest(reviewed)),
+    { code: "approval_required", message: /New policy exceptions.*same request ID/ });
+  const [current] = (await f.service.review(id)).records;
+  assert.equal(current.approval, undefined);
+  assert.equal(f.submissions.length, 0);
+});
+
 test("a new daily limit violation under the same policy needs review before signing", async t => {
   const f = await fixture(t), id = randomUUID();
   const transfer = { ...args(id), amount: "0.00000000000002" };

@@ -1216,19 +1216,25 @@ export class WalletService {
       const validated = validateOperation(this.ctx.config, s.envelope, r.intent, unsigned, { nonce: state.nonce, deployed: state.deployed, hash: r.userOpHash, deadline: r.deadline });
       if (isRegistryIntent(r.intent)) await this.chain.verifyRegistry(s.envelope, r.intent, state);
       if (r.intent.kind === "swap") await this.chain.verifySwap(s.envelope, r.intent, limits, state);
-      const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state), used = journal.used();
-      // The policy can expire during the reads above; that refusal says how to renew it, not that the review is outdated.
+      await this.chain.simulate(validated);
+      assertSpendPolicyLive(limits, r);
+      // Simulation can outlast the snapshot used for the initial review checks.
+      const fresh = await this.chain.state(s.envelope);
+      if (fresh.nonce !== state.nonce || fresh.deployed !== state.deployed) {
+        throw new WalletError("approval_required", "Account state changed during simulation. Retry with the same request ID to review the current operation");
+      }
+      const balances = await this.spendingBalances(journal, this.balanceTokens(limits), fresh), used = journal.used();
+      // The policy may expire while these reads run.
       assertSpendPolicyLive(limits, r);
       // An exact funded-test retry already owns this reservation.
       if (ownsNonce(r.status)) for (const [token, amount] of Object.entries(pendingReservation(r))) addSpend(used, token, -BigInt(amount));
       const violations = policyViolations(limits, { ...this.registryPolicy(r.intent), token: r.intent.token, tokenOut: r.intent.tokenOut, amount: r.intent.amount, to: r.intent.to, swap: r.intent.kind === "swap", slippage: r.intent.slippageBps, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: r.intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
       if (liveTest) {
         if (violations.length || Object.entries(validated.spend).some(([token, amount]) => BigInt(balances[token] ?? "0") < BigInt(amount))) throw new WalletError("policy_denied", "A funded test must satisfy every policy and balance limit; it cannot approve exceptions");
-        if (state.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", "Reviewed gas fee no longer covers the current base fee");
+        if (fresh.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", "Reviewed gas fee no longer covers the current base fee");
       } else if (violations.some(reason => !r.reasons?.includes(reason))) {
         throw new WalletError("approval_required", "New policy exceptions are required. Retry with the same request ID to review the current operation");
       }
-      await this.chain.simulate(validated);
       const approvedAt = Date.now();
       assertSpendPolicyLive(limits, r, approvedAt);
       assertReviewCurrent(r, approvedAt);
