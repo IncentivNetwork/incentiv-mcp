@@ -1369,14 +1369,14 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         } catch (error) {
           const rpc = error instanceof BaseError ? error.walk(cause => cause instanceof RpcRequestError) : undefined;
           const reason = rpc instanceof RpcRequestError ? rpc.details : "";
-          // Nodes often return generic -32000 for both transaction rejections and provider failures. These txpool
-          // messages say the node turned the transaction down, so it never reaches the chain.
+          // Nodes reuse error codes for transaction refusals and provider failures. Only an explicit refusal
+          // says this node turned down the transaction.
           const rejected = TXPOOL_REJECTIONS.test(reason);
           // The node already holds this exact transaction, so its locally derived hash is the one to follow.
           if (!signal.aborted && expected && /\balready known\b/i.test(reason)) hash = expected;
           else {
-            if (signal.aborted || /\balready known\b/i.test(reason) || (isTransportFailure(error) && !rejected)) return;
-            throw new Error(`Broadcast rejected: ${describeEstimationError(reason ? new Error(reason) : error)}`);
+            if (signal.aborted || /\balready known\b/i.test(reason) || !rejected) return;
+            throw new Error(`Broadcast rejected: ${describeEstimationError(new Error(reason))}`);
           }
         }
         // This client does not retry, and one failed read ends viem's wait, so the wait starts again until the deadline.
@@ -1422,7 +1422,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
   return catalog;
 }
 
-/** Txpool refusals: the node turned the transaction down, so it never reaches the chain. */
-const TXPOOL_REJECTIONS = /\b(?:insufficient funds|intrinsic gas too low|invalid sender|nonce too high|transaction underpriced|max fee per gas less than block base fee|fee cap less than block base fee|exceeds block gas limit|only replay-protected)\b/i;
+/** Explicit refusals from the RPC or its transaction pool. */
+const TXPOOL_REJECTIONS = /\b(?:insufficient funds|intrinsic gas too low|invalid sender|nonce too high|transaction underpriced|max fee per gas less than block base fee|fee cap less than block base fee|exceeds block gas limit|only replay-protected|invalid transaction type|invalid chain id|unsupported transaction type)\b/i;
 /** Pause before waiting for a receipt again after a failed read. */
 const RECEIPT_RETRY_MS = 1_000;
