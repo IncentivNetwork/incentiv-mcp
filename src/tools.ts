@@ -1347,6 +1347,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const expected = signedTransactionHash(args.signed_transaction);
       const explorerTx = (hash: Hex) => remote ? remote.explorerTx(hash) : ctx.explorerTx(hash);
       let attempted = false;
+      let rpcError: string | undefined;
       let hash: Hex | undefined;
       let replacedBy: Hex | undefined;
       /** A mined receipt of this transaction, or of the replacement viem saw. */
@@ -1378,6 +1379,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           // The node already holds this exact transaction, so its locally derived hash is the one to follow.
           if (!signal.aborted && expected && /\balready known\b/i.test(reason)) hash = expected;
           else {
+            if (reason) rpcError = publicErrorMessage(reason);
             if (signal.aborted || /\balready known\b/i.test(reason) || !rejected) return;
             throw new Error(`Broadcast rejected: ${describeEstimationError(new Error(reason))}`);
           }
@@ -1395,12 +1397,13 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       }, BROADCAST_TIMEOUT_MS, requestSignal);
       if (!hash) {
         if (!attempted) return { ...ok(requestSignal?.aborted ? "Broadcast was cancelled before submission started." : "The broadcast deadline expired before submission started."), isError: true };
-        return { ...ok({
+        return { ...ok(screening.fields({
           status: "submission unknown (check the explorer)",
           transaction_hash: expected,
           explorer: expected ? explorerTx(expected) : undefined,
+          rpc_error: rpcError,
           next_step: "The RPC did not acknowledge this signed transaction. Check its status before retrying.",
-        }), isError: true };
+        }, ["rpc_error"])), isError: true };
       }
       const { confirmed, replacement } = (receipt && settle(receipt, hash)) || {};
       return ok({
@@ -1426,6 +1429,6 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
 }
 
 /** Explicit refusals from the RPC or its transaction pool. */
-const TXPOOL_REJECTIONS = /\b(?:insufficient funds|intrinsic gas too low|invalid sender|nonce too high|transaction underpriced|max fee per gas less than block base fee|fee cap less than block base fee|exceeds block gas limit|only replay-protected|invalid transaction type|invalid chain id|unsupported transaction type)\b/i;
+const TXPOOL_REJECTIONS = /\b(?:insufficient funds|intrinsic gas too low|invalid sender|nonce too high|transaction underpriced|max fee per gas less than block base fee|fee cap less than block base fee|exceeds block gas limit|only replay-protected|invalid transaction type|invalid chain id|unsupported transaction type|transaction type not supported|max priority fee per gas higher than max fee per gas|max initcode size exceeded|oversized data|txpool is full|tx fee \([^)]*\) exceeds the configured cap)\b/i;
 /** Pause before waiting for a receipt again after a failed read. */
 const RECEIPT_RETRY_MS = 1_000;

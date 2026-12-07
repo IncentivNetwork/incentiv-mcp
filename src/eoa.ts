@@ -59,14 +59,19 @@ export async function broadcastRawTx(ctx: Pick<Ctx, "client">, rawSigned: Hex): 
 export function signedTransactionHash(raw: string): Hex | undefined {
   if (!/^0x(?:[0-9a-fA-F]{2})+$/.test(raw)) return;
   try {
-    const tx = parseTransaction(raw as TransactionSerialized);
-    if (!tx.r || !tx.s) return;
-    if (tx.type === "eip4844" && tx.sidecars) {
-      const wrapper = fromRlp(`0x${raw.slice(4)}` as Hex);
-      if (!Array.isArray(wrapper) || !Array.isArray(wrapper[0])) return;
-      return keccak256(concatHex(["0x03", toRlp(wrapper[0])]));
+    let envelope = raw as TransactionSerialized;
+    if (raw.startsWith("0x03")) {
+      const fields = fromRlp(`0x${raw.slice(4)}` as Hex);
+      if (Array.isArray(fields) && Array.isArray(fields[0])) {
+        // EIP-4844 carries three sidecar lists. EIP-7594 inserts a version before them.
+        const sidecars = fields.length === 5 && fields[1] === "0x01" ? fields.slice(2) : fields.slice(1);
+        if (sidecars.length !== 3 || !sidecars.every(Array.isArray)) return;
+        envelope = concatHex(["0x03", toRlp(fields[0])]) as TransactionSerialized;
+      }
     }
-    return keccak256(raw as Hex);
+    const tx = parseTransaction(envelope);
+    if (!tx.r || !tx.s) return;
+    return keccak256(envelope);
   } catch {
     return undefined;
   }

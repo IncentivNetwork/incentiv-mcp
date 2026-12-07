@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { keccak256, serializeTransaction, decodeFunctionData, encodeAbiParameters, encodeEventTopics, formatUnits, getAddress, HttpRequestError, RpcRequestError, zeroAddress } from "viem";
+import { concatHex, fromRlp, keccak256, serializeTransaction, toRlp, decodeFunctionData, encodeAbiParameters, encodeEventTopics, formatUnits, getAddress, HttpRequestError, RpcRequestError, zeroAddress } from "viem";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { MAINNET } from "../src/config.ts";
@@ -600,18 +600,25 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
   const wrapper = serializeTransaction({
     ...blobTx, sidecars: [{ blob: "0x00", commitment: "0x00", proof: "0x00" }],
   }, signature);
+  const blobEnvelope = serializeTransaction(blobTx, signature);
+  const blobHash = keccak256(blobEnvelope);
+  const versionedWrapper = concatHex(["0x03", toRlp([
+    fromRlp(`0x${blobEnvelope.slice(4)}`), "0x01", ["0x00"], ["0x00"], ["0x00"],
+  ])]);
   let answer;
   t.mock.method(globalThis, "fetch", async (_url, { body }) => {
     assert.equal(JSON.parse(body).method, "eth_sendRawTransaction");
     return answer;
   });
 
-  for (const [transaction, expected, reply] of [
+  for (const [transaction, expected, reply, rpcError] of [
     [raw, keccak256(raw), new Response("Unavailable", { status: 503 })],
-    [raw, keccak256(raw), Response.json({ error: { code: -32602, message: "nonce too low" } })],
-    [raw, keccak256(raw), Response.json({ error: { code: -32003, message: "upstream submission failed" } })],
+    [raw, keccak256(raw), Response.json({ error: { code: -32602, message: "nonce too low" } }), "nonce too low"],
+    [raw, keccak256(raw), Response.json({ error: { code: -32003, message: "upstream submission failed at https://rpc.example.com/private?token=secret" } }), "upstream submission failed at https://rpc.example.com"],
     [raw, keccak256(raw), Response.json({ result: hash("33") })],
-    [wrapper, keccak256(serializeTransaction(blobTx, signature)), Response.json({ result: null })],
+    [blobEnvelope, blobHash, Response.json({ result: null })],
+    [wrapper, blobHash, Response.json({ result: null })],
+    [versionedWrapper, blobHash, new Response("Unavailable", { status: 503 })],
   ]) {
     answer = reply;
     const response = await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: transaction } });
@@ -619,11 +626,14 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
     const result = JSON.parse(response.content[0].text);
     assert.match(result.status, /submission unknown/);
     assert.equal(result.transaction_hash, expected);
+    assert.equal(result.rpc_error, rpcError);
     assert.equal(result.explorer, new Ctx(MAINNET).explorerTx(expected));
   }
   // The node turned these down with a generic -32000, so the transaction never reaches the chain.
   for (const message of ["insufficient funds for gas * price + value", "replacement transaction underpriced", "transaction underpriced", "nonce too high",
-    "max fee per gas less than block base fee", "exceeds block gas limit", "only replay-protected (EIP-155) transactions allowed over RPC"]) {
+    "max fee per gas less than block base fee", "exceeds block gas limit", "only replay-protected (EIP-155) transactions allowed over RPC",
+    "transaction type not supported", "max priority fee per gas higher than max fee per gas",
+    "max initcode size exceeded", "oversized data", "txpool is full", "tx fee (1.50 ether) exceeds the configured cap (1.00 ether)"]) {
     answer = Response.json({ error: { code: -32000, message } });
     const rejected = await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw } });
     assert.equal(rejected.isError, true, message);
@@ -634,6 +644,25 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
   const known = data(await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw, wait: false } }));
   assert.match(known.status, /submitted/);
   assert.equal(known.transaction_hash, keccak256(raw));
+});
+
+test("broadcast_transaction screens an ambiguous RPC error while preserving the local hash", async t => {
+  const screening = new WormholeScreening({ mode: "on", warn: () => {} });
+  const client = await connect(t, new Ctx(MAINNET), screening);
+  const raw = serializeTransaction({
+    type: "eip1559", chainId: MAINNET.identity.chainId, nonce: 0, gas: 21_000n, to: recipient,
+    maxFeePerGas: 10n, maxPriorityFeePerGas: 1n,
+  }, { r: hash("11"), s: hash("22"), yParity: 0 });
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    error: { code: -32000, message: "nonce too low" },
+  }));
+
+  const response = await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw } });
+  assert.equal(response.isError, true);
+  const result = JSON.parse(response.content[0].text);
+  assert.equal(result.rpc_error, "[withheld: Wormhole unchecked]");
+  assert.deepEqual(result.wormhole.withheld, ["rpc_error"]);
+  assert.equal(result.transaction_hash, keccak256(raw));
 });
 
 test("broadcast_transaction keeps waiting for the receipt after a failed read", { timeout: 10_000 }, async t => {
