@@ -202,6 +202,7 @@ incentiv-mcp wallet init
 incentiv-mcp wallet capabilities approve [--previous <config.json>]
 incentiv-mcp wallet recover
 incentiv-mcp wallet approve <request-id>
+incentiv-mcp wallet agent-consent revoke
 incentiv-mcp wallet disable
 incentiv-mcp wallet operation resolve <request-id>
 incentiv-mcp wallet operation resolve <request-id> --replace [--native-gas]
@@ -315,7 +316,8 @@ any replacement, including a token-paid replacement or an x402 cancellation, or
 records a search for, or the hash of, an operation another signer used the nonce
 for (`external_user_op_hash`), opening the journal or its backup requires a build
 that supports those records.
-Version 0.4.0 and earlier refuse such a journal with
+The same applies once the journal records issued agent consent metadata or
+a consent revocation. Version 0.4.0 and earlier refuse such a journal with
 `Journal authentication or schema validation failed` and such a backup with
 `Backup, recovery passphrase, network identity or history is invalid`, even
 when the data and the recovery passphrase are intact.

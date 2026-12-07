@@ -10,7 +10,7 @@ import { WormholeScreening } from "../wormhole-screening.js";
 
 export function registerWalletTools(server: McpServer, wallet: WalletService, screening = WormholeScreening.load()): ToolDoc[] {
   const catalog: ToolDoc[] = [];
-  // "sign" never changes chain state, but it hands out a signature that cannot be withdrawn, so clients
+  // "sign" never changes chain state, but it hands out a signature that can be used until invalidated, so clients
   // should still confirm it, and each call signs anew rather than repeating the last result.
   const add = (name: string, description: string, shape: Record<string, z.ZodType>, kind: boolean | "sign", handler: (args: Record<string, unknown>) => Promise<unknown>) => {
     const readOnly = kind === true, signs = kind === "sign";
@@ -33,7 +33,7 @@ export function registerWalletTools(server: McpServer, wallet: WalletService, sc
   add("get_agent_operation", "Reconcile a journaled request using its UUID or user-operation hash. Never submits or rebroadcasts.", { id: z.union([z.string().uuid(), z.string().regex(/^0x[0-9a-fA-F]{64}$/)]) }, true, args => wallet.operation(String(args.id)));
   add("get_agent_registry_status", "Read this local smart account's registry relationship and optional parent eligibility.", { parent: registryAddressSchema.optional() }, true, args => wallet.registryStatus(args.parent as string | undefined));
   add("prepare_agent_link", "Get the first-party Portal connection URL for this smart account, for a parent approval to pass to link_agent. Does not sign or submit.", {}, true, () => wallet.prepareAgentLink());
-  add("sign_agent_link", "Sign this deployed agent's consent to one parent allowed by local wallet policy, and get the Portal URL through which the user submits the connection from that parent. Never submits, but the consent cannot be withdrawn before it expires. A connection is permanent once made.", { parent: registryAddressSchema }, "sign", args => wallet.signAgentLink(args.parent as string));
+  add("sign_agent_link", "Sign this deployed agent's consent to one parent allowed by local wallet policy, and get the Portal URL through which the user submits the connection from that parent. Never submits. Withdraw outstanding consent with wallet agent-consent revoke in your local terminal. A connection is permanent once made.", { parent: registryAddressSchema }, "sign", args => wallet.signAgentLink(args.parent as string));
   add("link_agent", "Permanently connect this agent smart account using a Portal parent approval; neither this wallet nor Portal can disconnect it. Local authenticated policy and gas limits apply. Reuse the request UUID for identical retries; stale approval needs re-signing in Portal.", { ...common, approval: registryApprovalSchema }, false, args => wallet.send("link_agent", args));
   return catalog;
 }
