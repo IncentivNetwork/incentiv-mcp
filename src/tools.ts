@@ -238,10 +238,10 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     return { content: [{ type: "text", text }], isError: true, ...(wormhole ? { _meta: { wormhole } } : {}) };
   }
 
-  function wrap(fn: (args: never) => Promise<ToolResult>): (args: unknown) => Promise<ToolResult> {
-    return async (args: unknown) => {
+  function wrap(fn: (args: never, signal?: AbortSignal) => Promise<ToolResult>) {
+    return async (args: unknown, extra?: { signal: AbortSignal }) => {
       try {
-        return await fn(args as never);
+        return await fn(args as never, extra?.signal);
       } catch (error) {
         return err(publicErrorMessage(error));
       }
@@ -1035,7 +1035,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       },
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
-    wrap(async (args: { user_operation: Record<string, unknown>; signature?: string; wait?: boolean }) => {
+    wrap(async (args: { user_operation: Record<string, unknown>; signature?: string; wait?: boolean }, requestSignal) => {
       const deadline = performance.now() + BROADCAST_TIMEOUT_MS;
       const raw = { ...args.user_operation };
       if (args.signature) raw.signature = args.signature;
@@ -1043,7 +1043,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const userOpHash = computeUserOpHash(op, cfg.identity.entryPoint.address, cfg.identity.chainId);
       let returnedHash;
       try {
-        returnedHash = await broadcastUserOp(ctx, op);
+        returnedHash = await withBroadcastDeadline(signal => broadcastUserOp(ctx, op, signal), deadline - performance.now(), requestSignal);
       } catch (e) {
         if (e instanceof BundlerUnavailableError) {
           // The warning and hash are local. Only the bundler's own error text below needs screening.
@@ -1051,10 +1051,13 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         }
         return err(`Bundler rejected the operation: ${describeEstimationError(e)}`);
       }
+      if (returnedHash === undefined) {
+        return { ...ok(`Submission was not acknowledged. Check ${userOpHash} before retrying.`), isError: true };
+      }
       if (typeof returnedHash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(returnedHash) || returnedHash.toLowerCase() !== userOpHash.toLowerCase()) {
         return { ...ok(`The bundler returned an unexpected operation hash. It may still have submitted the operation. Check ${userOpHash} before retrying.`), isError: true };
       }
-      const receipt = args.wait === false ? undefined : await waitForUserOp(ctx, op, userOpHash, deadline - performance.now());
+      const receipt = args.wait === false ? undefined : await waitForUserOp(ctx, op, userOpHash, deadline - performance.now(), requestSignal);
       return ok({
         action: "USER OPERATION BROADCAST",
         user_op_hash: userOpHash,
@@ -1335,7 +1338,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       },
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
-    wrap(async (args: { signed_transaction: string; chain?: string; wait?: boolean }) => {
+    wrap(async (args: { signed_transaction: string; chain?: string; wait?: boolean }, requestSignal) => {
       const chainName = (args.chain ?? "incentiv").trim().toLowerCase();
       const remote = Object.hasOwn(REMOTE_CHAINS, chainName) ? REMOTE_CHAINS[chainName] : undefined;
       if (chainName !== "incentiv" && !remote) {
@@ -1389,9 +1392,9 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           if (found && settle(found, hash!)) return found;
           await sleep(RECEIPT_RETRY_MS, undefined, { signal }).catch(() => undefined);
         }
-      });
+      }, BROADCAST_TIMEOUT_MS, requestSignal);
       if (!hash) {
-        if (!attempted) return { ...ok("The broadcast deadline expired before submission started."), isError: true };
+        if (!attempted) return { ...ok(requestSignal?.aborted ? "Broadcast was cancelled before submission started." : "The broadcast deadline expired before submission started."), isError: true };
         return { ...ok({
           status: "submission unknown (check the explorer)",
           transaction_hash: expected,

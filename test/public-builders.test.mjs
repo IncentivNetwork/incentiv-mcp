@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { keccak256, serializeTransaction, decodeFunctionData, encodeAbiParameters, encodeEventTopics, formatUnits, getAddress, HttpRequestError, RpcRequestError, zeroAddress } from "viem";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -517,6 +518,37 @@ test("public broadcast includes send time in the confirmation budget", { timeout
   assert.match(pending.status, /submitted \(confirmation pending/);
   assert.equal(pending.user_op_hash, expected);
   assert.equal(pending.transaction_hash, undefined);
+});
+
+test("caller cancellation aborts remote broadcast preflight and UserOperation submission", async t => {
+  const client = await connect(t, new Ctx(MAINNET));
+  let started, stopped;
+  const methods = [];
+  t.mock.method(globalThis, "fetch", async (_url, { body, signal }) => {
+    methods.push(JSON.parse(body).method);
+    started.resolve();
+    return new Promise((_, reject) => {
+      signal.addEventListener("abort", () => { stopped.resolve(true); reject(signal.reason); }, { once: true });
+    });
+  });
+
+  const chain = Object.keys(MAINNET.manifest.bridge.remoteChains)[0];
+  for (const [args, method] of [
+    [{ name: "broadcast_transaction", arguments: { chain, signed_transaction: "0x01" } }, "eth_chainId"],
+    [{ name: "broadcast_user_operation", arguments: { user_operation: userOpToJson(signedUserOp) } }, "eth_sendUserOperation"],
+  ]) {
+    started = Promise.withResolvers();
+    stopped = Promise.withResolvers();
+    methods.length = 0;
+    const caller = new AbortController();
+    const response = client.callTool(args, undefined, { signal: caller.signal });
+    await started.promise;
+    caller.abort();
+    await assert.rejects(response, /abort/i);
+    assert.equal(await Promise.race([stopped.promise, sleep(500, false)]), true, method);
+    assert.ok(methods.length > 0);
+    assert.ok(methods.every(actual => actual === method), methods.join(", "));
+  }
 });
 
 test("broadcast_transaction returns the hash and aborts a stalled receipt within one budget", { timeout: 2_000 }, async t => {
