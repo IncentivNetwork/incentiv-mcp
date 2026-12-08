@@ -97,14 +97,17 @@ export function sizeRequirements(required: PaymentRequired, cfg: Config, showOff
   const sharedBytes = Buffer.byteLength(JSON.stringify(envelope)) - 4 + resourceBytes;
   const available = paymentHeaderBudget(request);
   const signatureBytes = Buffer.byteLength(JSON.stringify({ signature: PAYMENT_SIGNATURE_TEMPLATE })) - 2;
+  let recordable = false;
   const sized = supported.flatMap(option => {
     const terms = JSON.stringify(option);
     if (terms.length > MAX_RECORDED_X402_TERMS_CHARS) return [];
+    recordable = true;
     const jsonBytes = sharedBytes + Buffer.byteLength(terms);
     if (4 * Math.ceil((jsonBytes + signatureBytes) / 3) > available) return [];
     return [{ option, estimatedFit: 4 * Math.ceil(jsonBytes / 3) + PAYMENT_OPERATION_HEADER_ROOM <= available }];
   });
   if (sized.length) return sized;
+  if (!recordable) throw new WalletError("x402_invalid_response", "The payment offer terms are too large to record");
   throw new WalletError("x402_invalid_response", "The payment terms and request headers are too large to send");
 }
 

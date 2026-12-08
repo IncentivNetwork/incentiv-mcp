@@ -773,7 +773,58 @@ test("x402 tries another offer if its first window closes at the signing boundar
   });
 });
 
-test("x402 builds only a few distinct offers for one purchase", async t => {
+test("x402 checks the first fitting offer after six builds in a new wallet session", async t => {
+  const f = await x402Fixture(t), mock = f.service.http, build = f.chain.build;
+  const cheap = Array.from({ length: 6 }, (_, i) => ({
+    ...requirements, amount: String(10_000 + i), extra: { ...requirements.extra, data: "x".repeat(7_400) },
+  }));
+  const resource = { url: URL_, description: "Weather" };
+  const challenge = { x402Version: 2, resource, accepts: [...cheap, requirements] };
+  const headers = { "x-pad-a": "x".repeat(1800), "x-pad-b": "x".repeat(1800) };
+  const request = { url: URL_, headers };
+  assert.deepEqual(sizeRequirements(challenge, MAINNET, false, request).map(offer => offer.estimatedFit),
+    [false, false, false, false, false, false, true]);
+  f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify(challenge)), truncated: false,
+  });
+
+  const session = f.store.session.bind(f.store);
+  let walletSession = 0;
+  f.store.session = work => session(s => { walletSession++; return work(s); });
+  const builds = [];
+  f.chain.build = (...params) => {
+    builds.push({ amount: params[1].amount, walletSession });
+    return build(...params);
+  };
+  const sign = t.mock.method(f.service, "signRaw");
+  const result = await f.service.payX402({ ...request, max_amount: "0.05", request_id: randomUUID() });
+  assert.equal(result.status, "submitted");
+  assert.deepEqual(builds.map(row => row.amount), challenge.accepts.map(offer => offer.amount));
+  assert.equal(new Set(builds.slice(0, 6).map(row => row.walletSession)).size, 1);
+  assert.notEqual(builds[6].walletSession, builds[5].walletSession);
+  assert.equal(sign.mock.callCount(), 1);
+  assert.deepEqual(f.seen.payments.map(payment => payment.accepted.amount), [requirements.amount]);
+});
+
+test("a policy-blocked reserve-only quote omits the exact-size flag", async t => {
+  const f = await x402Fixture(t, { usdcLimits: { perTransaction: "9999" } });
+  const offer = { ...requirements, amount: "10000", extra: { ...requirements.extra, data: "x".repeat(5_700) } };
+  const resource = { url: URL_, description: "Weather" };
+  const headers = { "x-pad-a": "x".repeat(1800), "x-pad-b": "x".repeat(1800) };
+  const request = { url: URL_, headers };
+  const challenge = { x402Version: 2, resource, accepts: [offer] };
+  assert.equal(sizeRequirements(challenge, MAINNET, false, request)[0].estimatedFit, false);
+  f.service.http = async () => ({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify(challenge)), truncated: false,
+  });
+  const quote = await f.service.x402Requirements(request);
+  assert.equal(quote.policy.allowed, false);
+  assert.ok(quote.policy.reasons.includes("per_transaction_limit"));
+  assert.equal(quote.exact_size_checked_at_purchase, undefined);
+  assert.match(quote.next_action, /policy would refuse/);
+});
+
+test("x402 finishes searching when every distinct offer fails simulation", async t => {
   const f = await x402Fixture(t), mock = f.service.http;
   const accepts = Array.from({ length: 9 }, (_, i) => ({ ...requirements, payTo: `0x${(i + 16).toString(16).padStart(40, "0")}` }));
   f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
@@ -782,8 +833,8 @@ test("x402 builds only a few distinct offers for one purchase", async t => {
   let simulated = 0;
   f.chain.simulate = async () => { simulated++; throw new WalletError("simulation_failed", "Recipient failed transfer gate simulation"); };
   await assert.rejects(f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() }),
-    error => error.code === "simulation_failed" && /3 further offers were not tried/.test(error.detail));
-  assert.equal(simulated, 6);
+    { code: "simulation_failed" });
+  assert.equal(simulated, accepts.length);
   assert.deepEqual((await f.records()).map(record => record.status), ["failed"]);
 });
 
@@ -846,7 +897,11 @@ test("x402 quotes exclude terms that cannot be recorded or fit a signature", asy
   });
   assert.equal((await f.service.x402Requirements({ url: URL_ })).price.amount_atomic, requirements.amount);
   accepts = [large];
-  assert.equal((await f.service.x402Requirements({ url: URL_ })).payable, false);
+  const oversized = await f.service.x402Requirements({ url: URL_ });
+  assert.equal(oversized.payable, false);
+  assert.match(oversized.unsupported, /offer terms are too large to record/);
+  await assert.rejects(f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() }),
+    { code: "x402_invalid_response", message: /offer terms are too large to record/ });
 
   const hash = `0x${"0".repeat(64)}`;
   const bare = paymentHeader(requirements, { url: URL_ }, {}, hash, hash, 9_999_999_999).length;
@@ -857,7 +912,9 @@ test("x402 quotes exclude terms that cannot be recorded or fit a signature", asy
   const request = { url: URL_, headers };
   accepts = [requirements];
   assert.equal(paymentHeadersFit(request, bare), true);
-  assert.equal((await f.service.x402Requirements(request)).payable, false);
+  const tooLarge = await f.service.x402Requirements(request);
+  assert.equal(tooLarge.payable, false);
+  assert.match(tooLarge.unsupported, /terms and request headers are too large to send/);
 });
 
 test("the exact signed header budget is enforced before signing", async t => {
