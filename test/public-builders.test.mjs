@@ -709,6 +709,50 @@ test("broadcast_transaction keeps waiting for the receipt after a failed read", 
   assert.equal(receipts, 3);
 });
 
+test("broadcast_transaction retries receipts when block height is unavailable or unchanged", async t => {
+  const { privateKeyToAccount } = await import("viem/accounts");
+  const sender = privateKeyToAccount(hash("41"));
+  const raw = await sender.signTransaction({
+    type: "eip1559", chainId: MAINNET.identity.chainId, nonce: 7, gas: 21_000n,
+    maxFeePerGas: 10n, maxPriorityFeePerGas: 1n, to: recipient,
+  });
+  const transactionHash = keccak256(raw);
+  const receipt = { transactionHash, blockNumber: "0xa", blockHash: hash("33"), status: "0x1", logs: [] };
+  for (const blockHeight of ["unavailable", "unchanged"]) {
+    await t.test(blockHeight, { timeout: 5_000 }, async t => {
+      const client = await connect(t, new Ctx(MAINNET));
+      const setTimeout = globalThis.setTimeout;
+      t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) =>
+        setTimeout(callback, ms === 45_000 ? 3_000 : ms, ...args));
+      let receiptReads = 0;
+      let blockReads = 0;
+      t.mock.method(globalThis, "fetch", async (_url, { body }) => {
+        const { method, params, id } = JSON.parse(body);
+        const reply = result => Response.json({ jsonrpc: "2.0", id, result });
+        switch (method) {
+          case "eth_sendRawTransaction": return reply(transactionHash);
+          case "eth_blockNumber":
+            blockReads++;
+            return blockHeight === "unavailable" ? new Response("Unavailable", { status: 503 }) : reply("0xa");
+          case "eth_getTransactionByHash":
+            return reply({ hash: transactionHash, from: sender.address, nonce: "0x7", blockNumber: "0xa" });
+          case "eth_getTransactionReceipt":
+            assert.deepEqual(params, [transactionHash]);
+            if (++receiptReads === 1) return new Response("Unavailable", { status: 503 });
+            // The first height notification can prompt one additional read before polling stalls.
+            if (blockHeight === "unchanged" && receiptReads === 2) return reply(null);
+            return reply(receipt);
+          default: assert.fail(method);
+        }
+      });
+      const result = data(await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw } }));
+      assert.ok(blockReads > 0);
+      assert.equal(result.status, "confirmed");
+      assert.equal(result.transaction_hash, transactionHash);
+    });
+  }
+});
+
 test("broadcast_transaction distinguishes a mined replacement from an unrelated or incomplete receipt", { timeout: 5_000 }, async t => {
   const ctx = new Ctx(MAINNET), client = await connect(t, ctx);
   const original = hash("11"), replacement = hash("22");

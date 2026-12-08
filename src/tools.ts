@@ -1352,9 +1352,8 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       let attempted = false;
       let rpcError: string | undefined;
       let hash: Hex | undefined;
-      let replacedBy: Hex | undefined;
       /** A mined receipt of this transaction, or of the replacement viem saw. */
-      const settle = (receipt: TransactionReceipt, sent: Hex) => {
+      const settle = (receipt: TransactionReceipt, sent: Hex, replacedBy?: Hex) => {
         const mined = typeof receipt.blockNumber === "bigint"
           && typeof receipt.blockHash === "string" && /^0x[0-9a-f]{64}$/i.test(receipt.blockHash)
           && (receipt.status === "success" || receipt.status === "reverted");
@@ -1364,7 +1363,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         if (replacedBy && /^0x[0-9a-f]{64}$/i.test(replacedBy) && receiptHash === replacedBy.toLowerCase()) return { confirmed: undefined, replacement: receipt };
         return undefined;
       };
-      const receipt = await withBroadcastDeadline(async signal => {
+      const settlement = await withBroadcastDeadline(async signal => {
         if (remote) await verifyNetwork(cfg, undefined, { remoteChain: chainName, includeLocal: false }, signal);
         signal.throwIfAborted();
         const url = remote ? cfg.endpoints.remoteChains[chainName].rpcUrls[0] : cfg.endpoints.rpcUrls[0];
@@ -1393,6 +1392,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           } else return;
         }
         if (args.wait === false || signal.aborted) return;
+        const sent = hash;
         const client = broadcastRpcClient(url, signal).extend(rpc => ({
           async getTransactionReceipt({ hash }: { hash: Hex }) {
             const receipt = await rpc.request({ method: "eth_getTransactionReceipt", params: [hash] }, { dedupe: true });
@@ -1408,21 +1408,34 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           ? await recoverTransactionAddress({ serializedTransaction: signed.envelope }).catch(() => undefined)
           : undefined;
         const replacement = sender && signed?.nonce !== undefined ? { from: sender, nonce: signed.nonce } : undefined;
-        // This client does not retry, and one failed read ends viem's wait, so the wait starts again until the deadline.
-        while (!signal.aborted) {
-          replacedBy = undefined;
-          const found = await waitForTransactionReceipt(client, {
-            hash: hash!, signal, timeout: 0, replacement,
-            onReplaced: ({ transaction }) => {
-              if (!replacement || (typeof transaction.from === "string"
-                && transaction.from.toLowerCase() === replacement.from.toLowerCase()
-                && transaction.nonce === replacement.nonce)) replacedBy = transaction.hash;
-            },
-          }).catch(() => undefined);
-          // A pending or unrelated receipt says nothing yet, so it is waited past like a failed read.
-          if (found && settle(found, hash!)) return found;
-          await sleep(RECEIPT_RETRY_MS, undefined, { signal }).catch(() => undefined);
-        }
+        const waitForReplacement = async () => {
+          while (!signal.aborted) {
+            let replacedBy: Hex | undefined;
+            const found = await waitForTransactionReceipt(client, {
+              hash: sent, signal, timeout: 0, replacement,
+              onReplaced: ({ transaction }) => {
+                if (!replacement || (typeof transaction.from === "string"
+                  && transaction.from.toLowerCase() === replacement.from.toLowerCase()
+                  && transaction.nonce === replacement.nonce)) replacedBy = transaction.hash;
+              },
+            }).catch(() => undefined);
+            const settled = found && settle(found, sent, replacedBy);
+            if (settled) return settled;
+            await sleep(RECEIPT_RETRY_MS, undefined, { signal }).catch(() => undefined);
+          }
+        };
+        const pollOriginalReceipt = async () => {
+          // viem reads immediately, then waits for new block heights. Retry by time even if heights stall.
+          while (!signal.aborted) {
+            await sleep(RECEIPT_RETRY_MS, undefined, { signal }).catch(() => undefined);
+            if (signal.aborted) return;
+            const found = await client.getTransactionReceipt({ hash: sent }).catch(() => undefined);
+            const settled = found && settle(found, sent);
+            if (settled) return settled;
+          }
+        };
+        // The broadcast deadline aborts the other wait when either finds a valid receipt.
+        return Promise.race([waitForReplacement(), pollOriginalReceipt()]);
       }, BROADCAST_TIMEOUT_MS, requestSignal);
       if (!hash) {
         if (!attempted) return { ...ok(requestSignal?.aborted ? "Broadcast was cancelled before submission started." : "The broadcast deadline expired before submission started."), isError: true };
@@ -1434,7 +1447,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           next_step: "The RPC did not acknowledge this signed transaction. Check its status before retrying.",
         }, ["rpc_error"])), isError: true };
       }
-      const { confirmed, replacement } = (receipt && settle(receipt, hash)) || {};
+      const { confirmed, replacement } = settlement ?? {};
       return ok({
         action: "TRANSACTION BROADCAST",
         chain: remote ? remote.name : cfg.identity.name,
@@ -1462,5 +1475,5 @@ const MAX_RPC_DIAGNOSTIC_CHARS = 1_024;
 
 /** Explicit refusals from the RPC or its transaction pool. */
 const TXPOOL_REJECTIONS = /\b(?:insufficient funds|intrinsic gas too low|invalid sender|nonce too high|transaction underpriced|max fee per gas less than block base fee|fee cap less than block base fee|exceeds block gas limit|only replay-protected|invalid transaction type|invalid chain id|unsupported transaction type|transaction type not supported|max priority fee per gas higher than max fee per gas|max initcode size exceeded|oversized data|txpool is full|tx fee \([^)]*\) exceeds the configured cap)\b/i;
-/** Pause before waiting for a receipt again after a failed read. */
+/** Pause between receipt retries. */
 const RECEIPT_RETRY_MS = 1_000;
