@@ -1212,20 +1212,27 @@ export class WalletService {
       if (r.reasons?.includes("exposure_limit")) throw new WalletError("policy_denied", "Change exposure limits interactively or reduce wallet funding first");
       if (liveTest && (r.intent.kind !== "transfer" || r.intent.gasToken !== "native" || r.replacement)) throw new WalletError("policy_denied", "Funded test approval only permits a transfer with native gas and no replacement");
       const usableUntil = r.deadline ? (r.deadline - MIN_SWAP_REMAINING_SECONDS) * 1000 : Infinity;
+      const clearUnsignedApproval = async () => {
+        if (r.status !== "approval_required" || !r.approval) return;
+        delete r.approval;
+        r.sequence = ++journal.data.sequence;
+        await journal.save();
+      };
       const refuseExpiredReview = async () => {
         if (r.intent.kind === "link_agent") throw new WalletError("registry_approval_expired", "The reviewed Portal approval expired or is too close to expiry. Obtain a fresh Portal approval and use a new request ID");
-        if (r.approval) {
-          // An earlier approval would otherwise make send expire or reuse this unsigned swap.
-          delete r.approval;
-          r.sequence = ++journal.data.sequence;
-          await journal.save();
-        }
+        await clearUnsignedApproval();
         throw new WalletError("approval_required", "The reviewed swap deadline passed or is too close. Retry with the same request ID to review a fresh swap");
+      };
+      const refuseChangedAccount = async () => {
+        if (retry) throw new WalletError("operation_pending", "Account state changed. Check the signed request status and reconcile its nonce before retrying");
+        await clearUnsignedApproval();
+        throw new WalletError("approval_required", "Account state changed. Retry with the same request ID to review the current operation");
       };
       if (usableUntil <= Date.now()) await refuseExpiredReview();
       const state = await this.chain.state(s.envelope);
       if (usableUntil <= Math.max(Date.now(), state.timestamp * 1000)) await refuseExpiredReview();
       const unsigned = { ...r.operation, signature: "0x" };
+      if ((r.nonce !== undefined && r.nonce !== state.nonce.toString()) || Boolean(r.operation.factory) === state.deployed) await refuseChangedAccount();
       const validated = validateOperation(this.ctx.config, s.envelope, r.intent, unsigned, { nonce: state.nonce, deployed: state.deployed, hash: r.userOpHash, deadline: r.deadline });
       if (isRegistryIntent(r.intent)) await this.chain.verifyRegistry(s.envelope, r.intent, state);
       if (r.intent.kind === "swap") await this.chain.verifySwap(s.envelope, r.intent, limits, state);
@@ -1233,9 +1240,7 @@ export class WalletService {
       assertSpendPolicyLive(limits, r);
       // Simulation can outlast the snapshot used for the initial review checks.
       const fresh = await this.chain.state(s.envelope);
-      if (fresh.nonce !== state.nonce || fresh.deployed !== state.deployed) {
-        throw new WalletError("approval_required", "Account state changed during simulation. Retry with the same request ID to review the current operation");
-      }
+      if (fresh.nonce !== state.nonce || fresh.deployed !== state.deployed) await refuseChangedAccount();
       const balances = await this.spendingBalances(journal, this.balanceTokens(limits), fresh), used = journal.used();
       // The policy or reviewed deadline may expire while these reads run.
       const approvedAt = Date.now();

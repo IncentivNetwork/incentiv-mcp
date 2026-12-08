@@ -125,6 +125,39 @@ test("terminal approval rechecks exceptions after simulation", async t => {
   assert.equal(f.submissions.length, 0);
 });
 
+test("a changed account invalidates an unsigned exact approval and allows a fresh same-ID review", async t => {
+  for (const change of ["nonce before re-approval", "deployment during simulation"]) await t.test(change, async t => {
+    const f = await fixture(t), id = randomUUID();
+    const request = { ...args(id), amount: "0.00000000000002" };
+    const state = f.chain.state;
+    let nonce = 0n, deployed = true;
+    f.chain.state = async () => ({ ...await state(), nonce, deployed });
+    assert.deepEqual((await f.service.send("transfer", request)).reasons, ["per_transaction_limit"]);
+    const [review] = (await f.service.review(id, { forApproval: true })).records;
+    await f.service.approve(id, password, digest(review));
+    const [approved] = (await f.service.review(id, { forApproval: true })).records;
+    assert.ok(approved.approval);
+
+    const simulate = f.chain.simulate;
+    if (change === "nonce before re-approval") nonce = 1n;
+    else f.chain.simulate = async () => { deployed = false; };
+    await assert.rejects(f.service.approve(id, password, digest(approved)),
+      { code: "approval_required", message: /Account state changed.*same request ID/ });
+    f.chain.simulate = simulate;
+    const [stale] = (await f.service.review(id)).records;
+    assert.equal(stale.approval, undefined);
+    assert.equal(stale.status, "approval_required");
+
+    assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+    const [refreshed] = (await f.service.review(id, { forApproval: true })).records;
+    assert.equal(refreshed.intentHash, approved.intentHash);
+    assert.notEqual(refreshed.userOpHash, approved.userOpHash);
+    assert.equal(refreshed.nonce, nonce.toString());
+    assert.equal(Boolean(refreshed.operation.factory), !deployed);
+    assert.equal(f.submissions.length, 0);
+  });
+});
+
 test("a new daily limit violation under the same policy needs review before signing", async t => {
   const f = await fixture(t), id = randomUUID();
   const transfer = { ...args(id), amount: "0.00000000000002" };
