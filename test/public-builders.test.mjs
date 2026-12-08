@@ -499,6 +499,66 @@ test("gas options keep quotes when labels stall near the overall deadline", { ti
   });
 });
 
+test("a pending gas quote preserves a newer explorer refresh for duplicate tickers", async t => {
+  const { ctx } = context();
+  const first = "0x0000000000000000000000000000000000000011";
+  const second = "0x0000000000000000000000000000000000000012";
+  let now = Date.now(), refreshed = false;
+  t.mock.method(Date, "now", () => now);
+  ctx.indexer.listAssets = async () => ({ items: [
+    { contract: first, symbol: "DUP", name: "First", type: "ERC20", totalHolders: refreshed ? 1 : 1000 },
+    { contract: second, symbol: "DUP", name: "Second", type: "ERC20", totalHolders: refreshed ? 80 : 10 },
+  ] });
+  ctx.indexer.sampleAssetAddresses = async () => ({ addresses: [first], truncated: false });
+  const quoteStarted = Promise.withResolvers(), resumeQuote = Promise.withResolvers();
+  ctx.deadlineClient = () => ({
+    getBlock: async () => ({ baseFeePerGas: 1n }),
+    readContract: async ({ functionName, args }) => {
+      switch (functionName) {
+        case "usdcToken": return usdc;
+        case "usdcPoolFee": return 3000;
+        case "overheadGas": return 50_000n;
+        case "maxVerificationGas": return 1_000_000n;
+        case "requiredPaymentUsdc": return 50_000n;
+        case "decimals": return 6;
+        case "symbol":
+        case "name": return "TOKEN";
+        case "allowedPaymentToken": return args[0] === first;
+        case "quoteExactInputSingle": return [args[0].tokenIn === usdc ? 500_000n : 1_000_000n];
+        case "quoteExactOutputSingle":
+          assert.equal(args[0].tokenIn, first);
+          quoteStarted.resolve();
+          await resumeQuote.promise;
+          return [1_000_000n];
+        default: assert.fail(functionName);
+      }
+    },
+  });
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(url, MAINNET.endpoints.bundlerUrl);
+    assert.equal(JSON.parse(options.body).method, "eth_estimateUserOperationGas");
+    return Response.json({ result: { callGasLimit: "0x100", verificationGasLimit: "0x100", preVerificationGas: "0x100" } });
+  });
+  const client = await connect(t, ctx);
+  assert.equal((await ctx.resolveToken("DUP")).address, first);
+  now += 299_999;
+  const pending = client.callTool({ name: "get_gas_payment_options", arguments: {} }, undefined, { timeout: 2_000 });
+  try {
+    await Promise.race([quoteStarted.promise, pending.then(() => assert.fail("Gas quote did not pause"))]);
+    refreshed = true;
+    now += 2;
+    const tokens = await ctx.knownTokens();
+    assert.deepEqual(tokens.filter(token => token.symbol === "DUP").map(token => token.holders), [1, 80]);
+  } finally {
+    resumeQuote.resolve();
+  }
+  assert.ok(data(await pending).options.some(option => option.address === first));
+  const transfer = data(await client.callTool({ name: "build_transfer", arguments: { account, to: recipient, token: "DUP", amount: "1" } }));
+  const batch = decodeFunctionData({ abi: accountAbi, data: transfer.user_operation.callData });
+  assert.equal(batch.args[0][0], second);
+  assert.deepEqual((await ctx.knownTokens()).filter(token => token.symbol === "DUP").map(token => token.holders), [1, 80]);
+});
+
 test("aborting explorer sampling cancels a stalled response body", async t => {
   const indexer = new IndexerClient("https://explorer.example.test/api/v2");
   const caller = new AbortController();

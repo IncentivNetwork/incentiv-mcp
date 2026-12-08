@@ -139,7 +139,10 @@ export class Ctx {
         token, listed?.symbol ?? readLabel("symbol"), listed?.name ?? readLabel("name"),
       ]);
       const labelled = { ...info, symbol: symbol ?? "?", name: name ?? "?" };
-      if (symbol !== undefined && name !== undefined) this.tokenCache.set(key, labelled);
+      // Pricing or label reads can outlast an explorer refresh. Keep the newer entry.
+      if (symbol !== undefined && name !== undefined && this.tokenCache.get(key) === listed) {
+        this.tokenCache.set(key, labelled);
+      }
       return labelled;
     };
     return { token, withLabels };
