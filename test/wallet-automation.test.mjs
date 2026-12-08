@@ -830,6 +830,28 @@ test("a retry whose settlement write fails returns the request as journaled with
   });
 });
 
+test("a failed settlement write defers x402 compaction until the journal can be written", async t => {
+  const { f, control } = await failingWrites(t), id = randomUUID();
+  assert.equal((await f.service.send("transfer", args(id))).status, "submitted");
+  const probe = { requestId: randomUUID(), request: digest(id), outcome: "payment_required", at: Date.now() - 2 * 86_400_000 };
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    journal.data.probes = [probe];
+    await journal.save();
+  });
+  const probes = () => f.store.session(async s => (await Journal.open(s)).data.probes);
+  f.setReceipt({ transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n });
+  control.failing = () => true;
+
+  assert.equal((await f.service.operation(id)).status, "submitted");
+  assert.equal(control.failures, 1);
+  assert.deepEqual(await probes(), [probe]);
+
+  control.failing = () => false;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  assert.deepEqual(await probes(), []);
+});
+
 test("failed settlement retries discard their temporary journal files", async t => {
   const { f, control } = await failingWrites(t), id = randomUUID();
   await f.service.send("transfer", args(id));

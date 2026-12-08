@@ -317,7 +317,9 @@ export class WalletService {
         if (r.status === "submitted" && r.intent.kind !== "x402_payment") await journal.transition(r, "submission_unknown");
       }
     }
-    await compactX402(journal);
+    // When a settlement could not be written, defer optional maintenance so another write failure cannot hide
+    // the journaled result. A later reconciliation can record the settlement and compact the journal.
+    if (!unrecorded.size) await compactX402(journal);
     return unrecorded;
   }
   /** Only a canonical event for this account and full nonce can settle a request using a different hash. */
