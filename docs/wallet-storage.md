@@ -325,6 +325,11 @@ any replacement, including a token-paid replacement or an x402 cancellation, or
 records a search for, or the hash of, an operation another signer used the nonce
 for (`external_user_op_hash`), opening the journal or its backup requires a build
 that supports those records.
+Saving an unsigned approval review can write `reviewPolicyDigest` or
+`reviewDailyLimitAssets` before anything is signed or approved. Reopening that
+journal or restoring a backup containing either field requires a build that
+supports those fields. Older builds with strict schemas refuse the journal or
+backup.
 The same applies once the journal records issued agent consent metadata or
 a consent revocation. Version 0.4.0 and earlier refuse such a journal with
 `Journal authentication or schema validation failed` and such a backup with
