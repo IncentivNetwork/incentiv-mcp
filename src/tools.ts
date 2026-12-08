@@ -1352,7 +1352,8 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       let replacedBy: Hex | undefined;
       /** A mined receipt of this transaction, or of the replacement viem saw. */
       const settle = (receipt: TransactionReceipt, sent: Hex) => {
-        const mined = typeof receipt.blockNumber === "bigint" && /^0x[0-9a-f]{64}$/i.test(receipt.blockHash)
+        const mined = typeof receipt.blockNumber === "bigint"
+          && typeof receipt.blockHash === "string" && /^0x[0-9a-f]{64}$/i.test(receipt.blockHash)
           && (receipt.status === "success" || receipt.status === "reverted");
         const receiptHash = mined && typeof receipt.transactionHash === "string" ? receipt.transactionHash.toLowerCase() : undefined;
         if (!receiptHash) return undefined;

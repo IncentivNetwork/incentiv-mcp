@@ -746,6 +746,7 @@ test("broadcast_transaction distinguishes a mined replacement from an unrelated 
     { ...receipt, transactionHash: original, status: "0x2" },
     { ...receipt, transactionHash: original, blockNumber: null },
     { ...receipt, transactionHash: original, blockHash: null },
+    { ...receipt, transactionHash: original, blockHash: [receipt.blockHash] },
   ]) {
     immediateReceipt = invalid;
     receiptReads = 0;
