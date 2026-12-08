@@ -806,6 +806,42 @@ test("x402 checks the first fitting offer after six builds in a new wallet sessi
   assert.deepEqual(f.seen.payments.map(payment => payment.accepted.amount), [requirements.amount]);
 });
 
+test("x402 rechecks cheaper offers when the account deploys between batches", async t => {
+  const f = await x402Fixture(t), mock = f.service.http, build = f.chain.build;
+  const cheap = Array.from({ length: 6 }, (_, i) => ({
+    ...requirements, amount: String(10_000 + i), extra: { ...requirements.extra, data: "x".repeat(7_400) },
+  }));
+  const resource = { url: URL_, description: "Weather" };
+  const challenge = { x402Version: 2, resource, accepts: [...cheap, requirements] };
+  // Leave room for the deployed header, but not for the larger header with factory data.
+  const headers = { "x-pad-a": "x".repeat(980), "x-pad-b": "x".repeat(980) };
+  const request = { url: URL_, headers };
+  f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify(challenge)), truncated: false,
+  });
+
+  const session = f.store.session.bind(f.store);
+  let walletSession = 0;
+  f.store.session = work => session(s => { walletSession++; return work(s); });
+  const builds = [];
+  const state = f.chain.state.bind(f.chain);
+  f.chain.state = async (...args) => ({ ...await state(...args), deployed: builds.length >= cheap.length });
+  f.chain.build = (...params) => {
+    builds.push({ amount: params[1].amount, deployed: params[2].deployed, walletSession });
+    return build(...params);
+  };
+  const sign = t.mock.method(f.service, "signRaw");
+  const result = await f.service.payX402({ ...request, max_amount: "0.05", request_id: randomUUID() });
+  assert.equal(result.status, "submitted");
+  assert.deepEqual(builds.map(row => row.amount), [...cheap.map(offer => offer.amount), cheap[0].amount]);
+  assert.equal(new Set(builds.slice(0, 6).map(row => row.walletSession)).size, 1);
+  assert.ok(builds.slice(0, 6).every(row => !row.deployed));
+  assert.equal(builds[6].deployed, true);
+  assert.notEqual(builds[6].walletSession, builds[5].walletSession);
+  assert.equal(sign.mock.callCount(), 1);
+  assert.deepEqual(f.seen.payments.map(payment => payment.accepted.amount), [cheap[0].amount]);
+});
+
 test("a policy-blocked reserve-only quote omits the exact-size flag", async t => {
   const f = await x402Fixture(t, { usdcLimits: { perTransaction: "9999" } });
   const offer = { ...requirements, amount: "10000", extra: { ...requirements.extra, data: "x".repeat(5_700) } };

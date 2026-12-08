@@ -56,6 +56,7 @@ type X402OfferSearch = {
   paymentId: Hex;
   nextOffer: number;
   policyDigest?: Hex;
+  deployed?: boolean;
   firstRefusal?: { record: OperationRecord; error: WalletError };
 };
 // This also lets the same process recover a flight if a lock timeout interrupted its final cleanup.
@@ -1198,11 +1199,6 @@ export class WalletService {
     assertPolicyLive(limits, "nothing was paid");
     await this.reconcile(journal, true);
     const policyDigest = digest(s.envelope.policy);
-    if (search.policyDigest !== policyDigest) {
-      search.policyDigest = policyDigest;
-      search.nextOffer = 0;
-      delete search.firstRefusal;
-    }
     const { required, paymentId } = search;
     const sized = search.sized ??= sizeRequirements(required, cfg,
       search.listedAtSend && originListed(limits, req.origin) && !await latchDisabled(s), req);
@@ -1223,6 +1219,13 @@ export class WalletService {
     const state = await this.chain.state(s.envelope).catch(rethrowSnapshotError);
     const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state);
     assertDeploysOnce(state.deployed, journal);
+    // A deployment change can remove factory fields, making previously oversized cheaper headers fit.
+    if (search.policyDigest !== policyDigest || search.deployed !== state.deployed) {
+      search.policyDigest = policyDigest;
+      search.deployed = state.deployed;
+      search.nextOffer = 0;
+      delete search.firstRefusal;
+    }
     const preparedOffers = new Map<string, {
       validUntil: number; laneNonce: bigint; prepared: Awaited<ReturnType<WalletChain["build"]>>;
     }>();
