@@ -560,11 +560,12 @@ test("broadcast_transaction returns the hash and aborts a stalled receipt within
   t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) =>
     setTimeout(callback, ms === 45_000 ? 150 : ms, ...args));
   const fetch = t.mock.method(globalThis, "fetch", async (_url, { body, signal }) => {
-    switch (JSON.parse(body).method) {
+    const { method, id } = JSON.parse(body);
+    switch (method) {
       case "eth_sendRawTransaction":
         sending.resolve();
         await sendResult.promise;
-        return Response.json({ result: transactionHash });
+        return Response.json({ jsonrpc: "2.0", id, result: transactionHash });
       case "eth_getTransactionReceipt":
         polling.resolve(signal);
         return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
@@ -605,23 +606,35 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
   const versionedWrapper = concatHex(["0x03", toRlp([
     fromRlp(`0x${blobEnvelope.slice(4)}`), "0x01", ["0x00"], ["0x00"], ["0x00"],
   ])]);
+  const replyFor = (fields, init) => id => Response.json({ jsonrpc: "2.0", id, ...fields }, init);
   let answer;
   t.mock.method(globalThis, "fetch", async (_url, { body }) => {
-    assert.equal(JSON.parse(body).method, "eth_sendRawTransaction");
-    return answer;
+    const { method, id } = JSON.parse(body);
+    assert.equal(method, "eth_sendRawTransaction");
+    return answer(id);
   });
 
   for (const [transaction, expected, reply, rpcError] of [
-    [raw, keccak256(raw), new Response("Unavailable", { status: 503 })],
-    [raw, keccak256(raw), Response.json({ error: { code: -32000, message: "insufficient funds" } }, { status: 503 }), "insufficient funds"],
-    [raw, keccak256(raw), Response.json({ error: { code: -32000, message: "already known" } }, { status: 429 }), "already known"],
-    [raw, keccak256(raw), Response.json({ error: { code: -32000, message: "nonce too high" } }, { status: 408 }), "nonce too high"],
-    [raw, keccak256(raw), Response.json({ error: { code: -32602, message: "nonce too low" } }), "nonce too low"],
-    [raw, keccak256(raw), Response.json({ error: { code: -32003, message: "upstream submission failed at https://rpc.example.com/private?token=secret" } }), "upstream submission failed at https://rpc.example.com"],
-    [raw, keccak256(raw), Response.json({ result: hash("33") })],
-    [blobEnvelope, blobHash, Response.json({ result: null })],
-    [wrapper, blobHash, Response.json({ result: null })],
-    [versionedWrapper, blobHash, new Response("Unavailable", { status: 503 })],
+    [raw, keccak256(raw), () => new Response("Unavailable", { status: 503 })],
+    [raw, keccak256(raw), replyFor({ error: { code: -32000, message: "insufficient funds" } }, { status: 503 }), "insufficient funds"],
+    [raw, keccak256(raw), replyFor({ error: { code: -32000, message: "already known" } }, { status: 429 }), "already known"],
+    [raw, keccak256(raw), replyFor({ error: { code: -32000, message: "nonce too high" } }, { status: 408 }), "nonce too high"],
+    [raw, keccak256(raw), replyFor({ error: { code: -32602, message: "nonce too low" } }), "nonce too low"],
+    [raw, keccak256(raw), replyFor({ error: { code: -32003, message: "upstream submission failed at https://rpc.example.com/private?token=secret" } }), "upstream submission failed at https://rpc.example.com"],
+    [raw, keccak256(raw), replyFor({ result: hash("33") })],
+    [raw, keccak256(raw), replyFor({ id: "other request", result: keccak256(raw) })],
+    [raw, keccak256(raw), replyFor({ id: "other request", error: { code: -32000, message: "insufficient funds" } })],
+    [raw, keccak256(raw), replyFor({ id: undefined, error: { code: -32000, message: "already known" } })],
+    [raw, keccak256(raw), replyFor({ jsonrpc: "1.0", error: { code: -32000, message: "already known" } })],
+    [raw, keccak256(raw), replyFor({ jsonrpc: undefined, result: keccak256(raw) })],
+    [raw, keccak256(raw), replyFor({ error: { code: -32000, message: "insufficient funds" }, result: keccak256(raw) })],
+    [raw, keccak256(raw), replyFor({ error: { code: "-32000", message: "insufficient funds" } })],
+    [raw, keccak256(raw), replyFor({ result: keccak256(raw) }, { status: 400 })],
+    [raw, keccak256(raw), replyFor({ result: keccak256(raw), extra: "a".repeat(70_000) })],
+    [raw, keccak256(raw), replyFor({ error: { code: -32000, message: "tx fee (" + "x".repeat(2_000) } }), "RPC error message exceeded the diagnostic limit"],
+    [blobEnvelope, blobHash, replyFor({ result: null })],
+    [wrapper, blobHash, replyFor({ result: null })],
+    [versionedWrapper, blobHash, () => new Response("Unavailable", { status: 503 })],
   ]) {
     answer = reply;
     const response = await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: transaction } });
@@ -637,13 +650,13 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
     "max fee per gas less than block base fee", "exceeds block gas limit", "only replay-protected (EIP-155) transactions allowed over RPC",
     "transaction type not supported", "max priority fee per gas higher than max fee per gas",
     "max initcode size exceeded", "oversized data", "txpool is full", "tx fee (1.50 ether) exceeds the configured cap (1.00 ether)"]) {
-    answer = Response.json({ error: { code: -32000, message } });
+    answer = replyFor({ error: { code: -32000, message } });
     const rejected = await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw } });
     assert.equal(rejected.isError, true, message);
     assert.match(rejected.content[0].text, /Broadcast rejected/, message);
   }
   // A node that already holds this exact transaction leaves its local hash to follow.
-  answer = Response.json({ error: { code: -32602, message: "already known" } });
+  answer = replyFor({ error: { code: -32602, message: "already known" } });
   const known = data(await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw, wait: false } }));
   assert.match(known.status, /submitted/);
   assert.equal(known.transaction_hash, keccak256(raw));
@@ -656,8 +669,8 @@ test("broadcast_transaction screens an ambiguous RPC error while preserving the 
     type: "eip1559", chainId: MAINNET.identity.chainId, nonce: 0, gas: 21_000n, to: recipient,
     maxFeePerGas: 10n, maxPriorityFeePerGas: 1n,
   }, { r: hash("11"), s: hash("22"), yParity: 0 });
-  t.mock.method(globalThis, "fetch", async () => Response.json({
-    error: { code: -32000, message: "nonce too low" },
+  t.mock.method(globalThis, "fetch", async (_url, { body }) => Response.json({
+    jsonrpc: "2.0", id: JSON.parse(body).id, error: { code: -32000, message: "nonce too low" },
   }));
 
   const response = await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw } });
@@ -706,10 +719,10 @@ test("broadcast_transaction distinguishes a mined replacement from an unrelated 
   const setTimeout = globalThis.setTimeout;
   t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => setTimeout(callback, ms === 45_000 ? deadlineMs : ms, ...args));
   t.mock.method(globalThis, "fetch", async (_url, { body }) => {
-    const { method, params } = JSON.parse(body);
+    const { method, params, id } = JSON.parse(body);
     if (method === "eth_getTransactionReceipt") receiptReads++;
     switch (method) {
-      case "eth_sendRawTransaction": return Response.json({ result: original });
+      case "eth_sendRawTransaction": return Response.json({ jsonrpc: "2.0", id, result: original });
       case "eth_getTransactionReceipt": return Response.json({ result: immediateReceipt ?? (params[0] === replacement ? receipt : null) });
       case "eth_blockNumber": return Response.json({ result: "0xa" });
       case "eth_getTransactionByHash": return Response.json({ result: transaction });

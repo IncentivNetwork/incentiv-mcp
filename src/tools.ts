@@ -5,7 +5,6 @@ import { WormholeScreening, type WormholeReport } from "./wormhole-screening.js"
 import { NetworkError, networkStatusFields, verifyNetwork } from "./network.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
-  BaseError,
   createPublicClient,
   encodeFunctionData,
   formatUnits,
@@ -14,7 +13,6 @@ import {
   getAddress,
   parseUnits,
   recoverTransactionAddress,
-  RpcRequestError,
   type Address,
   type Hex,
   type TransactionReceipt,
@@ -1366,20 +1364,22 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         if (remote) await verifyNetwork(cfg, undefined, { remoteChain: chainName, includeLocal: false }, signal);
         signal.throwIfAborted();
         const url = remote ? cfg.endpoints.remoteChains[chainName].rpcUrls[0] : cfg.endpoints.rpcUrls[0];
-        const client = broadcastRpcClient(url, signal);
         attempted = true;
-        try {
-          const returned = await broadcastRawTx({ client }, args.signed_transaction as Hex);
+        const reply = await broadcastRawTx(url, args.signed_transaction as Hex, signal);
+        if (!reply || signal.aborted) return;
+        if ("result" in reply) {
+          const returned = reply.result;
           if (typeof returned !== "string" || !/^0x[0-9a-f]{64}$/i.test(returned) || (expected && returned.toLowerCase() !== expected)) return;
-          hash = returned;
-        } catch (error) {
-          const rpc = error instanceof BaseError ? error.walk(cause => cause instanceof RpcRequestError) : undefined;
-          const reason = rpc instanceof RpcRequestError ? rpc.details : "";
+          hash = returned as Hex;
+        } else {
+          const { error: reason, status } = reply;
+          if (reason.length > MAX_RPC_DIAGNOSTIC_CHARS) {
+            rpcError = "RPC error message exceeded the diagnostic limit";
+            return;
+          }
           if (reason) rpcError = publicErrorMessage(reason);
-          if (signal.aborted) return;
           // A gateway timeout, rate limit, or server failure cannot establish what the node did with the send.
-          const status = rpc instanceof RpcRequestError ? rpc.status : undefined;
-          if (status === 408 || status === 429 || (status !== undefined && status >= 500)) return;
+          if (status === 408 || status === 429 || status >= 500) return;
           // Only an explicit node refusal establishes rejection. "Already known" follows the signed hash.
           if (/\balready known\b/i.test(reason)) {
             if (!expected) return;
@@ -1389,6 +1389,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           } else return;
         }
         if (args.wait === false || signal.aborted) return;
+        const client = broadcastRpcClient(url, signal);
         // A node can drop the original before the first receipt poll. Identify its nonce slot from the signed bytes.
         const sender = signed && Number.isSafeInteger(signed.nonce)
           ? await recoverTransactionAddress({ serializedTransaction: signed.envelope }).catch(() => undefined)
@@ -1442,6 +1443,9 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
 
   return catalog;
 }
+
+/** Bound diagnostic screening and classification before interpreting provider text. */
+const MAX_RPC_DIAGNOSTIC_CHARS = 1_024;
 
 /** Explicit refusals from the RPC or its transaction pool. */
 const TXPOOL_REJECTIONS = /\b(?:insufficient funds|intrinsic gas too low|invalid sender|nonce too high|transaction underpriced|max fee per gas less than block base fee|fee cap less than block base fee|exceeds block gas limit|only replay-protected|invalid transaction type|invalid chain id|unsupported transaction type|transaction type not supported|max priority fee per gas higher than max fee per gas|max initcode size exceeded|oversized data|txpool is full|tx fee \([^)]*\) exceeds the configured cap)\b/i;
