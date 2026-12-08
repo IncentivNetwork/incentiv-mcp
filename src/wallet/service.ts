@@ -9,7 +9,7 @@ import { X402_MIN_USDC_GAS } from "../setup-policy.js";
 import { type Config } from "../config.js";
 import { Ctx } from "../context.js";
 import { NetworkError } from "../network.js";
-import { BundlerUnavailableError, userOpToJson } from "../userop.js";
+import { BundlerEstimateRejectedError, BundlerUnavailableError, userOpToJson } from "../userop.js";
 import { publicWallet, unlockWallet, WalletError } from "./keystore.js";
 import { RpcDisagreementError, WalletLockBusyError } from "./errors.js";
 import { rpcOutage } from "./outage.js";
@@ -1180,8 +1180,9 @@ export class WalletService {
     assertDeploysOnce(state.deployed, journal);
     const paymentId = `0x${randomBytes(32).toString("hex")}` as Hex;
     const preparedOffers = new Map<string, {
-      validUntil: number; laneNonce: bigint; prepared: Awaited<ReturnType<WalletChain["build"]>>; rejected?: true;
+      validUntil: number; laneNonce: bigint; prepared: Awaited<ReturnType<WalletChain["build"]>>;
     }>();
+    const rejectedOffers = new Map<string, number>();
     let firstRefusal: { record: OperationRecord; error: WalletError } | undefined, built = 0, untried = 0;
     const clearProbe = () => {
       if (journal.data.probes) journal.data.probes = journal.data.probes.filter(p => p.requestId !== requestId);
@@ -1204,9 +1205,10 @@ export class WalletService {
       const now = Math.floor(Date.now() / 1000);
       const previous = preparedOffers.get(buildKey);
       // A build is shared only while half its window is left, so the checks after it cannot run it out.
-      const cached = previous && previous.validUntil > now + Math.max(5, Math.ceil(accepted.maxTimeoutSeconds / 2)) ? previous : undefined;
-      // Simulation is deterministic for one operation: offers sharing a rejected build are refused the same way.
-      if (cached?.rejected) continue;
+      const reuseUntil = now + Math.max(5, Math.ceil(accepted.maxTimeoutSeconds / 2));
+      const cached = previous && previous.validUntil > reuseUntil ? previous : undefined;
+      // Offers sharing a current estimate or simulation rejection would try the same operation again.
+      if ((rejectedOffers.get(buildKey) ?? 0) > reuseUntil) continue;
       const validUntil = cached?.validUntil ?? now + accepted.maxTimeoutSeconds;
       // The seller chooses the size of its terms; terms too large to journal are its error, not this wallet's.
       const parsed = intentSchema.safeParse({
@@ -1225,7 +1227,7 @@ export class WalletService {
           const laneNonce = await this.chain.laneNonce(s.envelope, key, state.block);
           // Only the recipient, amount and nonce lane vary between offers. Seller metadata still gets checked for each header.
           const prepared = await this.chain.build(s.envelope, intent, { ...state, nonce: laneNonce }).catch((error: unknown) => {
-            if (error instanceof WalletError || isTransportFailure(error) || error instanceof BundlerUnavailableError) throw error;
+            if (error instanceof WalletError || isTransportFailure(error) || error instanceof BundlerUnavailableError || error instanceof BundlerEstimateRejectedError) throw error;
             throw new WalletError("validation_failed", `Could not prepare the payment: ${error instanceof Error ? error.message.slice(0, 300) : "unknown error"}`);
           });
           preparedOffers.set(buildKey, { validUntil, laneNonce, prepared });
@@ -1257,7 +1259,7 @@ export class WalletService {
         } catch (error) {
           if (!(error instanceof WalletError) || error.code !== "simulation_failed") throw error;
           assertX402Active(signal);
-          candidate.rejected = true;
+          rejectedOffers.set(buildKey, validUntil);
           firstRefusal ??= { record: r, error };
           continue;
         }
@@ -1278,6 +1280,12 @@ export class WalletService {
         await journal.transition(r, "signed"); // fsync completes before the payment leaves this computer.
       } catch (error) {
         if (error instanceof X402RequestCancelled && r.status === "preparing") throw error;
+        if (error instanceof BundlerEstimateRejectedError) {
+          assertX402Active(signal);
+          rejectedOffers.set(buildKey, validUntil);
+          firstRefusal ??= { record: r, error: new WalletError("validation_failed", "The bundler rejected the payment during gas estimation; nothing was paid") };
+          continue;
+        }
         // A failure after choosing this candidate closes its request ID, as before. A size refusal skips it above.
         const mapped = rpcOutage(error);
         const failure = mapped instanceof WalletError && mapped.code === "rpc_unavailable" ? new WalletError("rpc_unavailable", "Could not reach the RPC or bundler while preparing the payment, so nothing was paid; retry with a new request ID")

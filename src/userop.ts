@@ -157,6 +157,8 @@ function opToWire(op: UserOp): Record<string, string> {
 
 /** The bundler could not be reached or answered with a server error, so the call says nothing about the operation itself. */
 export class BundlerUnavailableError extends Error {}
+/** The bundler rejected this operation while estimating its gas. */
+export class BundlerEstimateRejectedError extends Error {}
 /**
  * JSON-RPC errors that reflect the bundler's own state, not the operation: internal error, limit exceeded, and
  * ERC-4337's -32504, a throttled or banned paymaster, factory or aggregator.
@@ -230,6 +232,9 @@ export async function bundlerRpc(ctx: Ctx, method: string, params: unknown[], si
       }
     } else if (BUNDLER_RETRYABLE_CODES.includes(code) && !revert) {
       throw new BundlerUnavailableError(message);
+    }
+    if (method === "eth_estimateUserOperationGas" && (BUNDLER_REJECTION_CODES.includes(code) || revert)) {
+      throw new BundlerEstimateRejectedError(message);
     }
     throw new Error(message);
   }

@@ -11,7 +11,7 @@ import { Ctx } from "../src/context.ts";
 import { WalletChain, logsIn } from "../src/wallet/chain.ts";
 import { WalletService, X402_SETTLEMENT_CONCURRENCY } from "../src/wallet/service.ts";
 import { accountFactoryAbi } from "../src/abi.ts";
-import { BundlerUnavailableError, computeUserOpHash, encodeExecuteBatch, userOpFromJson } from "../src/userop.ts";
+import { BundlerUnavailableError, computeUserOpHash, encodeExecuteBatch, estimateUserOpGas, userOpFromJson } from "../src/userop.ts";
 import { Journal, digest, intentSchema } from "../src/wallet/journal.ts";
 import { limitsSchema, policyViolations, x402Violations } from "../src/wallet/policy.ts";
 import { checkHeaders, checkResourceUrl, isPublicAddress } from "../src/x402/http.ts";
@@ -696,6 +696,36 @@ test("x402 can pay another eligible offer after deterministic simulation rejecti
   assert.deepEqual(simulated, [recipient, seller]);
   assert.deepEqual(f.seen.payments.map(payment => payment.accepted.payTo), [seller]);
   assert.deepEqual((await f.records()).map(record => record.intent.to), [seller]);
+});
+
+test("x402 skips equivalent offers whose gas estimate was rejected and tries another offer", async t => {
+  const f = await x402Fixture(t), mock = f.service.http, build = f.chain.build;
+  const refused = { ...requirements, amount: "10000", payTo: recipient };
+  const accepts = [...Array.from({ length: 7 }, (_, i) => ({
+    ...refused, extra: { ...refused.extra, label: String(i) },
+  })), requirements];
+  f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: URL_ }, accepts })), truncated: false,
+  });
+  const estimate = t.mock.method(globalThis, "fetch", async () => Response.json({
+    jsonrpc: "2.0", id: 1, error: { code: -32521, message: "Execution reverted for this recipient" },
+  }, { status: 500 }));
+  const built = [];
+  f.chain.build = async (...params) => {
+    const [, intent] = params;
+    built.push(intent.to);
+    const result = await build(...params);
+    if (intent.to === recipient) await estimateUserOpGas(f.service.ctx, result.op);
+    return result;
+  };
+  const sign = t.mock.method(f.service, "signRaw");
+
+  const result = await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() });
+  assert.equal(result.status, "submitted");
+  assert.deepEqual(built, [recipient, seller]);
+  assert.equal(estimate.mock.callCount(), 1);
+  assert.equal(sign.mock.callCount(), 1);
+  assert.deepEqual(f.seen.payments.map(payment => payment.accepted.payTo), [seller]);
 });
 
 test("x402 tries a later offer when the first payment window closes before signing", async t => {
