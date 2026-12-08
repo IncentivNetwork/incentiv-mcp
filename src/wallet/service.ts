@@ -1211,7 +1211,20 @@ export class WalletService {
       if (digest(r) !== reviewedDigest) throw new WalletError("approval_required", "Review the current locally validated operation first");
       if (r.reasons?.includes("exposure_limit")) throw new WalletError("policy_denied", "Change exposure limits interactively or reduce wallet funding first");
       if (liveTest && (r.intent.kind !== "transfer" || r.intent.gasToken !== "native" || r.replacement)) throw new WalletError("policy_denied", "Funded test approval only permits a transfer with native gas and no replacement");
+      const usableUntil = r.deadline ? (r.deadline - MIN_SWAP_REMAINING_SECONDS) * 1000 : Infinity;
+      const refuseExpiredReview = async () => {
+        if (r.intent.kind === "link_agent") throw new WalletError("registry_approval_expired", "The reviewed Portal approval expired or is too close to expiry. Obtain a fresh Portal approval and use a new request ID");
+        if (r.approval) {
+          // An earlier approval would otherwise make send expire or reuse this unsigned swap.
+          delete r.approval;
+          r.sequence = ++journal.data.sequence;
+          await journal.save();
+        }
+        throw new WalletError("approval_required", "The reviewed swap deadline passed or is too close. Retry with the same request ID to review a fresh swap");
+      };
+      if (usableUntil <= Date.now()) await refuseExpiredReview();
       const state = await this.chain.state(s.envelope);
+      if (usableUntil <= Math.max(Date.now(), state.timestamp * 1000)) await refuseExpiredReview();
       const unsigned = { ...r.operation, signature: "0x" };
       const validated = validateOperation(this.ctx.config, s.envelope, r.intent, unsigned, { nonce: state.nonce, deployed: state.deployed, hash: r.userOpHash, deadline: r.deadline });
       if (isRegistryIntent(r.intent)) await this.chain.verifyRegistry(s.envelope, r.intent, state);
@@ -1224,8 +1237,11 @@ export class WalletService {
         throw new WalletError("approval_required", "Account state changed during simulation. Retry with the same request ID to review the current operation");
       }
       const balances = await this.spendingBalances(journal, this.balanceTokens(limits), fresh), used = journal.used();
-      // The policy may expire while these reads run.
-      assertSpendPolicyLive(limits, r);
+      // The policy or reviewed deadline may expire while these reads run.
+      const approvedAt = Date.now();
+      assertSpendPolicyLive(limits, r, approvedAt);
+      assertReviewCurrent(r, approvedAt);
+      if (usableUntil <= Math.max(approvedAt, fresh.timestamp * 1000)) await refuseExpiredReview();
       // An exact funded-test retry already owns this reservation.
       if (ownsNonce(r.status)) for (const [token, amount] of Object.entries(pendingReservation(r))) addSpend(used, token, -BigInt(amount));
       const violations = policyViolations(limits, { ...this.registryPolicy(r.intent), token: r.intent.token, tokenOut: r.intent.tokenOut, amount: r.intent.amount, to: r.intent.to, swap: r.intent.kind === "swap", slippage: r.intent.slippageBps, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: r.intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
@@ -1234,20 +1250,6 @@ export class WalletService {
         if (fresh.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", "Reviewed gas fee no longer covers the current base fee");
       } else if (violations.some(reason => !r.reasons?.includes(reason))) {
         throw new WalletError("approval_required", "New policy exceptions are required. Retry with the same request ID to review the current operation");
-      }
-      const approvedAt = Date.now();
-      assertSpendPolicyLive(limits, r, approvedAt);
-      assertReviewCurrent(r, approvedAt);
-      const usableUntil = r.deadline ? (r.deadline - MIN_SWAP_REMAINING_SECONDS) * 1000 : Infinity;
-      if (usableUntil <= Math.max(approvedAt, fresh.timestamp * 1000)) {
-        if (r.intent.kind === "link_agent") throw new WalletError("registry_approval_expired", "The reviewed Portal approval expired or is too close to expiry. Obtain a fresh Portal approval and use a new request ID");
-        if (r.approval) {
-          // An earlier approval would otherwise make send expire or reuse this unsigned swap.
-          delete r.approval;
-          r.sequence = ++journal.data.sequence;
-          await journal.save();
-        }
-        throw new WalletError("approval_required", "The reviewed swap deadline passed or is too close. Retry with the same request ID to review a fresh swap");
       }
       const expiresAt = Math.min(approvedAt + 300_000, limits.expiresAt ?? Infinity, usableUntil);
       r.approval = { intentHash: r.intentHash, userOpHash: r.userOpHash, operationDigest: digest(unsigned), policyDigest, expiresAt, ...(liveTest ? { liveTest: { requestId: r.requestId, policyDigest } } : {}) };
