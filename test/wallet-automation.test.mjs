@@ -416,6 +416,39 @@ test("a new request fills an unused nonce below a request a reorg reopened, whic
   assert.deepEqual(f.submissions.at(-1), f.submissions[0]);
 });
 
+test("a nonce gap preserves an exact approval for a request above the gap", async t => {
+  const f = await fixture(t), reopened = randomUUID(), approved = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = false;
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled && record.requestId === reopened
+    ? { transactionHash, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash: canonical } : undefined;
+  const approvedArgs = { ...args(approved), to: "0x0000000000000000000000000000000000000003" };
+  const review = async () => (await f.service.review(approved)).records[0];
+
+  assert.equal((await f.service.send("transfer", args(reopened))).status, "submitted");
+  nonce = 2n; settled = true;
+  assert.equal((await f.service.operation(reopened)).status, "confirmed");
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "approval_required");
+  await f.service.approve(approved, password, digest(await review()));
+  const exact = await review();
+
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
+  await assert.rejects(f.service.send("transfer", approvedArgs), {
+    code: "operation_pending", message: new RegExp(`A new request can use that nonce; once it settles, retry request ${reopened}`),
+  });
+  const postponed = await review();
+  assert.equal(postponed.status, "approval_required");
+  assert.deepEqual(postponed.approval, exact.approval);
+  assert.equal(f.submissions.length, 1);
+
+  nonce = 2n; settled = true;
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "submitted");
+  assert.equal((await review()).userOpHash, exact.userOpHash);
+});
+
 test("filling an unused nonce below a reopened request deploys an account the reorg left undeployed, but waits for a lagging head or an unreadable RPC", async t => {
   const f = await fixture(t), reopened = randomUUID(), state = f.chain.state;
   const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
