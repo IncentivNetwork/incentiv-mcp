@@ -128,7 +128,9 @@ test("implementation approval retains every nonce-owning state and reservation b
     await store.session(async s => {
       const journal = await Journal.open(s), record = journal.data.records[0];
       for (const field of ["requestId", "intent", "intentHash", "status", "operation", "replacement", "userOpHash", "nonce", "reservation", "manifestId"]) assert.deepEqual(record[field], original[field]);
-      assert.equal(record.approval, undefined); assert.deepEqual(journal.used(), original.reservation);
+      assert.equal(record.approval, undefined);
+      // The persisted reservation retains all signed candidates. Only the largest can spend at this nonce.
+      assert.deepEqual(journal.used(), { native: "1300" });
       assert.equal(s.envelope.policy.enabled, false);
     });
     const service = new WalletService(new Ctx(MAINNET), store, f.chain, true);

@@ -4,12 +4,16 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { exists, hostIdentity, isExists, isMissing, readJson, removeOwned, writeNew } from "./files.js";
-import { WalletError } from "./keystore.js";
+import { WalletError, WalletLockBusyError } from "./errors.js";
 
 const lockSchema = z.strictObject({ token: z.string().uuid(), pid: z.number().int().positive(), host: z.string().min(1), startedAt: z.number().positive() });
 const gone = (pid: number) => {
   try { process.kill(pid, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
 };
+
+// Windows can report a pending unlink as a sharing error while the previous owner closes the file.
+const windowsFileBusy = (error: unknown) =>
+  process.platform === "win32" && ["EPERM", "EBUSY"].includes((error as NodeJS.ErrnoException).code ?? "");
 
 /** The one per-user lock serializes creation and every authenticated wallet session. */
 export async function creationLock(root: string, timeoutMs = 10_000) {
@@ -21,10 +25,15 @@ export async function creationLock(root: string, timeoutMs = 10_000) {
   for (;;) {
     recovering = await exists(recovery); stale = false;
     if (!recovering) {
-      try { await writeNew(path, JSON.stringify(record)); break; } catch (error) { if (!isExists(error)) throw error; }
+      try { await writeNew(path, JSON.stringify(record)); break; } catch (error) {
+        if (!isExists(error) && !(windowsFileBusy(error) && (error as NodeJS.ErrnoException).syscall === "open")) throw error;
+      }
       // Never infer death merely from an expired heartbeat. PID reuse/live owners
       // remain locked; an unverifiable/foreign host requires explicit recovery.
-      const stat = await lstat(path).catch((error) => { if (isMissing(error)) return undefined; throw error; });
+      const stat = await lstat(path).catch((error: unknown) => {
+        if (isMissing(error) || windowsFileBusy(error)) return undefined;
+        throw error;
+      });
       stale = !!stat && Date.now() - stat.mtimeMs > 60_000;
       if (stale) {
         const old = lockSchema.safeParse(await readJson(path));
@@ -44,7 +53,7 @@ export async function creationLock(root: string, timeoutMs = 10_000) {
         }
       }
     }
-    if (Date.now() >= deadline) throw new WalletError("wallet_locked", recovering
+    if (Date.now() >= deadline) throw new WalletLockBusyError(recovering
       ? "A lock recovery is in progress on this wallet; retry shortly, or inspect recovery evidence if this persists"
       // Not refreshed for a minute, yet its recorded process is alive: a hung owner, or its PID was reused.
       : stale ? "The wallet lock has not been refreshed for over a minute, but the process that took it still appears to run. If no wallet process is running, inspect recovery evidence; nothing was changed"

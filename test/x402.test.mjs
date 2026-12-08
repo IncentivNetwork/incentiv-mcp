@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { RpcDisagreementError, WalletError } from "../src/wallet/errors.ts";
+import { RpcDisagreementError, WalletError, WalletLockBusyError } from "../src/wallet/errors.ts";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { BlockNotFoundError, decodeFunctionData, encodeAbiParameters, encodeEventTopics, encodeFunctionData, erc20Abi, getAddress, HttpRequestError, parseAbiItem, recoverMessageAddress, RpcRequestError, TimeoutError } from "viem";
@@ -1404,6 +1404,54 @@ test("ordinary reconciliation restores a rolled-back payment's reservation befor
   assert.equal(f.seen.payments.length, 1);
 });
 
+test("an x402 send uses the main nonce to restore a transfer reservation before spending", async t => {
+  const f = await x402Fixture(t), id = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
+  let mainNonce = 0n;
+  f.chain.state = async () => ({ ...await state(), deployed: true, nonce: mainNonce, block: 12n });
+  f.chain.canonicalBlockHash = async () => blockHash;
+  await f.service.send("transfer", args(id));
+  mainNonce = 1n;
+  f.chain.receipt = async r => r.requestId === id && mainNonce === 1n
+    ? { transactionHash, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash }
+    : undefined;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+
+  const balances = f.chain.balances, stateFor = f.chain.stateFor;
+  f.chain.balances = async (...params) => ({ ...await balances(...params), native: "1500" });
+  f.chain.stateFor = async (...params) => {
+    mainNonce = 0n;
+    return stateFor.apply(f.chain, params);
+  };
+  const purchase = { url: URL_, max_amount: "0.05", gas_token: "native", request_id: randomUUID() };
+  await assert.rejects(f.service.payX402(purchase), { code: "policy_denied" });
+  assert.equal(f.seen.payments.length, 0);
+  const records = await f.records();
+  assert.equal(records.find(r => r.requestId === id).status, "submission_unknown");
+  assert.equal(records.find(r => r.requestId === purchase.request_id).status, "signed");
+});
+
+test("a same-nonce replacement leaves the remaining native budget available on another lane", async t => {
+  const f = await x402Fixture(t), id = randomUUID(), state = f.chain.state;
+  f.chain.state = async (...params) => ({ ...await state(...params), deployed: true });
+  await f.service.send("transfer", args(id));
+  const [review] = (await f.service.reviewReplacement(id, true)).records;
+  assert.equal((await f.service.replace(id, password, digest(review))).status, "superseding");
+
+  const balances = f.chain.balances;
+  f.chain.balances = async (...params) => ({ ...await balances(...params), native: "1600" });
+  await f.store.session(s => {
+    const policy = s.envelope.policy;
+    const tokens = { ...policy.limits.tokens, native: { ...policy.limits.tokens.native, perTransaction: "1000", daily: "1600" } };
+    return s.savePolicy({ ...policy, limits: { ...policy.limits, tokens } });
+  });
+  assert.equal((await f.service.get()).pending_reservations.native, "1300");
+  assert.equal((await f.service.payX402({
+    url: URL_, max_amount: "0.05", gas_token: "native", request_id: randomUUID(),
+  })).status, "submitted");
+  assert.equal((await f.service.get()).pending_reservations.native, "1600");
+});
+
 test("a rolled-back x402 cancellation restores the original and replacement reservations", async t => {
   const f = await x402Fixture(t), id = randomUUID();
   await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: id });
@@ -1416,13 +1464,16 @@ test("a rolled-back x402 cancellation restores the original and replacement rese
   f.chain.receipt = async r => r.userOpHash === userOpHash
     ? { success: true, actualGasCost: 5n, transactionHash: `0x${"ee".repeat(32)}`, blockNumber: 1n }
     : undefined;
-  assert.equal((await f.service.operation(id)).status, "superseded");
+  const settled = await f.service.operation(id);
+  assert.equal(settled.status, "superseded");
+  assert.equal(settled.settled_replacement_user_op_hash, userOpHash);
 
   f.chain.laneNonce = laneNonce;
   f.chain.receipt = async () => undefined;
   assert.equal(await f.chain.laneNonce(undefined, nonce >> 64n, 1n), nonce);
   const reopened = await f.service.operation(id);
   assert.equal(reopened.status, "superseding");
+  assert.equal(reopened.settled_replacement_user_op_hash, undefined);
   assert.equal(reopened.last_error, "x402_settlement_rolled_back");
   const wallet = await f.service.get();
   assert.equal(wallet.pending_reservations[usdc], "80000");
@@ -1519,7 +1570,52 @@ test("archiving a cancelled payment keeps its signed replacement hash findable",
   assert.equal(archived.archived, true);
   assert.equal(archived.transaction_hash, transactionHash);
   assert.equal(archived.replacement_user_op_hash, replacementHash);
+  assert.equal(archived.settled_replacement_user_op_hash, replacementHash);
   assert.deepEqual(await f.service.operation(payment.user_op_hash), archived);
+});
+
+test("an archived x402 cancellation is findable by every signed native bump", async t => {
+  const f = await x402Fixture(t), id = randomUUID();
+  const payment = await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: id });
+  const build = f.chain.buildReplacement;
+  let nextFee = 2n;
+  f.chain.buildReplacement = async (...args) => {
+    const built = await build(...args);
+    built.op.maxFeePerGas = nextFee;
+    built.op.maxPriorityFeePerGas = nextFee++;
+    built.userOpHash = computeUserOpHash(built.op, entryPoint, MAINNET.identity.chainId);
+    return built;
+  };
+  const signedHashes = [];
+  for (let i = 0; i < 3; i++) {
+    const [review] = (await f.service.reviewReplacement(id, true)).records;
+    await f.service.replace(id, password, digest(review));
+    signedHashes.unshift(review.replacement.userOpHash);
+  }
+  const [draft] = (await f.service.reviewReplacement(id, true)).records;
+  const [latest, , winner] = signedHashes;
+  const transactionHash = `0x${"ab".repeat(32)}`;
+  const laneNonce = f.chain.laneNonce;
+  f.chain.laneNonce = async (...args) => (await laneNonce(...args)) + 1n;
+  f.chain.receipt = async record => record.userOpHash === winner
+    ? { success: true, actualGasCost: 5n, transactionHash }
+    : undefined;
+  assert.equal((await f.service.operation(id)).settled_replacement_user_op_hash, winner);
+  await f.store.session(async session => {
+    const journal = await Journal.open(session);
+    journal.data.records[0].updatedAt -= 3 * 86_400_000;
+    await journal.save();
+  });
+
+  const archived = await f.service.operation(id);
+  assert.equal(archived.archived, true);
+  assert.equal(archived.status, "superseded");
+  assert.equal(archived.transaction_hash, transactionHash);
+  assert.equal(archived.replacement_user_op_hash, latest);
+  assert.equal(archived.settled_replacement_user_op_hash, winner);
+  assert.deepEqual(archived.prior_native_replacement_hashes, signedHashes);
+  for (const hash of [payment.user_op_hash, ...signedHashes]) assert.deepEqual(await f.service.operation(hash), archived);
+  await assert.rejects(f.service.operation(draft.replacement.userOpHash), { code: "operation_not_found" });
 });
 
 test("a payment the seller may still settle is never archived, however old", async t => {
@@ -1696,7 +1792,7 @@ test("an x402 receipt is found from the seller's transaction or the EntryPoint's
   assert.deepEqual(calls.logs.at(-1), [873n, 1000n]);
   // Other operations ignore a seller-reported transaction, but once their nonce is used the EntryPoint's events find them.
   ({ chain, calls } = make(true));
-  assert.deepEqual(await chain.receipt({ ...record, intent: { kind: "transfer" }, transactionHash: wrong }), { success: true, actualGasCost: 1234n, transactionHash: tx });
+  assert.deepEqual(await chain.receipt({ ...record, intent: { kind: "transfer" }, transactionHash: wrong }), expected);
   assert.deepEqual([...new Set(calls.logs.map(String))], ["372,1000"]);
   ({ chain, calls } = make(false));
   assert.equal(await chain.receipt({ ...record, intent: { kind: "transfer" }, transactionHash: tx }), undefined);
@@ -1769,6 +1865,21 @@ test("a seller's HTTP payment refusal cannot report success in MCP metadata", as
   assert.equal(result.seller_reported_settlement, false);
   assert.equal(result.transaction_hash, transaction);
   assert.equal(answer._meta, undefined);
+});
+
+test("x402 settlement metadata respects the wallet's known outcome", async () => {
+  const tools = {};
+  const transaction = `0x${"ee".repeat(32)}`;
+  const settlement = { success: true, transaction, network: X402_NETWORK };
+  let result;
+  registerX402Tools({ registerTool: (name, _config, handler) => { tools[name] = handler; } },
+    { payX402: async () => result }, { fields: item => item });
+  for (const [status, advertised] of [["submitted", true], ["confirmed", true], ["reverted", false], ["superseded", false]]) {
+    result = { status, settlement, seller_reported_settlement: true, transaction_hash: transaction };
+    const answer = await tools.pay_x402_resource({});
+    assert.deepEqual(answer._meta, advertised ? { "x402/payment-response": settlement } : undefined, status);
+    assert.deepEqual(JSON.parse(answer.content[0].text).settlement, settlement);
+  }
 });
 
 test("refused requests do not accumulate in the journal, and bindings that are kept for good are capped", async t => {
@@ -3830,11 +3941,18 @@ test("x402 HTTP waits let another wallet session run and exclude duplicate reque
     await step.wait;
     return original(req);
   };
-  const request = { url: URL_, request_id: randomUUID(), max_amount: "0.05" };
+  const request = { url: URL_, request_id: randomUUID(), method: "POST", body: "{}", headers: { "Idempotency-Key": "overlap" }, max_amount: "0.05" };
   const payment = f.service.payX402(request);
   await unpaid.started;
   assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
   await assert.rejects(f.service.payX402(request), { code: "operation_pending" });
+  await assert.rejects(f.service.send("transfer", args(request.request_id)), { code: "operation_pending" });
+
+  const cutoff = Date.now();
+  const bindings = await f.service.x402Bindings(cutoff);
+  assert.equal(bindings.total, 1);
+  assert.deepEqual(bindings.request_ids, []);
+  await assert.rejects(f.service.clearX402Bindings(cutoff, password, digest([request.request_id])), { code: "approval_required" });
 
   unpaid.release();
   await paid.started;
@@ -3853,6 +3971,330 @@ test("x402 HTTP waits let another wallet session run and exclude duplicate reque
   assert.equal((await retry).content_delivered, true);
   assert.equal(f.seen.payments.length, 2);
   await f.store.session(async session => assert.equal((await Journal.open(session)).data.x402Flights, undefined));
+});
+
+test("x402 records a fast paid response after its write lock releases and retries a busy completion", async t => {
+  const f = await x402Fixture(t), original = f.service.http, session = f.store.session.bind(f.store);
+  let paidWrites = 0, busyAttempts = 0, open = false, overlap = false;
+  t.mock.method(f.store, "session", async work => {
+    if (open) {
+      overlap = true;
+      throw new WalletLockBusyError("The same session still holds the wallet lock. Nothing was changed");
+    }
+    if (paidWrites && busyAttempts++ === 0) {
+      throw new WalletLockBusyError("Another process holds the wallet lock. Nothing was changed");
+    }
+    open = true;
+    try { return await session(work); } finally { open = false; }
+  });
+  f.service.http = async req => {
+    if (!req.headers?.["payment-signature"]) return original(req);
+    const answer = await original(req);
+    return new Promise((resolve, reject) => {
+      req.authorizeWrite(() => { paidWrites++; resolve(answer); }).catch(reject);
+    });
+  };
+  const id = randomUUID();
+  const result = await f.service.payX402({ url: URL_, request_id: id, max_amount: "0.05" });
+  assert.equal(overlap, false);
+  assert.ok(busyAttempts >= 2);
+  assert.equal(paidWrites, 1);
+  assert.equal(result.status, "submitted");
+  assert.equal(result.content.text, '{"tempC":21}');
+  assert.equal((await f.service.operation(id)).transaction_hash, `0x${"ab".repeat(32)}`);
+});
+
+test("a busy wallet at the paid write keeps the signed payment and says this attempt sent nothing", async t => {
+  const f = await x402Fixture(t), original = f.service.http, session = f.store.session.bind(f.store);
+  let busy = false, writes = 0;
+  t.mock.method(f.store, "session", async work => {
+    if (busy) {
+      busy = false;
+      throw new WalletLockBusyError("Another wallet operation is in progress. Nothing was changed; retry shortly (reusing a request ID is safe)");
+    }
+    return session(work);
+  });
+  f.service.http = async req => {
+    if (!req.headers?.["payment-signature"]) return original(req);
+    busy = true;
+    return req.authorizeWrite(() => { writes++; });
+  };
+  const args = { url: URL_, request_id: randomUUID(), max_amount: "0.05" };
+  await assert.rejects(f.service.payX402(args), e => e.code === "wallet_locked" && /sent nothing/.test(e.message) && !/Nothing was changed/.test(e.message));
+  assert.equal(writes, 0);
+  const [signed] = await f.records();
+  assert.equal(signed.status, "signed");
+  assert.equal(signed.attempts, 0);
+  f.service.http = original;
+  assert.equal((await f.service.payX402(args)).status, "submitted");
+  assert.equal(f.seen.payments.length, 1);
+  assert.deepEqual(f.seen.payments[0].payload.userOperation, signed.operation);
+});
+
+test("credential storage failure at paid write or completion preserves its cause instead of reporting lock busy", async t => {
+  const f = await x402Fixture(t), original = f.service.http, session = f.store.session.bind(f.store);
+  let failCreds = false, once = false, writes = 0;
+  t.mock.method(f.store, "session", async work => {
+    if (failCreds) {
+      if (once) failCreds = false;
+      throw new WalletError("wallet_locked", "OS credential storage is unavailable or locked");
+    }
+    return session(work);
+  });
+  f.service.http = async req => {
+    if (!req.headers?.["payment-signature"]) return original(req);
+    failCreds = true; once = true;
+    return req.authorizeWrite(() => { writes++; });
+  };
+  const args = { url: URL_, request_id: randomUUID(), max_amount: "0.05" };
+  await assert.rejects(f.service.payX402(args), e => e.code === "wallet_locked" && /OS credential storage is unavailable or locked/.test(e.message) && !/sent nothing/.test(e.message));
+  assert.equal(writes, 0);
+  const [signed] = await f.records();
+  assert.equal(signed.status, "signed");
+  assert.equal(signed.attempts, 0);
+
+  // Transient credential storage failure during paid POST completion recovers without resending.
+  const f2 = await x402Fixture(t), original2 = f2.service.http, session2 = f2.store.session.bind(f2.store);
+  let postFailCreds = false, postOnce = false, postPaidCalls = 0;
+  t.mock.method(f2.store, "session", async work => {
+    if (postFailCreds) {
+      if (postOnce) postFailCreds = false;
+      throw new WalletError("wallet_locked", "OS credential storage is unavailable or locked");
+    }
+    return session2(work);
+  });
+  f2.service.http = async req => {
+    const answer = await original2(req);
+    if (req.headers?.["payment-signature"]) {
+      postPaidCalls++;
+      postFailCreds = true; postOnce = true;
+    }
+    return answer;
+  };
+  const postArgs = { url: URL_, request_id: randomUUID(), method: "POST", body: "{}", max_amount: "0.05" };
+  const recovered = await f2.service.payX402(postArgs);
+  assert.equal(postPaidCalls, 1);
+  assert.equal(recovered.status, "submitted");
+  assert.equal(recovered.content.text, '{"tempC":21}');
+  assert.equal((await f2.service.operation(postArgs.request_id)).transaction_hash, `0x${"ab".repeat(32)}`);
+
+  // Lock contention past the 2s credential window followed by a transient credential failure still recovers without resending.
+  const f3 = await x402Fixture(t), original3 = f3.service.http, session3 = f3.store.session.bind(f3.store);
+  const now3 = performance.now.bind(performance);
+  let skew3 = 0, completionStage = 0, postCalls3 = 0;
+  t.mock.method(performance, "now", () => now3() + skew3);
+  t.mock.method(f3.store, "session", async work => {
+    if (completionStage === 1) {
+      completionStage = 2;
+      skew3 += 2_400;
+      throw new WalletLockBusyError("Another wallet operation is in progress. Nothing was changed; retry shortly (reusing a request ID is safe)");
+    }
+    if (completionStage === 2) {
+      completionStage = 0;
+      throw new WalletError("wallet_locked", "OS credential storage is unavailable or locked");
+    }
+    return session3(work);
+  });
+  f3.service.http = async req => {
+    const answer = await original3(req);
+    if (req.headers?.["payment-signature"]) {
+      postCalls3++;
+      completionStage = 1;
+    }
+    return answer;
+  };
+  const postArgs3 = { url: URL_, request_id: randomUUID(), method: "POST", body: "{}", max_amount: "0.05" };
+  const recovered3 = await f3.service.payX402(postArgs3);
+  assert.equal(postCalls3, 1);
+  assert.equal(completionStage, 0);
+  assert.equal(recovered3.status, "submitted");
+  assert.equal(recovered3.content.text, '{"tempC":21}');
+  assert.equal((await f3.service.operation(postArgs3.request_id)).transaction_hash, `0x${"ab".repeat(32)}`);
+
+  // Persistent credential storage failure at completion preserves its cause and warns the payment may have been sent.
+  const now = performance.now.bind(performance);
+  let skew = 0;
+  t.mock.method(performance, "now", () => now() + skew);
+  t.mock.method(f.store, "session", async work => {
+    if (failCreds) {
+      skew += 3_000;
+      throw new WalletError("wallet_locked", "OS credential storage is unavailable or locked");
+    }
+    return session(work);
+  });
+  once = false;
+  f.service.http = async req => {
+    const answer = await original(req);
+    if (req.headers?.["payment-signature"]) failCreds = true;
+    return answer;
+  };
+  await assert.rejects(f.service.payX402(args), e =>
+    e.code === "wallet_locked" &&
+    /OS credential storage is unavailable or locked/.test(e.message) &&
+    /payment may already have been sent/.test(e.message) &&
+    /get_agent_operation/.test(e.message));
+});
+
+test("a busy wallet after an unpaid answer points the caller to the seller, not get_agent_operation", async t => {
+  for (const method of ["GET", "POST"]) await t.test(method, async t => {
+    const f = await x402Fixture(t), session = f.store.session.bind(f.store), now = performance.now.bind(performance);
+    let answered = false, busy = true, writes = 0, skew = 0;
+    t.mock.method(performance, "now", () => now() + skew);
+    t.mock.method(f.store, "session", async work => {
+      if (answered && busy) {
+        // Each refused attempt moves the clock past the completion retry window.
+        skew += 31_000;
+        throw new WalletLockBusyError("Another wallet operation is in progress. Nothing was changed; retry shortly (reusing a request ID is safe)");
+      }
+      return session(work);
+    });
+    f.service.http = async req => {
+      await req.authorizeWrite(() => { writes++; });
+      answered = true;
+      return { status: 200, headers: { "content-type": "text/plain" }, body: Buffer.from("free answer"), truncated: false };
+    };
+    const args = { url: URL_, request_id: randomUUID(), max_amount: "0.05", ...(method === "POST" ? { method, body: "{}" } : {}) };
+    await assert.rejects(f.service.payX402(args), e => e.code === "operation_pending" && /Nothing was paid/.test(e.message) && !/get_agent_operation/.test(e.message) &&
+      (method === "POST" ? /may already have acted on this POST/.test(e.message) : /Retry with the same request ID/.test(e.message)));
+    busy = false;
+    if (method === "POST") await assert.rejects(f.service.payX402(args), { code: "x402_request_uncertain" });
+    else assert.equal((await f.service.payX402(args)).status, "not_required");
+    assert.equal(writes, method === "POST" ? 1 : 2);
+  });
+});
+
+test("an x402 request loses write and completion authority when its claim is replaced", async t => {
+  const f = await x402Fixture(t), original = f.service.http;
+  const request = { url: URL_, request_id: randomUUID(), max_amount: "0.05" };
+  const replacementToken = randomUUID();
+  let writes = 0;
+  f.service.http = async req => {
+    await f.store.session(async s => {
+      const journal = await Journal.open(s);
+      journal.data.x402Flights[0].token = replacementToken;
+      await journal.save();
+    });
+    await assert.rejects(req.authorizeWrite(() => { writes++; }), { code: "operation_pending" });
+    return original(req);
+  };
+  await assert.rejects(f.service.payX402(request), { code: "operation_pending" });
+  assert.equal(writes, 0);
+  assert.equal((await f.records()).length, 0);
+  await f.store.session(async s => assert.equal((await Journal.open(s)).data.x402Flights[0].token, replacementToken));
+});
+
+test("an x402 claim left by this process after a failed cleanup is reaped", async t => {
+  const f = await x402Fixture(t), session = f.store.session.bind(f.store);
+  const request = { url: URL_, request_id: randomUUID(), max_amount: "0.05" };
+  let sessionsAfterAnswer = 0, answered = false;
+  t.mock.method(f.store, "session", async work => {
+    if (answered && ++sessionsAfterAnswer === 2) throw new WalletError("wallet_locked", "The cleanup lock is busy");
+    return session(work);
+  });
+  f.service.http = async req => {
+    await req.authorizeWrite(() => {});
+    answered = true;
+    return { status: 200, headers: { "content-type": "text/plain" }, body: Buffer.from("free"), truncated: false };
+  };
+  assert.equal((await f.service.payX402(request)).status, "not_required");
+  await session(async s => assert.equal((await Journal.open(s)).data.x402Flights[0].requestId, request.request_id));
+  await assert.rejects(f.service.operation(request.request_id), { code: "operation_not_found" });
+  await session(async s => assert.equal((await Journal.open(s)).data.x402Flights, undefined));
+});
+
+test("aged x402 claims from another host or a still-live PID allow safe recovery of a paid POST", async t => {
+  const { hostIdentity } = await import("../src/wallet/files.ts");
+  const host = await hostIdentity();
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"]);
+  t.after(() => child.kill());
+  for (const owner of [
+    { host: "another-wallet-host", pid: process.pid },
+    { host, pid: child.pid },
+  ]) {
+    const f = await x402Fixture(t), id = randomUUID();
+    const request = { url: URL_, request_id: id, max_amount: "0.05", method: "POST", body: "{}" };
+    f.seen.fail = 1;
+    assert.equal((await f.service.payX402(request)).status, "submission_unknown");
+    await f.store.session(async s => {
+      const journal = await Journal.open(s);
+      journal.data.x402Flights = [{ requestId: id, token: randomUUID(), ...owner, startedAt: Date.now() - 10 * 60_000 }];
+      const record = journal.data.records.find(r => r.requestId === id);
+      await journal.transition(record, "submitting");
+    });
+    assert.equal((await f.service.operation(id)).status, "submission_unknown");
+    assert.equal((await f.service.payX402(request)).status, "submission_unknown");
+    assert.equal(f.seen.payments.length, 1);
+    await f.store.session(async s => {
+      assert.equal((await Journal.open(s)).data.x402Flights, undefined);
+    });
+  }
+});
+
+test("x402 operation status finds a confirmed receipt while the seller answer is pending", async t => {
+  const f = await x402Fixture(t), original = f.service.http;
+  const sent = Promise.withResolvers(), release = Promise.withResolvers();
+  f.service.http = async req => {
+    if (req.headers?.["payment-signature"]) {
+      await req.authorizeWrite(() => sent.resolve());
+      await release.promise;
+    }
+    return original(req);
+  };
+  const tools = {};
+  registerX402Tools({ registerTool: (name, _config, handler) => { tools[name] = handler; } }, f.service);
+  const id = randomUUID();
+  const pending = tools.pay_x402_resource({ url: URL_, request_id: id, max_amount: "0.05" });
+  const transactionHash = `0x${"cd".repeat(32)}`;
+  try {
+    await Promise.race([sent.promise, pending]);
+    const [record] = await f.records();
+    assert.equal((await f.service.operation(id)).status, "submitting");
+    await f.settle({ success: true, actualGasCost: 1n, transactionHash });
+    const result = await f.service.operation(record.userOpHash);
+    assert.equal(result.status, "confirmed");
+    assert.equal(result.transaction_hash, transactionHash);
+  } finally {
+    release.resolve();
+    await pending;
+  }
+  const answer = await pending;
+  const payment = JSON.parse(answer.content[0].text);
+  assert.equal(answer._meta, undefined);
+  assert.equal(payment.seller_reported_settlement, true);
+  assert.equal(payment.settlement.transaction, `0x${"ab".repeat(32)}`);
+  assert.equal(payment.status, "confirmed");
+  assert.equal(payment.settlement_confirmed, true);
+  assert.equal(payment.transaction_hash, transactionHash);
+  assert.equal(payment.content.text, '{"tempC":21}');
+});
+
+test("x402 cancellation before the seller write counts only the replacement attempt", async t => {
+  const f = await x402Fixture(t), original = f.service.http;
+  const connecting = Promise.withResolvers(), release = Promise.withResolvers();
+  let writes = 0;
+  f.service.http = async req => {
+    if (req.headers?.["payment-signature"]) {
+      connecting.resolve();
+      await release.promise;
+      await req.authorizeWrite(() => { writes++; });
+    }
+    return original(req);
+  };
+  const id = randomUUID();
+  const pending = f.service.payX402({ url: URL_, request_id: id, max_amount: "0.05" });
+  try {
+    await Promise.race([connecting.promise, pending]);
+    const [review] = (await f.service.reviewReplacement(id, true)).records;
+    assert.equal((await f.service.replace(id, password, digest(review))).status, "superseding");
+  } finally {
+    release.resolve();
+    await pending;
+  }
+  assert.equal(writes, 0);
+  assert.equal(f.seen.payments.length, 0);
+  const result = await f.service.operation(id);
+  assert.equal(result.status, "superseding");
+  assert.equal(result.attempts, 1);
 });
 
 test("x402 keeps the seller answer and receipt hint when cancellation starts during delivery", async t => {
@@ -3881,6 +4323,35 @@ test("x402 keeps the seller answer and receipt hint when cancellation starts dur
   assert.equal(record.transactionHash, `0x${"ab".repeat(32)}`);
 });
 
+test("x402 keeps a redelivered answer when the payment status changes during the request", async t => {
+  const f = await x402Fixture(t), original = f.service.http;
+  let lose = true;
+  f.service.http = async req => {
+    if (!req.headers?.["payment-signature"]) return original(req);
+    if (lose) return { ...await original(req), truncated: true, incomplete: true };
+    await req.authorizeWrite(() => {});
+    // A status lookup meanwhile finds a reorganization and moves the settled payment to its signed cancellation.
+    await f.store.session(async s => {
+      const journal = await Journal.open(s);
+      await journal.transition(journal.data.records[0], "superseding");
+    });
+    return original(req);
+  };
+  const args = { url: URL_, request_id: randomUUID(), max_amount: "0.05" };
+  assert.equal((await f.service.payX402(args)).content, undefined);
+  assert.equal((await f.records())[0].delivered, undefined);
+  await f.settle({ success: true, actualGasCost: 1n, transactionHash: `0x${"ab".repeat(32)}` });
+  assert.equal((await f.service.operation(args.request_id)).status, "confirmed");
+  lose = false;
+  const redelivery = await f.service.payX402(args);
+  assert.equal(redelivery.status, "superseding");
+  assert.equal(redelivery.content_delivered, true);
+  assert.equal(redelivery.content.text, '{"tempC":21}');
+  assert.match(redelivery.next_action, /status changed/);
+  const [record] = await f.records();
+  assert.equal(record.delivered, true);
+});
+
 test("a dead x402 owner leaves a paid POST uncertain without sending it twice", async t => {
   const { hostIdentity } = await import("../src/wallet/files.ts");
   const f = await x402Fixture(t), id = randomUUID();
@@ -3893,7 +4364,7 @@ test("a dead x402 owner leaves a paid POST uncertain without sending it twice", 
   t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
   await f.store.session(async session => {
     const journal = await Journal.open(session);
-    journal.data.x402Flights = [{ requestId: id, token: randomUUID(), pid, host: await hostIdentity() }];
+    journal.data.x402Flights = [{ requestId: id, token: randomUUID(), pid, host: await hostIdentity(), startedAt: Date.now() }];
     await journal.transition(journal.data.records[0], "submitting");
   });
   assert.equal((await f.service.operation(id)).status, "submitting");
@@ -3912,7 +4383,7 @@ test("x402 recovers abandoned claims before payment and during redelivery", asyn
   // Model the persisted claim left by a prior process whose PID was reused.
   const leaveClaim = (f, requestId) => f.store.session(async session => {
     const journal = await Journal.open(session);
-    journal.data.x402Flights = [{ requestId, token: randomUUID(), owner: randomUUID(), pid: process.pid, host }];
+    journal.data.x402Flights = [{ requestId, token: randomUUID(), owner: randomUUID(), pid: process.pid, host, startedAt: Date.now() }];
     await journal.save();
   });
   const assertClaimCleared = f => f.store.session(async session => {
@@ -3941,12 +4412,16 @@ test("x402 recovers abandoned claims before payment and during redelivery", asyn
     const args = request();
     const original = f.service.http;
     const controller = new AbortController();
+    let writes = 0;
     f.service.http = async req => {
       if (!req.headers?.["payment-signature"]) return original(req);
       controller.abort();
-      return req.authorizeWrite(() => assert.fail("The cancelled payment must not be sent"));
+      await req.authorizeWrite(() => { writes++; });
+      return original(req);
     };
-    await assert.rejects(f.service.payX402(args, controller.signal));
+    await assert.rejects(f.service.payX402(args, controller.signal),
+      error => error.code === "x402_request_failed" && /caller cancelled before the request was sent/.test(error.detail));
+    assert.equal(writes, 0);
     const [signed] = await f.records();
     assert.equal(signed.status, "signed");
     assert.equal(signed.attempts, 0);
@@ -4021,11 +4496,44 @@ test("an x402 claim left under this process's reused PID is recovered", async t 
   // An earlier process, such as a restarted container's server, ran under the PID this process now holds.
   await f.store.session(async session => {
     const journal = await Journal.open(session);
-    journal.data.x402Flights = [{ requestId: id, token: randomUUID(), owner: randomUUID(), pid: process.pid, host: await hostIdentity() }];
+    journal.data.x402Flights = [{ requestId: id, token: randomUUID(), owner: randomUUID(), pid: process.pid, host: await hostIdentity(), startedAt: Date.now() }];
     await journal.transition(journal.data.records[0], "submitting");
   });
   assert.equal((await f.service.operation(id)).status, "submission_unknown");
   assert.equal((await f.service.payX402(request)).status, "submission_unknown");
   assert.equal(f.seen.payments.length, 1);
   await f.store.session(async session => assert.equal((await Journal.open(session)).data.x402Flights, undefined));
+});
+
+test("a full journal refuses a POST payment after its unpaid request, keeps its challenge and does not say nothing was sent", async t => {
+  const f = await x402Fixture(t), transfer = randomUUID();
+  const purchase = { url: URL_, method: "POST", body: "{}", max_amount: "0.05", request_id: randomUUID() };
+  // A cancelled payment leaves the POST bound to its 402 challenge, so a retry skips the gate before the unpaid request.
+  const controller = new AbortController(), simulate = f.chain.simulate;
+  f.chain.simulate = async (...a) => { await simulate(...a); controller.abort(); };
+  await assert.rejects(f.service.payX402(purchase, controller.signal), /caller cancelled/);
+  f.chain.simulate = simulate;
+  assert.equal(f.seen.unpaid, 1);
+  // A lapsed review that the admission check prunes, so the refusal itself writes the journal.
+  const review = randomUUID();
+  assert.equal((await f.service.send("transfer", { ...args(review), amount: "0.00000000000002" })).status, "approval_required");
+  assert.equal((await f.service.send("transfer", args(transfer))).status, "submitted");
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    const lapsed = journal.data.records.find(r => r.requestId === review);
+    lapsed.createdAt -= 2 * 86_400_000; lapsed.updatedAt -= 2 * 86_400_000;
+    journal.data.records.find(r => r.requestId === transfer).operation.padding = "0".repeat(13 * 1024 * 1024);
+    journal.data.sequence++; await journal.save();
+  });
+  f.setReceipt({ success: true, actualGasCost: 1n, transactionHash: `0x${"ab".repeat(32)}` });
+  assert.equal((await f.service.operation(transfer)).status, "confirmed");
+  await assert.rejects(f.service.payX402(purchase), error => error.code === "policy_denied" && /nearly full/.test(error.message) &&
+    /Nothing was paid/.test(error.message) && !/sent/.test(error.message));
+  assert.equal(f.seen.unpaid, 2);
+  assert.equal(f.seen.payments.length, 0);
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    assert.ok(!journal.data.records.some(r => r.requestId === review));
+    assert.deepEqual(journal.data.probes.map(p => [p.requestId, p.outcome]), [[purchase.request_id, "payment_required"]]);
+  });
 });

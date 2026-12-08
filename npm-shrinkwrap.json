@@ -9,11 +9,11 @@
       "version": "0.4.0",
       "license": "MIT",
       "dependencies": {
-        "@incentiv/x402": "0.1.1",
+        "@incentiv/x402": "0.2.0",
         "@modelcontextprotocol/sdk": "1.32.1",
         "@napi-rs/keyring": "2.1.0",
         "@x402/core": "2.32.0",
-        "viem": "2.58.4",
+        "viem": "2.58.10",
         "zod": "4.6.7"
       },
       "bin": {
@@ -500,9 +500,9 @@
       }
     },
     "node_modules/@incentiv/x402": {
-      "version": "0.1.1",
-      "resolved": "https://registry.npmjs.org/@incentiv/x402/-/x402-0.1.1.tgz",
-      "integrity": "sha512-ecTdbLcfbTmgXPXoZt/4xKs56TI9s+m5uYlbUXgwqWHdB/5BBznIPTWESqRn65Y5h1jjHR2j1UUoYRlWp4+qGg==",
+      "version": "0.2.0",
+      "resolved": "https://registry.npmjs.org/@incentiv/x402/-/x402-0.2.0.tgz",
+      "integrity": "sha512-CypbD8CaPx+/HI49zFC/i4tqI8TUMmgJAHc3lw87hwJ1gNSfCPKMwzPzEFOcu8PTjcnSz5i1mfoOFcbNieScEQ==",
       "license": "MIT",
       "dependencies": {
         "@x402/core": "2.32.0",
@@ -510,7 +510,8 @@
         "@x402/extensions": "2.32.0",
         "@x402/fetch": "2.32.0",
         "express": "^5.1.0",
-        "viem": "2.58.4"
+        "tldts": "7.6.4",
+        "viem": "2.58.10"
       },
       "engines": {
         "node": ">=22.18.0"
@@ -1480,9 +1481,9 @@
       }
     },
     "node_modules/cross-spawn": {
-      "version": "7.0.6",
-      "resolved": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.0.6.tgz",
-      "integrity": "sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==",
+      "version": "7.1.2",
+      "resolved": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.1.2.tgz",
+      "integrity": "sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==",
       "license": "MIT",
       "dependencies": {
         "path-key": "^3.1.0",
@@ -2436,6 +2437,24 @@
         "node": ">= 0.8"
       }
     },
+    "node_modules/tldts": {
+      "version": "7.6.4",
+      "resolved": "https://registry.npmjs.org/tldts/-/tldts-7.6.4.tgz",
+      "integrity": "sha512-wp+ZdvQyov404xynNcjbXoJyeGM28W/aCwMmry/rJ+Y0SsObukJYkWwuxWGbNpIjeqMaEbNUtXPNtPPfI5cTFA==",
+      "license": "MIT",
+      "dependencies": {
+        "tldts-core": "^7.6.4"
+      },
+      "bin": {
+        "tldts": "bin/cli.js"
+      }
+    },
+    "node_modules/tldts-core": {
+      "version": "7.6.4",
+      "resolved": "https://registry.npmjs.org/tldts-core/-/tldts-core-7.6.4.tgz",
+      "integrity": "sha512-QywQ9lgQyZMuc3NVlqmuxHOhlwirSdvgD/vDLvX8dZYcYgy1cdri5rY/TXDHcF4J3VBSdJLcJNIJI6zGJ7jE+w==",
+      "license": "MIT"
+    },
     "node_modules/toidentifier": {
       "version": "1.0.1",
       "resolved": "https://registry.npmjs.org/toidentifier/-/toidentifier-1.0.1.tgz",
@@ -2562,9 +2581,9 @@
       }
     },
     "node_modules/viem": {
-      "version": "2.58.4",
-      "resolved": "https://registry.npmjs.org/viem/-/viem-2.58.4.tgz",
-      "integrity": "sha512-zeYi2PliKbmJVbIvudHZrYJLh1XMXci6GBJznQLjhhGPGl9L7Hp/LmelpXhOM9VvlXwnvfW7/2PCgpjnc2j8MQ==",
+      "version": "2.58.10",
+      "resolved": "https://registry.npmjs.org/viem/-/viem-2.58.10.tgz",
+      "integrity": "sha512-/jbUhu/aKTMT7E//ooGfW1UH2kcGgs42INvx1+HhsY4DHeGFiom/NU5rI/Fzl01GsMuLaMc/TflEX425AGxe4A==",
       "funding": [
         {
           "type": "github",
@@ -2580,7 +2599,7 @@
         "abitype": "1.2.3",
         "isows": "1.0.7",
         "ox": "0.14.67",
-        "ws": "8.21.0"
+        "ws": "8.23.1"
       },
       "peerDependencies": {
         "mppx": ">=0.17.0",
@@ -2646,9 +2665,9 @@
       "license": "ISC"
     },
     "node_modules/ws": {
-      "version": "8.21.0",
-      "resolved": "https://registry.npmjs.org/ws/-/ws-8.21.0.tgz",
-      "integrity": "sha512-Vsp28b7DRcimFQvrqu2Wek3z1iYxDCWqHYB8Qsnk/S4RfaCQzPGPyBNuVjJV3cd6UiKtUtp6sNM77gWvzcCH+g==",
+      "version": "8.23.1",
+      "resolved": "https://registry.npmjs.org/ws/-/ws-8.23.1.tgz",
+      "integrity": "sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==",
       "license": "MIT",
       "engines": {
         "node": ">=10.0.0"

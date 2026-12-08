@@ -49,15 +49,16 @@ Notable behaviors:
 - Token arguments accept a symbol (`USDC`), an address, or `CENT` for native. Symbols resolve to the official bridged tokens. Ambiguous symbols return the candidate addresses.
 - `build_transfer` and `build_swap` run Incentiv's on-chain **TransferGate** check on each call. They warn if a transfer would be escrowed (`PENDING`) or rejected, and return the gas quote before anything is signed.
 - Swaps route through WCENT automatically, handle native CENT on either side (wrap and unwrap), and enforce `slippage_bps` (default 1%).
-- `gas_token` (USDC, WETH, …) pays gas through Incentiv's Unified Token Paymaster. No CENT is required.
+- `gas_token` pays gas through the Unified Token Paymaster. `get_gas_payment_options` estimates a typical transfer, checks USDC and WCENT independently of the explorer, and samples additional ERC-20 tokens. Other tokens require paymaster approval and a usable pool quote.
 - Gas is estimated without a key. The server signs the estimation call with a throwaway ephemeral key that is never returned. The real owner signature is produced only on the client.
-- The signing scheme is returned with every build: sign `sign_hash` as an EIP-191 personal message with the account owner key.
+- For a smart-account operation, sign `sign_hash` as an EIP-191 personal message with the owner key and relay it with `broadcast_user_operation`. Sign plain transactions with the source-chain EOA key and relay them with `broadcast_transaction`.
+- `get_bridge_routes` lists configured routes offline. Set `include_gas: true` for live interchain fee quotes. For an inbound bridge build, submit each transaction with the source chain and wait for confirmation before the next. Ethereum USDT may require an allowance reset, then approval, then the bridge transfer.
 
 EOAs appear only where raw EVM data does (balances, and the plain-transaction history behind `get_transactions`). `get_account_activity` covers user-operation history and is empty for EOAs.
 
 ## Connect an agent to Portal
 
-If the agent account is already deployed, call `sign_agent_link` with `parent` set to a Portal smart account that local policy allows. The agent signs its consent to that one parent and returns a Portal URL. The user trusts the agent in Portal and submits the connection from their own account, paying its fee. Do not call `link_agent` for this request. The consent expires after 24 hours, or earlier when local policy expires. Changing local policy afterwards does not withdraw it.
+If the agent account is already deployed, call `sign_agent_link` with `parent` set to a Portal smart account that local policy allows. The agent signs its consent to that one parent and returns a Portal URL. The user trusts the agent in Portal and submits the connection from their own account, paying its fee. Do not call `link_agent` for this request. The consent expires after 24 hours, or earlier when local policy expires. Changing local policy afterwards does not withdraw it. To revoke outstanding consent, run `incentiv-mcp wallet agent-consent revoke` in your local terminal.
 
 Otherwise, call `prepare_agent_link` and open its Portal URL. Check the agent and parent smart-account addresses, approve the connection in Portal, and pass the returned approval JSON to `link_agent` with a fresh `request_id` UUID. Reuse that UUID for identical retries and check `get_agent_operation` for confirmation. The agent pays gas and can deploy in its first linking operation.
 
@@ -93,7 +94,7 @@ The server registers nine wallet tools and three x402 tools without touching sto
 
 Runtime dependencies are exact, and the full dependency graph is published in `npm-shrinkwrap.json`. Installation never runs a wallet migration.
 
-The built-in network is defined in [src/mainnet.json](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/src/mainnet.json): an immutable network identity, a versioned capability manifest, hash-pinned account creation bytecode, and independently replaceable endpoints. Both transports verify the RPC chain ID, genesis, contract code hashes, factory beacon, account implementation and account derivation before serving requests. Enabled bridge contracts are verified on their remote chains too. A failed check prevents startup.
+The built-in network is defined in [src/mainnet.json](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/src/mainnet.json): an immutable network identity, a versioned capability manifest, hash-pinned account creation bytecode, and independently replaceable endpoints. Local stdio startup verifies the Incentiv RPC chain ID, genesis, contract code hashes, factory beacon, account implementation and account derivation. A failed local check prevents startup. Live bridge tools verify the chains they use, and a remote broadcast verifies its selected chain.
 
 Endpoint overrides keep that identity:
 

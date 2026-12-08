@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { decodeFunctionData, formatUnits } from "viem";
+import { decodeFunctionData, encodeAbiParameters, encodeEventTopics, formatUnits, getAddress, HttpRequestError, RpcRequestError, zeroAddress } from "viem";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { MAINNET } from "../src/config.ts";
 import { Ctx } from "../src/context.ts";
+import { IndexerClient } from "../src/indexer.ts";
 import { accountAbi, erc20Abi, swapRouterAbi } from "../src/abi.ts";
+import { computeUserOpHash, userOpToJson, waitForUserOp } from "../src/userop.ts";
+import { operationEvent, verifiedUserOperationReceipt } from "../src/userop-receipt.ts";
 import { makeServer } from "../src/server.ts";
+import { WormholeScreening } from "../src/wormhole-screening.ts";
 
 const account = "0x0000000000000000000000000000000000000001";
 const recipient = "0x0000000000000000000000000000000000000002";
@@ -43,8 +47,8 @@ function context() {
   return { ctx, reads };
 }
 
-async function connect(t, ctx) {
-  const bundle = makeServer(ctx, () => []);
+async function connect(t, ctx, screening) {
+  const bundle = makeServer(ctx, () => [], screening);
   const client = new Client({ name: "public-builders-test", version: "1" });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await bundle.server.connect(b); await client.connect(a);
@@ -56,6 +60,183 @@ function data(response) {
   assert.ok(!response.isError, JSON.stringify(response));
   return JSON.parse(response.content[0].text);
 }
+
+test("gas options survive explorer errors and bound optional token discovery", async t => {
+  const ctx = new Ctx(structuredClone(MAINNET));
+  const wcent = ctx.config.manifest.contracts.wcent.address;
+  const optional = Array.from({ length: 100 }, (_, i) => ({ contract: `0x${(1000 + i).toString(16).padStart(40, "0")}` }));
+  const checked = [];
+  let explorerFailure = "oversized", poolDown = false, pricingDown = false, fatal = "";
+  let feeDown = false, nativeBalanceDown = false, usdcBalanceDown = false;
+  const outage = () => new HttpRequestError({ url: "https://rpc.example.test", status: 503 });
+  const rateLimited = () => new RpcRequestError({ url: "https://rpc.example.test", status: 429, body: {}, error: { code: -32007, message: "request rate exceeded" } });
+  let explorerRequests = 0, cancelled = false, pageSize = optional.length, nextPage = true;
+  const explorerDeadline = new AbortController(), timeout = AbortSignal.timeout;
+  let explorerAborted = false;
+  t.mock.method(AbortSignal, "timeout", ms => {
+    if (ms === 5_000 && explorerFailure === "timeout") return explorerDeadline.signal;
+    return timeout(ms);
+  });
+  t.mock.method(globalThis, "fetch", async (url, { signal }) => {
+    explorerRequests++;
+    assert.equal(new URL(url).searchParams.get("type"), "ERC-20");
+    if (explorerFailure === "http") return new Response("Service unavailable", { status: 503 });
+    if (explorerFailure === "timeout") {
+      explorerDeadline.abort(new DOMException("Explorer timed out", "TimeoutError"));
+      explorerAborted = signal.aborted;
+      signal.throwIfAborted();
+      assert.fail("Explorer did not receive its deadline");
+    }
+    if (explorerFailure === "oversized") return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(128 * 1024));
+        controller.enqueue(new Uint8Array(129 * 1024));
+      },
+      cancel() { cancelled = true; },
+    }));
+    const items = [{ contract: usdc.toLowerCase() }, ...optional.slice(0, pageSize)].map(({ contract }) => ({ address_hash: contract }));
+    return Response.json({
+      items: [null, {}, ...Array(24).fill({ address_hash: usdc.toLowerCase() }), ...items],
+      next_page_params: nextPage ? { page: 2 } : undefined,
+    });
+  });
+  ctx.client = {
+    getBlock: async () => {
+      if (fatal === "fees") throw new Error("invalid fee response");
+      if (feeDown) throw outage();
+      return { baseFeePerGas: 1n };
+    },
+    getBalance: async () => {
+      if (nativeBalanceDown) throw outage();
+      return 10n ** 18n;
+    },
+    readContract: async ({ address, functionName, args }) => {
+      switch (functionName) {
+        case "usdcToken": return usdc;
+        case "usdcPoolFee": return 3000;
+        case "overheadGas": return 50000n;
+        case "maxVerificationGas": return 1000000n;
+        case "requiredPaymentUsdc":
+          if (fatal === "pricing") throw new Error("pricing call reverted");
+          if (pricingDown) throw rateLimited();
+          return 50000n;
+        case "name":
+        case "symbol": return address.toLowerCase() === usdc.toLowerCase() ? "USDC" : address.toLowerCase() === wcent.toLowerCase() ? "WCENT" : "OTHER";
+        case "decimals": return 6;
+        case "balanceOf":
+          if (usdcBalanceDown && address.toLowerCase() === usdc.toLowerCase()) throw outage();
+          return 1_000_000n;
+        case "allowedPaymentToken": {
+          checked.push(args[0]);
+          if (poolDown && args[0].toLowerCase() === optional[4].contract) {
+            await new Promise(resolve => setImmediate(resolve));
+            throw rateLimited();
+          }
+          if (poolDown && args[0].toLowerCase() === optional[5].contract) throw rateLimited();
+          return false;
+        }
+        case "quoteExactInputSingle":
+          if (poolDown) throw rateLimited();
+          return [1000000n];
+        default: assert.fail(functionName);
+      }
+    },
+  };
+  const client = await connect(t, ctx);
+  const call = async (args = {}) => data(await client.callTool({ name: "get_gas_payment_options", arguments: args }));
+  const fallback = await call();
+  assert.equal(fallback.discovery_available, false);
+  assert.equal(fallback.discovery_truncated, undefined);
+  assert.equal(cancelled, true);
+  assert.equal(explorerRequests, 1);
+  assert.deepEqual(fallback.options.map(o => o.token), ["CENT", "USDC", "WCENT"]);
+
+  const address = "0x0000000000000000000000000000000000000001";
+  for (const mode of ["http", "timeout"]) {
+    explorerFailure = mode;
+    const options = await call({ address });
+    assert.equal(options.discovery_available, false);
+    assert.deepEqual(options.options.map(o => o.token), ["CENT", "USDC", "WCENT"]);
+    assert.equal(options.options[0].balance, "1");
+    assert.equal(options.options[0].sufficient, true);
+  }
+  assert.equal(explorerAborted, true);
+
+  explorerFailure = ""; poolDown = true; checked.length = 0;
+  const limited = await call();
+  assert.equal(limited.discovery_available, true);
+  assert.equal(limited.discovery_truncated, true);
+  assert.equal(explorerRequests, 4);
+  assert.deepEqual(limited.options.map(o => o.token), ["CENT", "USDC"]);
+  assert.deepEqual(limited.temporarily_unavailable, [wcent, ...optional.slice(4, 6).map(({ contract }) => getAddress(contract))]);
+  assert.deepEqual(checked.filter(token => optional.some(({ contract }) => contract === token.toLowerCase())),
+    optional.slice(0, 24).map(({ contract }) => getAddress(contract)));
+
+  pricingDown = true;
+  const nativeOnly = await call();
+  assert.equal(nativeOnly.token_pricing_available, false);
+  assert.deepEqual(nativeOnly.options.map(o => o.token), ["CENT"]);
+  assert.equal(limited.token_pricing_available, true);
+
+  pricingDown = false; poolDown = false; nativeBalanceDown = true; usdcBalanceDown = true;
+  const partial = await call({ address });
+  assert.equal(partial.native_pricing_available, true);
+  assert.deepEqual(partial.options.map(o => [o.token, o.balance_available]), [["CENT", false], ["USDC", false], ["WCENT", true]]);
+  assert.equal(partial.options[2].sufficient, false);
+  assert.deepEqual(partial.temporarily_unavailable, []);
+
+  feeDown = true; usdcBalanceDown = false;
+  const tokensOnly = await call({ address });
+  assert.equal(tokensOnly.native_pricing_available, false);
+  assert.equal(tokensOnly.token_pricing_available, true);
+  assert.deepEqual(tokensOnly.options.map(o => [o.token, o.balance_available]), [["USDC", true], ["WCENT", true]]);
+  assert.equal(tokensOnly.options[0].sufficient, true);
+
+  feeDown = false;
+  for (const [part, expected] of [["fees", /invalid fee response/], ["pricing", /pricing call reverted/]]) {
+    fatal = part;
+    const response = await client.callTool({ name: "get_gas_payment_options", arguments: {} });
+    assert.equal(response.isError, true);
+    assert.match(response.content[0].text, expected);
+  }
+
+  // Discovery is truncated when more than 24 tokens remain after the seeds or the explorer has a next page.
+  fatal = "";
+  for (const [size, next, truncated] of [[24, false, false], [25, false, true], [24, true, true]]) {
+    pageSize = size; nextPage = next;
+    assert.equal((await call()).discovery_truncated, truncated, `${size} additional tokens, next page ${next}`);
+  }
+});
+
+test("explorer token sampling reports a cut page or a following page as truncated", async t => {
+  const page = {}, tokens = ["0x00000000000000000000000000000000000000a1", "0x00000000000000000000000000000000000000a2", "0x00000000000000000000000000000000000000a3"];
+  t.mock.method(globalThis, "fetch", async () => Response.json(page));
+  const indexer = new IndexerClient("https://explorer.example.test/api/v2");
+  for (const [count, next, truncated] of [[2, false, false], [3, false, true], [2, true, true]]) {
+    page.items = tokens.slice(0, count).map(address_hash => ({ address_hash }));
+    page.next_page_params = next ? { page: 2 } : undefined;
+    assert.deepEqual(await indexer.sampleAssetAddresses(2), { addresses: tokens.slice(0, 2), truncated }, `${count} tokens, next page ${next}`);
+  }
+});
+
+test("temporary token metadata failures are retried without changing cached units", async t => {
+  const ctx = new Ctx(MAINNET);
+  let down = true, decimalsReads = 0;
+  t.mock.method(ctx.indexer, "listAssets", async () => ({ items: [] }));
+  t.mock.method(ctx.client, "readContract", async ({ functionName }) => {
+    if (functionName === "decimals") { decimalsReads++; return 6; }
+    if (down) throw new Error("Metadata temporarily unavailable");
+    return functionName === "symbol" ? "USDC" : "USD Coin";
+  });
+  const first = await ctx.resolveToken(usdc, { loadExplorer: false });
+  assert.equal(first.symbol, "?");
+  assert.equal(first.name, "?");
+  down = false;
+  const second = await ctx.resolveToken(usdc);
+  assert.equal(second.symbol, "USDC");
+  assert.equal(second.name, "USD Coin");
+  assert.equal(decimalsReads, 1);
+});
 
 test("resolved token units come from chain and survive explorer refreshes, including zero decimals", async t => {
   const { ctx, reads } = context();
@@ -140,4 +321,256 @@ test("plain transactions preserve zero and exact values but reject rounding and 
   assert.equal(rejected.isError, true);
   assert.match(rejected.content[0].text, /execution reverted/);
   assert.doesNotMatch(rejected.content[0].text, /CANARY/);
+});
+
+const hash = byte => `0x${byte.repeat(32)}`;
+const signedUserOp = {
+  sender: account,
+  nonce: 3n,
+  callData: "0x",
+  callGasLimit: 100n,
+  verificationGasLimit: 100n,
+  preVerificationGas: 100n,
+  maxFeePerGas: 10n,
+  maxPriorityFeePerGas: 1n,
+  signature: "0x01",
+};
+
+const entryPoint = MAINNET.identity.entryPoint.address;
+
+function operationLog(userOpHash, success = true, {
+  sender = signedUserOp.sender, paymaster = zeroAddress, nonce = signedUserOp.nonce, actualGasCost = 123n,
+} = {}) {
+  return {
+    address: entryPoint,
+    topics: encodeEventTopics({ abi: [operationEvent], eventName: "UserOperationEvent", args: {
+      userOpHash, sender, paymaster,
+    } }),
+    data: encodeAbiParameters([{ type: "uint256" }, { type: "bool" }, { type: "uint256" }, { type: "uint256" }],
+      [nonce, success, actualGasCost, 30n]),
+  };
+}
+
+function bundleReceipt(transactionHash, logs) {
+  return { transactionHash, status: "success", blockHash: hash("33"), blockNumber: 8n, logs };
+}
+
+test("public broadcast reports an unexpected or malformed bundler hash even when screening is unavailable", async t => {
+  const { ctx } = context();
+  const client = await connect(t, ctx, new WormholeScreening({ mode: "on", warn: () => {} }));
+  const expected = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);
+  const results = [hash("77"), null, `0X${expected.slice(2)}`, [expected]];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(url, MAINNET.endpoints.bundlerUrl);
+    assert.equal(JSON.parse(options.body).method, "eth_sendUserOperation");
+    return Response.json({ jsonrpc: "2.0", id: 1, result: results.shift() });
+  });
+  const request = { name: "broadcast_user_operation", arguments: { user_operation: userOpToJson(signedUserOp), wait: false } };
+  for (const result of [...results]) {
+    const response = await client.callTool(request);
+    assert.equal(response.isError, true, String(result));
+    assert.match(response.content[0].text, /unexpected operation hash.*may still have submitted/);
+    assert.ok(response.content[0].text.includes(expected));
+  }
+});
+
+test("public broadcast reports uncertain submission even when screening is unavailable", async t => {
+  const { ctx } = context();
+  const client = await connect(t, ctx, new WormholeScreening({ mode: "on", warn: () => {} }));
+  t.mock.method(globalThis, "fetch", async () => { throw new Error("Connection closed"); });
+  const response = await client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: userOpToJson(signedUserOp) } });
+  const expected = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);
+  assert.equal(response.isError, true);
+  assert.match(response.content[0].text, /may already have been submitted/);
+  assert.ok(response.content[0].text.includes(expected));
+});
+
+test("public broadcast treats uncorrelated and ambiguous replies as uncertain", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  const rejection = { code: -32500, message: "AA24 signature error" };
+  const expected = computeUserOpHash(signedUserOp, MAINNET.identity.entryPoint.address, MAINNET.identity.chainId);
+  const ambiguousReplies = [
+    new Response("proxy failed", { status: 400 }),
+    Response.json({ jsonrpc: "2.0", id: 2, error: rejection }, { status: 400 }),
+    Response.json({ jsonrpc: "2.0", error: rejection }, { status: 400 }),
+    Response.json({ jsonrpc: "2.0", result: expected }),
+    Response.json({ jsonrpc: "1.0", id: 1, error: rejection }),
+    Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32602, message: "already known" } }, { status: 400 }),
+    Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32603, message: "internal error" } }),
+  ];
+  const replies = [
+    ...ambiguousReplies,
+    Response.json({ jsonrpc: "2.0", id: 1, error: rejection }, { status: 400 }),
+    Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32602, message: "invalid params" } }, { status: 400 }),
+    Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32603, message: "internal error", data: "0x08c379a0" } }),
+    Response.json({ jsonrpc: "2.0", id: 1, result: `0x${expected.slice(2).toUpperCase()}` }),
+  ];
+  t.mock.method(globalThis, "fetch", async () => replies.shift());
+  const call = () => client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: userOpToJson(signedUserOp), wait: false } });
+  for (const _ of ambiguousReplies) {
+    const response = await call();
+    assert.equal(response.isError, true);
+    assert.match(response.content[0].text, /may already have been submitted/);
+    assert.ok(response.content[0].text.includes(expected));
+  }
+  assert.match((await call()).content[0].text, /Bundler rejected the operation.*AA24/);
+  assert.match((await call()).content[0].text, /Bundler rejected the operation.*invalid params/);
+  assert.match((await call()).content[0].text, /Bundler rejected the operation.*-32603/);
+  assert.equal(data(await call()).user_op_hash, expected);
+});
+
+test("public confirmation times out during receipt verification", { timeout: 2_000 }, async t => {
+  const ctx = new Ctx(MAINNET);
+  const expected = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);
+  const transactionHash = hash("11"), blockHash = hash("22");
+  t.mock.method(globalThis, "fetch", async () => Response.json({ result: { transactionHash } }));
+  const pending = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  ctx.client = {
+    getTransactionReceipt: () => { started.resolve(); return pending.promise; },
+    getBlockNumber: t.mock.fn(async () => 10n),
+  };
+  ctx.indexer.getUserOperation = t.mock.fn(async () => undefined);
+  const confirmation = waitForUserOp(ctx, signedUserOp, expected, 25);
+  await started.promise;
+  assert.equal(await confirmation, undefined);
+  pending.resolve({ transactionHash, blockHash, blockNumber: 8n, status: "success", logs: [] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ctx.client.getBlockNumber.mock.callCount(), 0);
+  assert.equal(ctx.indexer.getUserOperation.mock.callCount(), 1);
+});
+
+test("public polling ignores a different operation and uses the verified EntryPoint outcome", async t => {
+  const expected = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);
+  const bundled = hash("11"), indexed = hash("22");
+  const ctx = new Ctx(MAINNET);
+  let stalledBundler;
+  let stall = false;
+  t.mock.method(globalThis, "fetch", async (_url, options) => {
+    if (stall) {
+      stalledBundler = options.signal;
+      return new Promise((_, reject) => options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true }));
+    }
+    assert.equal(JSON.parse(options.body).method, "eth_getUserOperationReceipt");
+    return Response.json({ result: { success: true, receipt: { transactionHash: bundled } } });
+  });
+  let verifiedHint = false, indexedPolls = 0;
+  ctx.indexer.getUserOperation = async () => {
+    if (stall && ++indexedPolls === 1) return undefined;
+    return { transactionHash: verifiedHint ? indexed : bundled, success: true };
+  };
+  ctx.client = {
+    getBlockNumber: async () => 10n,
+    getBlock: async () => ({ hash: hash("33") }),
+    getTransactionReceipt: async ({ hash: transactionHash }) => bundleReceipt(transactionHash, [
+      operationLog(transactionHash === indexed ? expected : hash("44"), false),
+    ]),
+  };
+  assert.equal(await waitForUserOp(ctx, signedUserOp, expected, 40), undefined);
+  verifiedHint = true;
+  const receipt = await waitForUserOp(ctx, signedUserOp, expected, 500);
+  assert.equal(receipt?.transactionHash, indexed);
+  assert.equal(receipt.success, false);
+
+  stall = true;
+  const explorerReceipt = await waitForUserOp(ctx, signedUserOp, expected, 5_000);
+  assert.equal(explorerReceipt?.transactionHash, indexed);
+  assert.equal(stalledBundler.aborted, true);
+  assert.equal(indexedPolls, 2);
+});
+
+test("public broadcast includes send time in the confirmation budget", { timeout: 2_000 }, async t => {
+  const ctx = new Ctx(MAINNET), client = await connect(t, ctx);
+  const expected = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);
+  const polling = Promise.withResolvers();
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(globalThis, "fetch", async (_url, { body, signal }) => {
+    if (JSON.parse(body).method === "eth_sendUserOperation") {
+      now += 30_000;
+      return Response.json({ jsonrpc: "2.0", id: 1, result: expected });
+    }
+    return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  });
+  ctx.indexer.getUserOperation = async (_hash, signal) => {
+    polling.resolve(signal);
+    return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  };
+
+  const response = client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: userOpToJson(signedUserOp) } });
+  const signal = await polling.promise;
+  t.mock.timers.tick(14_999);
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(signal.aborted, true);
+  const pending = data(await response);
+  assert.match(pending.status, /submitted \(confirmation pending/);
+  assert.equal(pending.user_op_hash, expected);
+  assert.equal(pending.transaction_hash, undefined);
+});
+
+test("receipt verification requires one matching EntryPoint event in a canonical successful bundle", async t => {
+  const transactionHash = hash("11");
+  const userOpHash = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);
+  const log = operationLog(userOpHash);
+  const receipt = bundleReceipt(transactionHash, [log]);
+  const rpc = (reply, canonicalHash = reply.blockHash, head = 10n) => ({
+    getTransactionReceipt: async () => reply,
+    getBlockNumber: async () => head,
+    getBlock: async () => ({ hash: canonicalHash }),
+  });
+  const expected = { ...signedUserOp, userOpHash };
+  const verify = (other) => verifiedUserOperationReceipt([rpc(receipt), other], entryPoint, transactionHash, expected);
+  const verified = await verify(rpc(receipt));
+  assert.equal(verified.transactionHash, transactionHash);
+  assert.equal(verified.success, true);
+
+  for (const [name, other, error] of [
+    ["different emitter", rpc({ ...receipt, logs: [{ ...log, address: recipient }] }), /Receipt event mismatch/],
+    ["reverted bundle", rpc({ ...receipt, status: "reverted" }), /Receipt disagreement/],
+    ["non-canonical bundle", rpc(receipt, hash("44")), /not in the canonical chain/],
+    ["duplicate event", rpc({ ...receipt, logs: [log, log] }), /Receipt event mismatch/],
+    ["different transaction", rpc({ ...receipt, transactionHash: hash("55") }), /Receipt disagreement/],
+    ["different block hash", rpc({ ...receipt, blockHash: hash("44") }, receipt.blockHash), /Receipt disagreement/],
+    ["different block number", rpc({ ...receipt, blockNumber: 7n }), /Receipt disagreement/],
+    ["different sender", rpc({ ...receipt, logs: [operationLog(userOpHash, true, { sender: recipient })] }), /Receipt event mismatch/],
+    ["different nonce", rpc({ ...receipt, logs: [operationLog(userOpHash, true, { nonce: signedUserOp.nonce + 1n })] }), /Receipt event mismatch/],
+    ["different paymaster", rpc({ ...receipt, logs: [operationLog(userOpHash, true, { paymaster: recipient })] }), /Receipt event mismatch/],
+    ["different outcome", rpc({ ...receipt, logs: [operationLog(userOpHash, false)] }), /Receipt event mismatch/],
+    ["different gas cost", rpc({ ...receipt, logs: [operationLog(userOpHash, true, { actualGasCost: 124n })] }), /Receipt event mismatch/],
+  ]) {
+    await t.test(name, async () => { await assert.rejects(verify(other), error); });
+  }
+  await t.test("less than 2 blocks deep", async () => { assert.equal(await verify(rpc(receipt, undefined, 9n)), undefined); });
+});
+
+test("public broadcast confirms the explorer bundle when the bundler points to a different operation", { timeout: 2_000 }, async t => {
+  const ctx = new Ctx(MAINNET), client = await connect(t, ctx);
+  const expected = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);
+  const bundled = hash("11"), indexed = hash("22");
+  const wrongBundleRead = Promise.withResolvers();
+  t.mock.method(globalThis, "fetch", async (_url, { body }) => {
+    const { method } = JSON.parse(body);
+    if (method === "eth_sendUserOperation") return Response.json({ jsonrpc: "2.0", id: 1, result: expected });
+    assert.equal(method, "eth_getUserOperationReceipt");
+    return Response.json({ result: { receipt: { transactionHash: bundled } } });
+  });
+  ctx.indexer.getUserOperation = async () => {
+    await wrongBundleRead.promise;
+    return { transactionHash: indexed };
+  };
+  ctx.client = {
+    getBlockNumber: async () => 10n,
+    getBlock: async () => ({ hash: hash("33") }),
+    getTransactionReceipt: async ({ hash: transactionHash }) => {
+      if (transactionHash === bundled) wrongBundleRead.resolve();
+      return bundleReceipt(transactionHash, [operationLog(transactionHash === indexed ? expected : hash("44"))]);
+    },
+  };
+
+  const response = data(await client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: userOpToJson(signedUserOp) } }));
+  assert.equal(response.status, "confirmed");
+  assert.equal(response.user_op_hash, expected);
+  assert.equal(response.transaction_hash, indexed);
 });
