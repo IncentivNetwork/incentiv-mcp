@@ -1703,7 +1703,8 @@ function lagging(record: OperationRecord, state: Pick<ChainState, "block">): boo
 
 /** Why a request above an unused account nonce waits: a new request can use that nonce, then the waiting ones go in nonce order. */
 function nonceGap(earliest: OperationRecord, record: OperationRecord, next: string) {
-  const then = earliest === record ? next : `${resendStep(earliest)}, then ${next}`;
+  const waitsForEarliest = earliest !== record && BigInt(earliest.nonce!) <= BigInt(record.nonce!);
+  const then = waitsForEarliest ? `${resendStep(earliest)}, then ${next}` : next;
   return new WalletError("operation_pending", `An earlier nonce is still unused, so this request cannot be sent yet. A new request can use that nonce; once it settles, ${then}`);
 }
 
