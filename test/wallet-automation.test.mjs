@@ -449,6 +449,35 @@ test("a nonce gap preserves an exact approval for a request above the gap", asyn
   assert.equal((await review()).userOpHash, exact.userOpHash);
 });
 
+test("a nonce gap tells an approved request to retry before a reopened request at a higher nonce", async t => {
+  const f = await fixture(t), approved = randomUUID(), reopened = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = false;
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled && record.requestId === reopened
+    ? { transactionHash, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash: canonical } : undefined;
+  const approvedArgs = { ...args(approved), to: "0x0000000000000000000000000000000000000003" };
+
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "approval_required");
+  const [review] = (await f.service.review(approved)).records;
+  await f.service.approve(approved, password, digest(review));
+  // Another copy uses nonce 1, then this wallet uses nonce 2 before the chain reorgs.
+  nonce = 2n;
+  assert.equal((await f.service.send("transfer", args(reopened))).status, "submitted");
+  nonce = 3n; settled = true;
+  assert.equal((await f.service.operation(reopened)).status, "confirmed");
+  nonce = 0n; settled = false; canonical = `0x${"33".repeat(32)}`;
+
+  await assert.rejects(f.service.send("transfer", approvedArgs), {
+    code: "operation_pending", message: /A new request can use that nonce; once it settles, retry this request$/,
+  });
+  nonce = 1n;
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "submitted");
+  assert.equal(BigInt(f.submissions.at(-1).nonce), 1n);
+});
+
 test("a nonce rollback during simulation keeps the exact approval for retry", async t => {
   const f = await fixture(t), id = randomUUID(), state = f.chain.state;
   const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
