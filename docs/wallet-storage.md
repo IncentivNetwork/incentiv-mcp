@@ -265,13 +265,17 @@ minutes. Wallet policy expiry ends any remaining approval window. After expiry,
 the wallet refuses new approvals, signatures, and relay of original operations.
 Previously transmitted signatures can still settle. Status checks and locally
 reviewed same-nonce cancellation remain available. Approval covers the displayed
-policy exceptions. The wallet checks for new exceptions before signing and
-relaying. If one appears, retrying an unsigned request with the same ID returns
+policy exceptions, including the specific assets over their daily limits.
+The wallet checks for new exceptions before signing and relaying. If one
+appears, retrying an unsigned request with the same ID returns
 it for review. A signed request keeps its reservation and relay is refused.
-`wallet approve` also refuses unsigned reviews made under a different policy or
-saved by an older build without a policy digest. Retry with the same request ID
-to review the operation under the current policy, including after renewal.
-A signed request that was never sent is relayed after renewal only if it
+`wallet approve` also refuses unsigned reviews made under a different policy,
+saved without a policy digest, or missing the assets for a daily-limit exception.
+Retry with the same request ID to review the operation under the current policy,
+including after renewal. A signed operation with an older, unscoped daily-limit
+approval can be retried once it fits each daily budget or cleared with a
+same-nonce replacement. A signed request that was never sent is relayed after
+renewal only if it
 needed no exception approval and the renewed policy permits it; otherwise
 cancel it with a same-nonce replacement. The journal keeps every signed request
 for the wallet's lifetime, except archived x402 payments you clear. Transfers

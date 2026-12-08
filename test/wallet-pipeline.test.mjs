@@ -3,14 +3,15 @@ import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { fixture, args, limits, password } from "../scripts/wallet-pipeline-fixture.mjs";
+import { fixture, args, limits, password, unsigned } from "../scripts/wallet-pipeline-fixture.mjs";
 import { Journal, digest } from "../src/wallet/journal.ts";
 import { backupWallet, restoreWallet, migrateWallet } from "../src/wallet/backup.ts";
 import { WalletStore } from "../src/wallet/store.ts";
 import { MAINNET } from "../src/config.ts";
 import { unlockWallet } from "../src/wallet/keystore.ts";
 import { RpcDisagreementError } from "../src/wallet/errors.ts";
-import { HttpRequestError } from "viem";
+import { encodeFunctionData, erc20Abi, HttpRequestError } from "viem";
+import { computeUserOpHash, encodeExecuteBatch } from "../src/userop.ts";
 
 test("ambiguous broadcast retries identical signed bytes, preserves reservations and lifetime idempotency", async t => {
   const f = await fixture(t), id = randomUUID();
@@ -122,6 +123,114 @@ test("terminal approval rechecks exceptions after simulation", async t => {
     { code: "approval_required", message: /New policy exceptions.*same request ID/ });
   const [current] = (await f.service.review(id)).records;
   assert.equal(current.approval, undefined);
+  assert.equal(f.submissions.length, 0);
+});
+
+test("daily-limit approval is scoped to the asset shown in review", async t => {
+  for (const phase of ["approval", "signing", "relay", "legacy review"]) await t.test(phase, async t => {
+    const f = await fixture(t), id = randomUUID();
+    const usdc = MAINNET.manifest.canonicalTokens.USDC.address.toLowerCase();
+    const transfer = { ...args(id), token: "USDC", amount: "0.05" };
+    const data = encodeFunctionData({ abi: erc20Abi, functionName: "transfer", args: [transfer.to, 50_000n] });
+    const nativeToken = f.chain.token;
+    f.chain.token = async ref => ref === "USDC" ? { address: usdc, decimals: 6 } : nativeToken(ref);
+    const balances = f.chain.balances;
+    f.chain.balances = async (...params) => ({ ...await balances(...params), [usdc]: "500000" });
+    f.chain.build = async (wallet, intent, state) => {
+      const built = unsigned(wallet, intent, state);
+      built.op.callData = encodeExecuteBatch([{ to: usdc, value: 0n, data }]);
+      built.userOpHash = computeUserOpHash(built.op, MAINNET.identity.entryPoint.address, MAINNET.identity.chainId);
+      return built;
+    };
+    await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: {
+      ...limits, tokens: { ...limits.tokens, [usdc]: { ...limits.tokens.native, perTransaction: "100000", daily: "100000" } },
+      targets: { [usdc]: [data.slice(0, 10)] },
+    } }));
+    const used = Journal.prototype.used;
+    let nativeOverBudget = false;
+    t.mock.method(Journal.prototype, "used", function (...params) {
+      const spend = used.apply(this, params);
+      spend[usdc] = (BigInt(spend[usdc] ?? "0") + 60_000n).toString();
+      if (nativeOverBudget) spend.native = (BigInt(spend.native ?? "0") + 1_000_000n).toString();
+      return spend;
+    });
+
+    const first = await f.service.send("transfer", transfer);
+    assert.deepEqual(first.reasons, ["daily_limit"]);
+    const [reviewed] = (await f.service.review(id, { forApproval: true })).records;
+    assert.deepEqual(reviewed.reviewDailyLimitAssets, [usdc]);
+    if (phase === "legacy review") {
+      await f.service.approve(id, password, digest(reviewed));
+      await f.store.session(async s => {
+        const journal = await Journal.open(s);
+        delete journal.data.records[0].reviewDailyLimitAssets;
+        await journal.save();
+      });
+      await assert.rejects(f.service.review(id, { forApproval: true }), { code: "approval_required", message: /which assets.*same request ID/ });
+      assert.equal((await f.service.send("transfer", transfer)).status, "approval_required");
+      assert.deepEqual((await f.service.review(id)).records[0].reviewDailyLimitAssets, [usdc]);
+      assert.equal(f.submissions.length, 0);
+      return;
+    }
+    if (phase === "approval") {
+      nativeOverBudget = true;
+      await assert.rejects(f.service.approve(id, password, digest(reviewed)), { code: "approval_required", message: /New policy exceptions/ });
+      assert.equal(f.submissions.length, 0);
+      assert.equal((await f.service.send("transfer", transfer)).status, "approval_required");
+    } else {
+      await f.service.approve(id, password, digest(reviewed));
+      if (phase === "signing") {
+        f.chain.simulate = async () => { nativeOverBudget = true; };
+        assert.equal((await f.service.send("transfer", transfer)).status, "approval_required");
+      } else {
+        const relay = f.chain.relay;
+        f.chain.relay = async (...params) => { await relay(...params); throw new Error("lost response"); };
+        assert.equal((await f.service.send("transfer", transfer)).status, "submission_unknown");
+        f.chain.relay = async (...params) => { nativeOverBudget = true; return relay(...params); };
+        await assert.rejects(f.service.send("transfer", transfer), { code: "policy_denied", message: /reservation preserved/ });
+        const [signed] = (await f.service.review(id)).records;
+        assert.equal(signed.status, "submission_unknown");
+        assert.deepEqual(signed.reviewDailyLimitAssets, [usdc]);
+        assert.equal(f.submissions.length, 1);
+        return;
+      }
+    }
+    const [refreshed] = (await f.service.review(id, { forApproval: true })).records;
+    assert.deepEqual(refreshed.reasons, ["daily_limit"]);
+    assert.deepEqual(refreshed.reviewDailyLimitAssets, [usdc, "native"]);
+    assert.equal(refreshed.userOpHash, reviewed.userOpHash);
+    assert.equal(refreshed.operation.signature, "0x");
+    assert.equal(refreshed.approval, undefined);
+    assert.equal(f.submissions.length, 0);
+    await f.service.approve(id, password, digest(refreshed));
+    assert.equal((await f.service.send("transfer", transfer)).status, "submitted");
+  });
+});
+
+test("a refused re-approval clears the expired unsigned approval before a same-ID retry", async t => {
+  const f = await fixture(t), id = randomUUID();
+  const transfer = { ...args(id), amount: "0.00000000000002" };
+  let now = Date.now(), moreSpend = false;
+  t.mock.method(Date, "now", () => now);
+  const used = Journal.prototype.used;
+  t.mock.method(Journal.prototype, "used", function (...params) {
+    const amounts = used.apply(this, params);
+    if (moreSpend) amounts.native = limits.tokens.native.daily;
+    return amounts;
+  });
+
+  assert.deepEqual((await f.service.send("transfer", transfer)).reasons, ["per_transaction_limit"]);
+  const [reviewed] = (await f.service.review(id, { forApproval: true })).records;
+  await f.service.approve(id, password, digest(reviewed));
+  const [approved] = (await f.service.review(id, { forApproval: true })).records;
+  now = approved.approval.expiresAt;
+  moreSpend = true;
+  await assert.rejects(f.service.approve(id, password, digest(approved)),
+    { code: "approval_required", message: /New policy exceptions.*same request ID/ });
+  assert.equal((await f.service.review(id)).records[0].approval, undefined);
+  const refreshed = await f.service.send("transfer", transfer);
+  assert.equal(refreshed.status, "approval_required");
+  assert.deepEqual(refreshed.reasons, ["per_transaction_limit", "daily_limit"]);
   assert.equal(f.submissions.length, 0);
 });
 
