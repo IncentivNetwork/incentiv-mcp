@@ -230,8 +230,32 @@ test("the deadline client retries a rate-limited read and stops retrying once it
     expired.abort(reason);
     requests = 0; limited = 10;
     await assert.rejects(ctx.deadlineClient(expired.signal).getBlockNumber());
-    assert.equal(requests, 1, String(reason));
+    assert.equal(requests, 0, String(reason));
   }
+});
+
+test("the deadline client cancels an already scheduled RPC retry", { timeout: 2_000 }, async t => {
+  const ctx = new Ctx(structuredClone(MAINNET));
+  const deadline = new AbortController();
+  const retryScheduled = Promise.withResolvers();
+  const setTimer = globalThis.setTimeout;
+  const clearTimer = globalThis.clearTimeout;
+  const timerCleared = t.mock.method(globalThis, "clearTimeout", clearTimer);
+  t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+    const timer = setTimer(callback, delay, ...args);
+    if (delay === 30_000) retryScheduled.resolve(timer);
+    return timer;
+  });
+  const fetchRpc = t.mock.method(globalThis, "fetch", async () =>
+    new Response("rate limited", { status: 429, headers: { "Retry-After": "30" } }));
+
+  const rejected = assert.rejects(ctx.deadlineClient(deadline.signal).getBlockNumber(), { name: "AbortError" });
+  const retryTimer = await retryScheduled.promise;
+  t.after(() => clearTimer(retryTimer));
+  deadline.abort(new DOMException("request deadline", "TimeoutError"));
+  assert.ok(timerCleared.mock.calls.some(call => call.arguments[0] === retryTimer), "retry timer was not cleared");
+  await rejected;
+  assert.equal(fetchRpc.mock.callCount(), 1);
 });
 
 test("gas options abort a hanging fee or paymaster read and keep the priced options", { timeout: 2_000 }, async t => {
