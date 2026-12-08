@@ -350,16 +350,21 @@ test("stalled token reads leave or release queue slots for explorer tokens", { t
   const ctx = new Ctx(structuredClone(MAINNET));
   let optional = indivisible;
   const wcent = ctx.config.manifest.contracts.wcent.address;
-  let deadline, mode;
+  let deadline, overallSignal, mode;
   const slowTokens = ["0x0000000000000000000000000000000000000011", "0x0000000000000000000000000000000000000012"];
   const timeout = AbortSignal.timeout;
   t.mock.method(AbortSignal, "timeout", ms => {
-    if (ms === 45_000) return ["all-price", "symbol"].includes(mode) ? AbortSignal.any([deadline.signal, timeout(500)]) : deadline.signal;
-    return timeout((mode === "all-price" && ms === 5_000) || (mode === "symbol" && ms === 1_000) ? 50 : ms);
+    if (ms === 45_000) {
+      overallSignal = ["all-price", "all-balance", "symbol"].includes(mode)
+        ? AbortSignal.any([deadline.signal, timeout(500)]) : deadline.signal;
+      return overallSignal;
+    }
+    return timeout((["all-price", "all-balance"].includes(mode) && ms === 5_000) || (mode === "symbol" && ms === 1_000) ? 50 : ms);
   });
-  ctx.indexer.sampleAssetAddresses = async () => ({ addresses: mode === "all-price" ? [...slowTokens, optional] : [optional], truncated: false });
+  ctx.indexer.sampleAssetAddresses = async () => ({ addresses: ["all-price", "all-balance"].includes(mode) ? [...slowTokens, optional] : [optional], truncated: false });
   let stalled, optionalBalance;
   const stalledPrices = [];
+  const stalledBalances = new Map();
   let stalledLabel;
   ctx.deadlineClient = signal => ({
     getBlock: async () => ({ baseFeePerGas: 1n }),
@@ -386,11 +391,23 @@ test("stalled token reads leave or release queue slots for explorer tokens", { t
           }
           return address === wcent ? "WCENT" : address === usdc ? "USDC" : "OPTIONAL";
         case "name": return address === wcent ? "WCENT" : address === usdc ? "USDC" : "OPTIONAL";
-        case "allowedPaymentToken": return args[0] === optional;
+        case "allowedPaymentToken": return args[0] === optional || (mode === "all-balance" && slowTokens.includes(args[0]));
         case "quoteExactOutputSingle": return [1_000_000n];
         case "quoteExactInputSingle": return [args[0].tokenIn === usdc ? 500_000n : 1_000_000n];
         case "balanceOf":
-          if (address === optional) optionalBalance.resolve();
+          if (mode === "all-balance" && address !== optional) {
+            stalledBalances.set(address, signal);
+            stalled.resolve();
+            return new Promise(() => {});
+          }
+          if (address === optional) {
+            if (mode === "all-balance") {
+              assert.equal(stalledBalances.size, 4);
+              assert.ok([...stalledBalances.values()].some(slot => slot.aborted));
+              assert.equal(overallSignal.aborted, false);
+            }
+            optionalBalance.resolve();
+          }
           if (mode === "balance" && address === usdc) {
             stalled.resolve();
             return new Promise(() => {});
@@ -401,7 +418,7 @@ test("stalled token reads leave or release queue slots for explorer tokens", { t
     },
   });
   const client = await connect(t, ctx);
-  for (mode of ["all-price", "price", "balance", "symbol"]) {
+  for (mode of ["all-price", "price", "balance", "symbol", "all-balance"]) {
     optional = mode === "symbol" ? "0x0000000000000000000000000000000000000013" : indivisible;
     deadline = new AbortController();
     stalled = Promise.withResolvers();
@@ -413,10 +430,11 @@ test("stalled token reads leave or release queue slots for explorer tokens", { t
     if (mode === "all-price") {
       assert.ok(stalledPrices.filter(signal => signal.aborted).length >= 4);
     }
-    deadline.abort();
+    if (mode !== "all-balance") deadline.abort();
     const result = data(await response);
     assert.deepEqual(result.options.map(option => option.token),
       mode === "all-price" ? ["CENT", "OPTIONAL"] : mode === "price" ? ["CENT", "WCENT", "OPTIONAL"]
+      : mode === "all-balance" ? ["CENT", "USDC", "WCENT", "OPTIONAL", "OPTIONAL", "OPTIONAL"]
         : ["CENT", "USDC", "WCENT", mode === "symbol" ? "?" : "OPTIONAL"]);
     if (mode === "all-price") {
       const seeds = Object.values(ctx.config.manifest.canonicalTokens).map(pin => getAddress(pin.address));
@@ -424,10 +442,61 @@ test("stalled token reads leave or release queue slots for explorer tokens", { t
     }
     else assert.deepEqual(result.temporarily_unavailable, mode === "price" ? [usdc] : []);
     if (mode === "balance") assert.equal(result.options.find(option => option.token === "USDC").balance_available, false);
+    if (mode === "all-balance") {
+      assert.equal(overallSignal.aborted, false);
+      for (const [address, slot] of stalledBalances) {
+        assert.equal(slot.aborted, true);
+        assert.equal(result.options.find(option => option.address === address).balance_available, false);
+      }
+    }
     const option = result.options.find(option => option.address === optional);
     assert.equal(option.balance_available, true);
     if (mode === "symbol") assert.equal(stalledLabel.aborted, true);
   }
+});
+
+test("gas options keep quotes when labels stall near the overall deadline", { timeout: 3_000 }, async t => {
+  for (const pendingLabel of ["symbol", "name"]) await t.test(pendingLabel, async t => {
+    const ctx = new Ctx(structuredClone(MAINNET));
+    const wcent = ctx.config.manifest.contracts.wcent.address;
+    const timeout = AbortSignal.timeout;
+    t.mock.method(AbortSignal, "timeout", ms => timeout(ms === 45_000 ? 450 : ms));
+    ctx.indexer.sampleAssetAddresses = async () => ({ addresses: [], truncated: false });
+    let labelSignal, quotes = 0;
+    ctx.deadlineClient = signal => ({
+      getBlock: async () => ({ baseFeePerGas: 1n }),
+      readContract: async ({ address, functionName }) => {
+        switch (functionName) {
+          case "usdcToken": return usdc;
+          case "usdcPoolFee": return 3000;
+          case "overheadGas": return 50_000n;
+          case "maxVerificationGas": return 1_000_000n;
+          case "requiredPaymentUsdc":
+            await new Promise(resolve => setTimeout(resolve, 150));
+            return 50_000n;
+          case "decimals": return 6;
+          case "symbol":
+          case "name":
+            if (address === wcent && functionName === pendingLabel) {
+              labelSignal = signal;
+              return new Promise(() => {});
+            }
+            return address === wcent ? "WCENT" : "USDC";
+          case "allowedPaymentToken": return false;
+          case "quoteExactInputSingle": quotes++; return [500_000n];
+          default: assert.fail(functionName);
+        }
+      },
+    });
+    const client = await connect(t, ctx);
+    const result = data(await client.callTool({ name: "get_gas_payment_options", arguments: {} }));
+    assert.equal(quotes, 1);
+    assert.equal(labelSignal?.aborted, true);
+    assert.deepEqual(result.temporarily_unavailable, []);
+    const option = result.options.find(option => option.address === wcent);
+    assert.equal(option.token, pendingLabel === "symbol" ? "?" : "WCENT");
+    assert.match(option.estimated_cost, /^0\.51 /);
+  });
 });
 
 test("aborting explorer sampling cancels a stalled response body", async t => {

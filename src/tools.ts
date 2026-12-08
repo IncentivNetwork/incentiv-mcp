@@ -669,7 +669,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         for (const address of [pricing?.pmCfg.usdcToken, cfg.manifest.contracts.wcent.address, ...configuredTokens]) {
           if (typeof address === "string" && isAddress(address) && !/^0x0{40}$/i.test(address)) addresses.set(address.toLowerCase(), getAddress(address));
         }
-        // Separate four-slot queues keep a stalled price or balance from blocking other available slots.
+        // Separate four-slot queues keep pricing, balances and labels from blocking each other.
         const queued = <T>() => {
           const active = new Set<Promise<T>>();
           return async (read: () => Promise<T>) => {
@@ -681,19 +681,25 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           };
         };
         const queueBalance = queued<bigint | undefined>();
+        const queueLabels = queued<TokenInfo>();
         const readPrice = async (address: Address) => {
           if (!pricing) return {};
           try {
             const priced = await withinSlot(async (scopedRpc, slotSignal) => {
-              // A ticker or name is optional. Leave most of the slot available for units and price discovery.
-              const labelSignal = AbortSignal.any([slotSignal, AbortSignal.timeout(GAS_OPTION_LABEL_TIMEOUT_MS)]);
-              const token = await ctx.resolveToken(address, { loadExplorer: false, client: scopedRpc.client, labelSignal });
+              const reads = ctx.readAddressToken(address, scopedRpc.client);
+              const token = await reads.token;
               slotSignal.throwIfAborted();
-              return { token, amount: await computeGasTokenAmount(scopedRpc, pricing.pmCfg, token, pricing.requiredUsdc) };
+              const amount = await computeGasTokenAmount(scopedRpc, pricing.pmCfg, token, pricing.requiredUsdc);
+              return { token, amount, withLabels: reads.withLabels };
             });
             if (!priced) return { unavailable: address };
             const balance = queueBalance(async () => readBalance(priced.token));
-            return { option: { ...priced, balance } };
+            const labels = queueLabels(async () => {
+              if (signal.aborted) return priced.token;
+              const labelSignal = AbortSignal.any([signal, AbortSignal.timeout(GAS_OPTION_LABEL_TIMEOUT_MS)]);
+              return priced.withLabels(labelSignal);
+            });
+            return { option: { amount: priced.amount, balance, labels } };
           } catch (error) {
             return signal.aborted || isTransportFailure(error) ? { unavailable: address } : {};
           }
@@ -707,8 +713,8 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         const results = [...await seeds, ...await sampled];
         const pricedOptions = results.flatMap(result => result.option ? [result.option] : []);
         const temporarilyUnavailable = results.flatMap(result => result.unavailable ? [result.unavailable] : []);
-        const options: Record<string, unknown>[] = await Promise.all(pricedOptions.map(async ({ token, amount, balance: pending }) => {
-          const balance = await pending;
+        const options: Record<string, unknown>[] = await Promise.all(pricedOptions.map(async ({ labels, amount, balance: pending }) => {
+          const [token, balance] = await Promise.all([labels, pending]);
           const report = screening.report();
           return report.output({
             token: displaySymbol(token, report, "token"),

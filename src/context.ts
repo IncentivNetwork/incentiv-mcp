@@ -115,37 +115,45 @@ export class Ctx {
     return { address: NATIVE, symbol: this.config.identity.nativeSymbol, name: `${this.config.identity.nativeSymbol} (native)`, decimals: 18 };
   }
 
+  /** Resolve authoritative units separately from optional labels. */
+  readAddressToken(address: Address, client = this.client) {
+    const key = address.toLowerCase(), listed = this.tokenCache.get(key);
+    const token = (async () => {
+      const decimals = this.tokenDecimals.get(key) ?? await client.readContract({ address, abi: erc20Abi, functionName: "decimals" });
+      if (!Number.isInteger(decimals) || decimals < 0 || decimals > 255) throw new Error("Invalid on-chain token decimals");
+      this.tokenDecimals.set(key, decimals);
+      return { ...listed, address, symbol: listed?.symbol ?? "?", name: listed?.name ?? "?", decimals };
+    })();
+    const withLabels = async (signal?: AbortSignal): Promise<TokenInfo> => {
+      const labelClient = signal && (!listed?.symbol || !listed?.name) && !signal.aborted
+        ? this.deadlineClient(signal) : client;
+      const expired = signal && !signal.aborted ? new Promise<undefined>(resolve => {
+        signal.addEventListener("abort", () => resolve(undefined), { once: true });
+      }) : undefined;
+      const readLabel = (functionName: "symbol" | "name") => {
+        if (signal?.aborted) return;
+        const read = labelClient.readContract({ address, abi: erc20Abi, functionName }).catch(() => undefined);
+        return expired ? Promise.race([read, expired]) : read;
+      };
+      const [info, symbol, name] = await Promise.all([
+        token, listed?.symbol ?? readLabel("symbol"), listed?.name ?? readLabel("name"),
+      ]);
+      const labelled = { ...info, symbol: symbol ?? "?", name: name ?? "?" };
+      if (symbol !== undefined && name !== undefined) this.tokenCache.set(key, labelled);
+      return labelled;
+    };
+    return { token, withLabels };
+  }
+
   /** Resolve a symbol, address, or the native symbol to a token. */
-  async resolveToken(ref: string, { loadExplorer = true, client = this.client, labelSignal }: { loadExplorer?: boolean; client?: PublicClient; labelSignal?: AbortSignal } = {}): Promise<TokenInfo> {
+  async resolveToken(ref: string, { loadExplorer = true, client = this.client }: { loadExplorer?: boolean; client?: PublicClient } = {}): Promise<TokenInfo> {
     const trimmed = ref.trim();
     if (trimmed.toUpperCase() === this.config.identity.nativeSymbol || trimmed.toLowerCase() === "native") {
       return this.nativeToken();
     }
     if (isAddress(trimmed)) {
-      const key = trimmed.toLowerCase();
-      if (loadExplorer && !this.tokenCache.has(key)) await this.loadTokenList();
-      const listed = this.tokenCache.get(key);
-      const address = getAddress(trimmed);
-      const labelClient = labelSignal && (!listed?.symbol || !listed?.name) && !labelSignal.aborted
-        ? this.deadlineClient(labelSignal) : client;
-      const labelsExpired = labelSignal && new Promise<undefined>(resolve => {
-        labelSignal.addEventListener("abort", () => resolve(undefined), { once: true });
-      });
-      const readLabel = (functionName: "symbol" | "name") => {
-        if (labelSignal?.aborted) return;
-        const read = labelClient.readContract({ address, abi: erc20Abi, functionName }).catch(() => undefined);
-        return labelsExpired ? Promise.race([read, labelsExpired]) : read;
-      };
-      const [symbol, name, decimals] = await Promise.all([
-        listed?.symbol ?? readLabel("symbol"),
-        listed?.name ?? readLabel("name"),
-        this.tokenDecimals.get(key) ?? client.readContract({ address, abi: erc20Abi, functionName: "decimals" }),
-      ]);
-      if (!Number.isInteger(decimals) || decimals < 0 || decimals > 255) throw new Error("Invalid on-chain token decimals");
-      const info: TokenInfo = { ...listed, address, symbol: symbol ?? "?", name: name ?? "?", decimals };
-      this.tokenDecimals.set(key, decimals);
-      if (symbol !== undefined && name !== undefined) this.tokenCache.set(key, info);
-      return info;
+      if (loadExplorer && !this.tokenCache.has(trimmed.toLowerCase())) await this.loadTokenList();
+      return this.readAddressToken(getAddress(trimmed), client).withLabels();
     }
     // Canonical addresses win outright; the open token list contains duplicates.
     await this.loadTokenList();
