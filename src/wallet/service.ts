@@ -1264,16 +1264,19 @@ export class WalletService {
           continue;
         }
         await this.chain.assertCanonicalSnapshot(state).catch(rethrowSnapshotError);
-        if (validUntil <= Math.floor(Date.now() / 1000) + 5) {
-          firstRefusal ??= { record: r, error: new WalletError("validation_failed", "The seller's payment window closed while the payment was prepared; retry with a new request ID") };
-          continue;
-        }
         assertPolicyLive(limits, "it expired while the payment was prepared; nothing was paid");
         await this.canSubmit(s, r);
         assertX402Active(signal);
-        const signature = await this.signRaw(s, validated.hash);
-        await this.canSubmit(s, r);
-        assertX402Active(signal);
+        const hasPaymentTime = () => validUntil > Math.floor(Date.now() / 1000) + 5;
+        const signature = hasPaymentTime() ? await this.signRaw(s, validated.hash) : undefined;
+        if (signature) {
+          await this.canSubmit(s, r);
+          assertX402Active(signal);
+        }
+        if (!signature || !hasPaymentTime()) {
+          firstRefusal ??= { record: r, error: new WalletError("validation_failed", "The seller's payment window closed while the payment was prepared; retry with a new request ID") };
+          continue;
+        }
         r.operation.signature = signature;
         // The payment record now binds the request ID, so its probe is no longer needed.
         clearProbe();

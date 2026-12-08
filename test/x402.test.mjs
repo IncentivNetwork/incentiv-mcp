@@ -747,6 +747,32 @@ test("x402 tries a later offer when the first payment window closes before signi
   assert.deepEqual((await f.records()).map(record => record.intent.amount), [requirements.amount]);
 });
 
+test("x402 tries another offer if its first window closes at the signing boundary", async t => {
+  for (const stage of ["before signing", "after signing"]) await t.test(stage, async t => {
+    const f = await x402Fixture(t), mock = f.service.http;
+    const short = { ...requirements, amount: "10000", maxTimeoutSeconds: 30 };
+    f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+      status: 402, headers: {}, body: Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: URL_ }, accepts: [short, requirements] })), truncated: false,
+    });
+    const now = Date.now, canSubmit = f.service.canSubmit.bind(f.service), sign = f.service.signRaw.bind(f.service);
+    let offset = 0, signatures = 0;
+    t.mock.method(Date, "now", () => now() + offset);
+    f.service.canSubmit = async (session, record) => {
+      await canSubmit(session, record);
+      if (record?.intent.amount === short.amount && signatures === (stage === "before signing" ? 0 : 1)) {
+        offset = 30_000;
+      }
+    };
+    f.service.signRaw = (...params) => { signatures++; return sign(...params); };
+
+    const result = await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() });
+    assert.equal(result.status, "submitted");
+    assert.equal(signatures, stage === "before signing" ? 1 : 2);
+    assert.deepEqual(f.seen.payments.map(payment => payment.accepted.amount), [requirements.amount]);
+    assert.deepEqual((await f.records()).map(record => record.intent.amount), [requirements.amount]);
+  });
+});
+
 test("x402 builds only a few distinct offers for one purchase", async t => {
   const f = await x402Fixture(t), mock = f.service.http;
   const accepts = Array.from({ length: 9 }, (_, i) => ({ ...requirements, payTo: `0x${(i + 16).toString(16).padStart(40, "0")}` }));
