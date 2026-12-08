@@ -1001,7 +1001,10 @@ export class WalletService {
           continue;
         }
         await this.chain.assertCanonicalSnapshot(state).catch(rethrowSnapshotError);
-        if (validUntil <= Math.floor(Date.now() / 1000) + 5) throw new WalletError("validation_failed", "The seller's payment window closed while the payment was prepared; retry with a new request ID");
+        if (validUntil <= Math.floor(Date.now() / 1000) + 5) {
+          firstRefusal ??= { record: r, error: new WalletError("validation_failed", "The seller's payment window closed while the payment was prepared; retry with a new request ID") };
+          continue;
+        }
         assertPolicyLive(limits, "it expired while the payment was prepared; nothing was paid");
         await this.canSubmit(s, r);
         assertX402Active(signal);

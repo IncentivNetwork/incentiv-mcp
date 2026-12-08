@@ -698,6 +698,25 @@ test("x402 can pay another eligible offer after deterministic simulation rejecti
   assert.deepEqual((await f.records()).map(record => record.intent.to), [seller]);
 });
 
+test("x402 tries a later offer when the first payment window closes before signing", async t => {
+  const f = await x402Fixture(t), mock = f.service.http;
+  const short = { ...requirements, amount: "10000", maxTimeoutSeconds: 30 };
+  f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: URL_ }, accepts: [short, requirements] })), truncated: false,
+  });
+  const now = Date.now;
+  let offset = 0, simulations = 0;
+  t.mock.method(Date, "now", () => now() + offset);
+  f.chain.simulate = async () => { if (++simulations === 1) offset = 30_000; };
+  const sign = t.mock.method(f.service, "signRaw");
+
+  const purchase = { url: URL_, max_amount: "0.05", request_id: randomUUID() };
+  assert.equal((await f.service.payX402(purchase)).status, "submitted");
+  assert.equal(sign.mock.callCount(), 1);
+  assert.deepEqual(f.seen.payments.map(payment => payment.accepted.amount), [requirements.amount]);
+  assert.deepEqual((await f.records()).map(record => record.intent.amount), [requirements.amount]);
+});
+
 test("x402 builds only a few distinct offers for one purchase", async t => {
   const f = await x402Fixture(t), mock = f.service.http;
   const accepts = Array.from({ length: 9 }, (_, i) => ({ ...requirements, payTo: `0x${(i + 16).toString(16).padStart(40, "0")}` }));
