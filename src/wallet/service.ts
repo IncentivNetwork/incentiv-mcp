@@ -1,5 +1,6 @@
 import { AGENT_LINK_MIN_SECONDS, MAX_BLOCK_AGE_SECONDS, assertRegistryApproved, isRegistryIntent, registryCapability, linkBlocker } from "../agent-registry.js";
 import { randomBytes, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { formatUnits, getAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { type Hex } from "viem";
@@ -10,14 +11,16 @@ import { Ctx } from "../context.js";
 import { NetworkError } from "../network.js";
 import { BundlerUnavailableError, userOpToJson } from "../userop.js";
 import { publicWallet, unlockWallet, WalletError } from "./keystore.js";
-import { RpcDisagreementError } from "./errors.js";
+import { RpcDisagreementError, WalletLockBusyError } from "./errors.js";
 import { rpcOutage } from "./outage.js";
 import { localWalletStore, type WalletSession, type WalletStore } from "./store.js";
 import { archivedSchema, Journal, digest, holdsMainNonce, intentSchema, ownsNonce, pendingReservation, signedReplacements, terminal, unsignedReviewLapsed, type ArchivedMainOperation, type Intent, type OperationRecord } from "./journal.js";
 import { addSpend, authorize, limitsSchema, newAdministration, policyViolations, registryParentAllowed, x402QuoteViolations, x402Violations, type Limits, type Spend } from "./policy.js";
 import { MIN_SWAP_REMAINING_SECONDS, REORG_MARGIN_BLOCKS, SWAP_DEADLINE_SECONDS, WalletChain, isTransportFailure, type ChainState } from "./chain.js";
+import { hostIdentity } from "./files.js";
+import type { JournalData, Probe } from "./journal.js";
 import { validateOperation } from "./validate.js";
-import { httpsTransport, sentNothing, X402RequestCancelled, type HttpResponse, type HttpTransport } from "../x402/http.js";
+import { httpsTransport, sentNothing, X402RequestCancelled, type HttpRequest, type HttpResponse, type HttpTransport } from "../x402/http.js";
 import { incentivX402, parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, selectRequirements, settlement, x402Config, X402_NETWORK, X402_SCHEME, type PaymentRequirements, type SettleResponse } from "../x402/protocol.js";
 import { MAX_RESPONSE_BYTES, recordedUrl, responseContent, unpaidContent, usdcAmount, USDC_DECIMALS, x402Request, type X402Request } from "../x402/request.js";
 
@@ -30,6 +33,37 @@ const APPROVAL_FLOW = "Open Portal, review and sign the connection (it is perman
 /** Local conditions that sign_agent_link reports as link_blocked. Any other error, such as a damaged journal, stays an error. */
 const LINK_CONSENT_REFUSALS = ["policy_not_configured", "wallet_locked", "policy_expired", "registry_parent_not_allowed", "wallet_release_unreviewed", "capability_manifest_unapproved", "operation_pending"];
 const linkRefusal = (status: object, [code, message]: [string, string]) => ({ ...status, link_blocked: code, next_action: `${message.replace(/\.$/, "")}. Do not ask the user to sign in Portal.` });
+
+// Longer than normal request and wallet-session waits, but finite even if the recorded PID still exists.
+const X402_FLIGHT_MAX_AGE_MS = 10 * 60_000;
+const X402_COMPLETION_RETRY_MS = 30_000;
+const X402_CREDENTIAL_RETRY_MS = 2_000;
+const X402_WRITE_BUSY = "Another wallet operation held the wallet when this x402 request was due to be sent, so this attempt sent nothing and paid nothing. Retry with the same request ID: it reuses any payment already signed for it, and an unsent payment expires unpaid";
+type X402Flight = NonNullable<JournalData["x402Flights"]>[number];
+type HttpOutcome = { response: HttpResponse } | { error: unknown };
+type X402Dispatch = {
+  request: HttpRequest;
+  authorize: (session: WalletSession, journal: Journal) => Promise<() => void>;
+  complete: (session: WalletSession, journal: Journal, outcome: HttpOutcome) => Promise<object>;
+  /** What the caller learns if the wallet stays busy after the answer; by default, to look up the payment. */
+  busy?: string;
+};
+// This also lets the same process recover a flight if a lock timeout interrupted its final cleanup.
+const localFlightOwner = randomUUID();
+const localFlights = new Set<string>();
+function flightExpired(flight: X402Flight): boolean {
+  return flight.startedAt === undefined || Date.now() >= flight.startedAt + X402_FLIGHT_MAX_AGE_MS;
+}
+async function flightActive(flight: X402Flight): Promise<boolean> {
+  if (flightExpired(flight)) return false;
+  if (flight.host !== await hostIdentity()) return true;
+  // This process holds that PID now, so a claim it did not make was left by an earlier process, such as a
+  // restarted container that reuses the same PID.
+  if (flight.pid === process.pid) return flight.owner === localFlightOwner && localFlights.has(flight.token);
+  try { process.kill(flight.pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+}
+const dispatch = (dispatch: X402Dispatch) => ({ dispatch });
 
 export class WalletService {
   constructor(readonly ctx: Ctx, readonly store: WalletStore = localWalletStore(ctx.config), readonly chain: WalletChain = new WalletChain(ctx), private readonly signingEnabled = WALLET_CANDIDATE_SIGNING_ENABLED, readonly http: HttpTransport = httpsTransport) {}
@@ -223,7 +257,7 @@ export class WalletService {
     await journal.transition(r, status);
   }
 
-  private async reconcile(journal: Journal, forSpending = false): Promise<void> {
+  private async reconcile(journal: Journal, forSpending = false, requestedOperation?: string): Promise<void> {
     await this.reconcileSettlements(journal, forSpending);
     // Connections are permanent: an unlink an earlier build left awaiting approval can never be approved, so it is cancelled.
     for (const r of journal.data.records) if (r.intent.kind === "unlink_agent" && (r.status === "preparing" || r.status === "approval_required")) {
@@ -232,10 +266,25 @@ export class WalletService {
     // Reconciliation runs at the start of a locked session, so an x402 payment still preparing was interrupted
     // before it was signed: nothing can send it, so it is closed.
     for (const r of journal.data.records) if (r.intent.kind === "x402_payment" && r.status === "preparing") { r.lastError = "x402_preparation_interrupted"; await journal.transition(r, "failed"); }
+    if (journal.data.x402Flights?.length) {
+      const flights = journal.data.x402Flights;
+      const active = await Promise.all(flights.map(flightActive));
+      if (active.some(value => !value)) {
+        journal.data.x402Flights = flights.filter((_, index) => active[index]);
+        if (!journal.data.x402Flights.length) delete journal.data.x402Flights;
+        journal.data.sequence++; await journal.save();
+      }
+    }
     // Signed payments share one account state read; each reads only its own lane at that block.
     let shared: Promise<ChainState> | undefined;
     const state = () => shared ??= this.chain.state(journal.session.envelope);
     for (const r of journal.data.records.filter(r => ownsNonce(r.status))) {
+      const delivering = r.status === "submitting" && r.intent.kind === "x402_payment" &&
+        journal.data.x402Flights?.some(flight => flight.requestId === r.requestId);
+      // An explicit status lookup can find a receipt before the seller answers. Other wallet calls
+      // skip that lookup, and a missing receipt leaves the live delivery in submitting.
+      if (delivering && (requestedOperation === undefined ||
+        (requestedOperation !== r.requestId && requestedOperation !== r.userOpHash))) continue;
       if (r.status === "signed" && r.intent.kind === "x402_payment") await this.reconcileSignedX402(journal, r, state);
       if (!ownsNonce(r.status)) continue;
       if (r.status === "signed") {
@@ -247,7 +296,7 @@ export class WalletService {
         if (!current || current.nonce <= BigInt(r.nonce!)) continue;
         await journal.transition(r, "submission_unknown");
       }
-      if (r.status === "submitting") await journal.transition(r, "submission_unknown");
+      if (r.status === "submitting" && !delivering) await journal.transition(r, "submission_unknown");
       try {
         const searched = searchProgress(r);
         // Search each signed candidate independently. Report lookup failures only if none yields a receipt.
@@ -386,6 +435,8 @@ export class WalletService {
     let response = await this.store.session(async s => {
       const limits = await this.enabled(s);
       const journal = await Journal.open(s);
+      const flight = journal.data.x402Flights?.find(flight => flight.requestId === requestId);
+      if (flight && await flightActive(flight)) throw new WalletError("operation_pending", "This request ID belongs to an x402 purchase in progress");
       const intent = intentSchema.parse(await this.chain.normalize(kind, args).catch((error: unknown) => { throw rpcOutage(error); }));
       const now = Date.now();
       const archived = journal.archivedMainOperation(requestId);
@@ -869,16 +920,109 @@ export class WalletService {
     const gasToken = ["native", cfg.identity.nativeSymbol.toLowerCase()].includes(gasRef.toLowerCase()) ? "native" : gasRef.toUpperCase() === "USDC" || gasRef.toLowerCase() === xcfg.usdc.toLowerCase() ? xcfg.usdc.toLowerCase() : undefined;
     if (!gasToken) throw new WalletError("validation_failed", "gas_token must be USDC or native for an x402 payment");
     const request = digest({ ...req, maxAmount: maxAmount.toString(), gasToken });
-    // A chain read that fails while a payment is checked or recovered is an RPC outage, not wallet damage.
-    return this.store.session(async s => this.payX402In(s, requestId, req, request, maxAmount, gasToken, signal).catch((error: unknown) => {
+    const flight = { requestId, token: randomUUID(), owner: localFlightOwner, pid: process.pid, host: await hostIdentity(), startedAt: Date.now() };
+    const claimLost = () => new WalletError("operation_pending", "The x402 request is no longer in flight. Check get_agent_operation for this request ID before retrying");
+    const authenticated = <T>(work: (s: WalletSession, journal: Journal) => Promise<T>) => this.store.session(async s => {
+      const journal = await Journal.open(s);
+      const active = journal.data.x402Flights?.find(active => active.requestId === requestId && active.token === flight.token);
+      if (!active || flightExpired(active)) throw claimLost();
+      return work(s, journal);
+    });
+    let claimed = false;
+    localFlights.add(flight.token);
+    try {
+      let phase: object = await this.store.session(async s => {
+        await this.enabled(s);
+        const journal = await Journal.open(s);
+        await this.reconcile(journal, true);
+        const flights = journal.data.x402Flights ?? [];
+        if (flights.some(active => active.requestId === requestId)) throw new WalletError("operation_pending", "This x402 request is already in progress; retry with the same request ID");
+        if (flights.length >= 64) throw new WalletError("operation_pending", "Too many x402 purchases in progress; retry with the same request ID");
+        flight.startedAt = Date.now();
+        journal.data.x402Flights = [...flights, flight];
+        claimed = true; journal.data.sequence++; await journal.save();
+        return this.payX402In(s, journal, requestId, req, request, maxAmount, gasToken, signal);
+      });
+      while ("dispatch" in phase) {
+        const { request, authorize, complete, busy } = phase.dispatch as X402Dispatch;
+        let writeSession: Promise<void> | undefined;
+        const outcome = await this.http({
+          ...request, authorizeWrite: write => {
+            let entered = false;
+            writeSession = authenticated(async (s, journal) => {
+              entered = true;
+              const checkDeadline = await authorize(s, journal);
+              await s.assertOwned();
+              // Emergency disable writes its marker without taking the wallet lock.
+              await this.enabled(s);
+              if (flightExpired(flight)) throw claimLost();
+              assertX402Active(request.signal);
+              checkDeadline();
+              write();
+            }).catch((error: unknown) => {
+              // A lock held elsewhere stopped only this send. Earlier phases may already have signed a payment.
+              if (!entered && error instanceof WalletLockBusyError) throw new WalletLockBusyError(X402_WRITE_BUSY);
+              throw error;
+            });
+            return writeSession;
+          },
+        }).then(response => ({ response }), (error: unknown) => ({ error }));
+        // A fast seller can answer before the write-time session has released its lock.
+        await writeSession?.catch(() => undefined);
+        phase = await this.completeX402Dispatch(() => {
+          let entered = false;
+          return authenticated((s, journal) => {
+            entered = true;
+            return complete(s, journal, outcome);
+          }).catch((error: unknown) => {
+            if (!entered && error instanceof WalletLockBusyError) return undefined;
+            if (!entered && error instanceof WalletError && error.code === "wallet_locked") return error;
+            throw error;
+          });
+        }, busy);
+      }
+      return phase;
+    } catch (error) {
       if (isTransportFailure(error)) throw new WalletError("rpc_unavailable", "Could not read chain state from RPC; retry with the same request ID");
       throw error;
-    }));
+    } finally {
+      localFlights.delete(flight.token);
+      if (claimed) await this.store.session(async s => {
+        const journal = await Journal.open(s);
+        const remaining = (journal.data.x402Flights ?? []).filter(active => active.token !== flight.token);
+        if (remaining.length === journal.data.x402Flights?.length || journal.data.x402Flights === undefined) return;
+        if (remaining.length) journal.data.x402Flights = remaining;
+        else delete journal.data.x402Flights;
+        journal.data.sequence++; await journal.save();
+      }).catch(() => {
+        // A later reconciliation can reap an abandoned claim. The signed record or POST binding remains durable.
+      });
+    }
   }
-  private async payX402In(s: WalletSession, requestId: string, req: X402Request, request: Hex, maxAmount: bigint, gasToken: string, signal?: AbortSignal) {
-    const cfg = this.ctx.config, xcfg = x402Config(cfg);
+  private async completeX402Dispatch(
+    tryComplete: () => Promise<object | WalletError | undefined>,
+    outcomeNote = "The payment may already have been sent and the seller may have received the request. Check get_agent_operation for this request ID before retrying",
+  ): Promise<object> {
+    const lockDeadline = performance.now() + X402_COMPLETION_RETRY_MS;
+    let credentialDeadline: number | undefined;
+    for (;;) {
+      const result = await tryComplete();
+      if (!(result instanceof WalletError) && result !== undefined) return result;
+      const now = performance.now();
+      if (result instanceof WalletError) {
+        credentialDeadline ??= Math.min(lockDeadline, now + X402_CREDENTIAL_RETRY_MS);
+        if (now >= credentialDeadline) {
+          throw new WalletError("wallet_locked", `${result.detail} while recording the x402 outcome. ${outcomeNote}`);
+        }
+      } else if (now >= lockDeadline) {
+        throw new WalletError("operation_pending", `The wallet stayed busy while recording the x402 outcome. ${outcomeNote}`);
+      }
+      await delay(100);
+    }
+  }
+
+  private async payX402In(s: WalletSession, journal: Journal, requestId: string, req: X402Request, request: Hex, maxAmount: bigint, gasToken: string, signal?: AbortSignal): Promise<object> {
     const limits = await this.enabled(s);
-    const journal = await Journal.open(s); await this.reconcile(journal, true);
     const archived = journal.data.archived?.find(a => a.requestId === requestId);
     if (archived) {
       if (archived.request !== request) throw new WalletError("idempotency_conflict", "This request ID is permanently bound to a different request");
@@ -927,45 +1071,69 @@ export class WalletService {
       if (!replayable(req) && probe.outcome === "not_required") return { request_id: requestId, status: "not_required", content_delivered: false, next_action: "This POST was already sent under this request ID and needed no payment; its answer was returned then. This wallet does not send it again: use a new request ID to send it again." };
       if (!replayable(req) && probe.outcome === "sending") throw new WalletError("x402_request_uncertain", "This POST may already have reached the resource under this request ID, which may have acted on it. Nothing was paid. This wallet does not send it again: use a new request ID to send it again.");
     }
-    const bind = async (outcome: "sending" | "payment_required" | "not_required" | undefined, at = Date.now(), bound: string = request) => {
-      if (req.method !== "POST") return;
-      journal.data.probes = (journal.data.probes ?? []).filter(p => p.requestId !== requestId);
-      // A binding that may guard an acted-on POST is never dropped, so their number is capped instead.
-      if (outcome === "sending" && journal.data.probes.length >= MAX_PROBES) throw new WalletError("policy_denied", `This wallet already keeps ${MAX_PROBES} unpaid POST requests bound to their request IDs, so it cannot bind a new POST request ID; nothing was sent or paid. The user can clear old bindings with incentiv-mcp wallet x402 clear-bindings in their own terminal`);
-      if (outcome) journal.data.probes.push({ requestId, request: bound, outcome, at });
-      await journal.save();
-    };
     assertX402Active(signal);
     assertPolicyLive(limits, "nothing was sent or paid");
     if (!probe && req.method === "POST") await journal.reserveNewOperation();
-    if (probe?.outcome !== "not_required") await bind("sending");
-    // The earlier binding comes back as it was, its own request included.
-    const restoreProbe = () => bind(probe?.outcome, probe?.at, probe?.request);
-    // An unpaid request can still have side effects. Check again after the durable POST binding.
-    const beforeUnpaidWrite = async () => {
-      await s.assertOwned();
-      await this.enabled(s);
+    if (probe?.outcome !== "not_required") await this.bindX402Probe(journal, req, requestId, request, "sending");
+    let listedAtSend = originListed(limits, req.origin);
+    const authorize = async (current: WalletSession) => {
+      const policy = await this.enabled(current);
       assertX402Active(signal);
-      assertPolicyLive(limits, "nothing was sent or paid");
+      if (!policy.x402 || x402Violations(policy, req.origin, ZERO_ADDRESS, "0").includes("x402_origin_not_allowed")) {
+        throw new WalletError("policy_denied", "Local wallet policy no longer permits this resource; nothing was sent");
+      }
+      listedAtSend = originListed(policy, req.origin);
+      return () => assertPolicyLive(policy, "nothing was sent or paid");
     };
-    try { await beforeUnpaidWrite(); } catch (error) {
-      await restoreProbe();
+    try {
+      const checkDeadline = await authorize(s);
+      checkDeadline();
+    }
+    catch (error) {
+      if (req.method === "POST") await this.bindX402Probe(journal, req, requestId, probe?.request ?? request, probe?.outcome, probe?.at);
       throw error;
     }
-    const unpaid = await this.http({ ...req, signal, beforeWrite: beforeUnpaidWrite, maxBytes: MAX_RESPONSE_BYTES, timeoutMs: UNPAID_REQUEST_TIMEOUT_MS }).catch(async (error: unknown) => {
-      // If nothing was sent, restore the earlier binding. Otherwise the resource may have acted on the request.
+    return dispatch({
+      request: { ...req, signal, maxBytes: MAX_RESPONSE_BYTES, timeoutMs: UNPAID_REQUEST_TIMEOUT_MS },
+      authorize,
+      complete: (current, history, outcome) => this.finishUnpaidX402(current, history, requestId, req, request, maxAmount, gasToken, listedAtSend, probe, outcome, signal),
+      // Nothing is paid in this phase, so get_agent_operation has no record of it.
+      busy: `The seller's answer is not returned. Nothing was paid. ${replayable(req) ? "Retry with the same request ID." : "The resource may already have acted on this POST, and this wallet does not send it again under this request ID; check with the seller before sending it under a new one."}`,
+    });
+  }
+
+  private async bindX402Probe(journal: Journal, req: X402Request, requestId: string, request: string, outcome: Probe["outcome"] | undefined, at = Date.now()) {
+    if (req.method !== "POST") return;
+    const probes = (journal.data.probes ?? []).filter(p => p.requestId !== requestId);
+    if (outcome === "sending" && probes.length >= MAX_PROBES) throw new WalletError("policy_denied", `This wallet already keeps ${MAX_PROBES} unpaid POST requests bound to their request IDs, so it cannot bind a new POST request ID; nothing was sent or paid. The user can clear old bindings with incentiv-mcp wallet x402 clear-bindings in their own terminal`);
+    if (outcome) probes.push({ requestId, request, outcome, at });
+    journal.data.probes = probes;
+    await journal.save();
+  }
+
+  private async finishUnpaidX402(s: WalletSession, journal: Journal, requestId: string, req: X402Request, request: Hex, maxAmount: bigint, gasToken: string, listedAtSend: boolean, probe: Probe | undefined, outcome: HttpOutcome, signal?: AbortSignal): Promise<object> {
+    const cfg = this.ctx.config, xcfg = x402Config(cfg);
+    const bind = (status: Probe["outcome"]) => this.bindX402Probe(journal, req, requestId, request, status);
+    const restoreProbe = () => this.bindX402Probe(journal, req, requestId, probe?.request ?? request, probe?.outcome, probe?.at);
+    const policy = s.envelope.policy;
+    const mayReturnContent = async () => listedAtSend && policy.configured && policy.enabled &&
+      originListed(policy.limits, req.origin) && !await latchDisabled(s);
+    if ("error" in outcome) {
+      const error = outcome.error;
       if (neverSent(error)) await restoreProbe();
       if (error instanceof WalletError) throw error;
       const uncertain = !neverSent(error) && !replayable(req) ? " The resource may have received this POST, so this wallet does not send it again under this request ID." : "";
-      throw new WalletError("x402_request_failed", `The resource could not be reached, so nothing was paid${transportDiagnostic(error, siteListed(limits))}.${uncertain}`);
-    });
+      throw new WalletError("x402_request_failed", `The resource could not be reached, so nothing was paid${transportDiagnostic(error, await mayReturnContent())}.${uncertain}`);
+    }
+    const unpaid = outcome.response;
     if (httpSucceeded(unpaid.status) && !unpaid.incomplete) {
       await bind("not_required");
-      return { request_id: requestId, status: "not_required", content: unpaidContent(unpaid, siteListed(limits)), next_action: siteListed(limits) ? "No payment was needed or made." : "No payment was needed or made. The answer is withheld because the site is not on the local x402 site list." };
+      const listed = await mayReturnContent();
+      return { request_id: requestId, status: "not_required", content: unpaidContent(unpaid, listed), next_action: listed ? "No payment was needed or made." : "No payment was needed or made. The answer is withheld under the current wallet settings." };
     }
     if (unpaid.status !== 402) {
       // An HTTP error or redirect can follow a POST side effect. Keep its existing uncertain binding.
-      const failure = unpaidHttpFailure(unpaid, siteListed(limits));
+      const failure = unpaidHttpFailure(unpaid, await mayReturnContent());
       const nextAction = replayable(req) ? failure.next_action : `${failure.next_action} The resource may already have acted on this POST, so the wallet keeps its request ID bound.`;
       return { request_id: requestId, ...failure, next_action: nextAction };
     }
@@ -979,9 +1147,13 @@ export class WalletService {
       throw new WalletError("x402_request_uncertain", "The seller asked for payment on this retry, but it may have acted on the earlier unpaid POST. Nothing was paid. Check the seller's result before making a new request.");
     }
     await bind("payment_required");
+    // Re-read the current envelope and journal after waiting on the seller, before planning any payment.
+    const limits = await this.enabled(s);
     assertX402Active(signal);
+    assertPolicyLive(limits, "nothing was paid");
+    await this.reconcile(journal, true);
     // The cheapest option within max_amount that local policy allows; failing that, the cheapest, whose refusal says why.
-    const accepted = selectRequirements(required, cfg, o => BigInt(o.amount) <= maxAmount && !x402QuoteViolations(limits, xcfg.usdc, req.origin, o.payTo, o.amount).length, siteListed(limits), req);
+    const accepted = selectRequirements(required, cfg, o => BigInt(o.amount) <= maxAmount && !x402QuoteViolations(limits, xcfg.usdc, req.origin, o.payTo, o.amount).length, await mayReturnContent(), req);
     const amount = BigInt(accepted.amount);
     if (amount > maxAmount) throw new WalletError("x402_price_above_max", `The resource asks ${formatUnits(amount, USDC_DECIMALS)} USDC, above max_amount ${formatUnits(maxAmount, USDC_DECIMALS)}; nothing was paid`);
     const payTo = getAddress(accepted.payTo).toLowerCase();
@@ -1098,7 +1270,6 @@ export class WalletService {
    */
   private async redeliverX402(s: WalletSession, journal: Journal, r: OperationRecord, req: X402Request, limits: Limits, signal?: AbortSignal) {
     const x = r.intent.x402!;
-    let response: Awaited<ReturnType<typeof this.http>> | undefined;
     // Neither a seller's report nor a confirmation the chain later drops is proof: while the nonce is unused, the
     // seller could still submit the payment, so sending it again would be a send under no current policy.
     const state = await this.chain.stateFor(s.envelope, r).catch(rethrowSnapshotError);
@@ -1122,19 +1293,44 @@ export class WalletService {
       if (refused) return { ...x402Result(r), content_delivered: false, next_action: `This payment ${r.status === "confirmed" ? "settled" : "was reported settled by the seller"}, but ${refused}, so this wallet did not ask the seller for its answer again. Nothing more was paid. To retrieve the answer, the user can allow it again with incentiv-mcp setup and you retry this request ID; buying again with a new request ID pays again.` };
       const header = paymentHeader(JSON.parse(x.accepted), x.resource ? JSON.parse(x.resource) : undefined, r.operation!, r.userOpHash as Hex, x.paymentId as Hex, x.validUntil);
       assertX402Active(signal);
-      const beforeWrite = async () => {
-        await s.assertOwned(); await this.enabled(s);
-        assertPolicyLive(limits, "nothing was sent again");
-      };
-      response = await this.http({ ...req, signal, beforeWrite, headers: { ...req.headers, "payment-signature": header }, maxBytes: MAX_RESPONSE_BYTES, timeoutMs: PAID_REQUEST_TIMEOUT_MS }).catch(error => {
-        if (error instanceof WalletError) throw error;
-        return undefined;
+      return dispatch({
+        request: { ...req, signal, headers: { ...req.headers, "payment-signature": header }, maxBytes: MAX_RESPONSE_BYTES, timeoutMs: PAID_REQUEST_TIMEOUT_MS },
+        authorize: async (current, history) => {
+          const policy = await this.enabled(current);
+          assertPolicyLive(policy, "nothing was sent again");
+          if (!policy.x402 || x402Violations(policy, req.origin, ZERO_ADDRESS, "0").includes("x402_origin_not_allowed")) {
+            throw new WalletError("policy_denied", "Local wallet policy no longer permits this resource; nothing was sent again");
+          }
+          const currentRecord = this.deliveryRecord(history, r);
+          const fresh = await this.chain.stateFor(current.envelope, currentRecord).catch(rethrowSnapshotError);
+          if ((currentRecord.status !== "confirmed" && currentRecord.status !== "submitted") || fresh.nonce <= BigInt(currentRecord.nonce!)) {
+            throw new WalletError("operation_pending", "The payment no longer has a used nonce; check its current status");
+          }
+          await this.chain.assertCanonicalSnapshot(fresh).catch(rethrowSnapshotError);
+          await this.enabled(current);
+          return () => assertPolicyLive(policy, "nothing was sent again");
+        },
+        complete: async (_current, history, outcome) => {
+          const currentRecord = this.deliveryRecord(history, r);
+          if ("error" in outcome && outcome.error instanceof WalletError) throw outcome.error;
+          const response = "response" in outcome ? outcome.response : undefined;
+          return this.finishX402Redelivery(history, currentRecord, req, response);
+        },
       });
-      if (response && httpSucceeded(response.status) && !response.incomplete) {
-        r.delivered = true; r.sequence = ++journal.data.sequence; await journal.save();
-        // From here the nonce is known to be used, so the payment cannot be charged again.
-        return { ...x402Result(r), content_delivered: true, content: responseContent(response), next_action: "This payment had settled without its answer; the seller has now served it. Nothing more was paid." };
-      }
+    }
+    return this.finishX402Redelivery(journal, r, req);
+  }
+
+  private async finishX402Redelivery(journal: Journal, r: OperationRecord, req: X402Request, response?: HttpResponse) {
+    const served = response !== undefined && httpSucceeded(response.status) && !response.incomplete;
+    if (r.status !== "confirmed" && r.status !== "submitted") {
+      // As with a first delivery, an answer the seller served is already here, so it goes back with the new status.
+      if (served && !r.delivered) { r.delivered = true; r.sequence = ++journal.data.sequence; await journal.save(); }
+      return { ...x402Result(r), content_delivered: served, ...(served ? { content: responseContent(response) } : {}), next_action: "The payment status changed while waiting for the seller. Check get_agent_operation before retrying." };
+    }
+    if (served) {
+      r.delivered = true; r.sequence = ++journal.data.sequence; await journal.save();
+      return { ...x402Result(r), content_delivered: true, content: responseContent(response), next_action: "This payment had settled without its answer; the seller has now served it. Nothing more was paid." };
     }
     // The lane is used, but until a receipt is verified the settlement is only what the seller reported.
     const where = r.status === "confirmed" ? `settled${r.transactionHash ? ` in ${r.transactionHash}` : ""}` : "was reported settled by the seller and its nonce is used; get_agent_operation confirms it on chain";
@@ -1198,33 +1394,65 @@ export class WalletService {
     catch (error) { await unsent(); throw error; }
     if (x.validUntil <= Math.floor(Date.now() / 1000)) { await unsent(); return this.pastDeadlineX402(journal, r); }
     const header = paymentHeader(JSON.parse(x.accepted), x.resource ? JSON.parse(x.resource) : undefined, r.operation!, r.userOpHash as Hex, x.paymentId as Hex, x.validUntil);
-    const beforeWrite = async () => {
-      await this.canSubmit(s, r);
-      assertPolicyLive(limits, consequence);
-      if (x.validUntil <= Math.floor(Date.now() / 1000)) throw new WalletError("x402_payment_expired", "The payment deadline passed before this attempt was sent");
-    };
-    let response;
-    try { response = await this.http({ ...req, signal, beforeWrite, headers: { ...req.headers, "payment-signature": header }, maxBytes: MAX_RESPONSE_BYTES, timeoutMs: PAID_REQUEST_TIMEOUT_MS }); }
-    catch (error) {
-      // Some failures prove no request was written: the name did not resolve (or resolved somewhere private), the
-      // connection was refused or unreachable, or TLS verification failed before any data was sent.
+    return dispatch({
+      request: { ...req, signal, headers: { ...req.headers, "payment-signature": header }, maxBytes: MAX_RESPONSE_BYTES, timeoutMs: PAID_REQUEST_TIMEOUT_MS },
+      authorize: async (current, history) => {
+        const fresh = this.deliveryRecord(history, r);
+        if (fresh.status !== "submitting") throw new WalletError("operation_pending", "The x402 payment changed before transmission; check its status");
+        const policy = await this.enabled(current);
+        const currentSnapshot = await this.recheckX402(current, history, fresh, policy, consequence, false);
+        await this.chain.assertCanonicalSnapshot(currentSnapshot).catch(rethrowSnapshotError);
+        await this.canSubmit(current, fresh);
+        return () => {
+          assertPolicyLive(policy, consequence);
+          if (x.validUntil <= Math.floor(Date.now() / 1000)) throw new WalletError("x402_payment_expired", "The payment deadline passed before this attempt was sent");
+        };
+      },
+      complete: (current, history, outcome) => this.finishX402Delivery(current, history, this.deliveryRecord(history, r), req, before as "signed" | "submission_unknown", outcome),
+    });
+  }
+
+  private deliveryRecord(journal: Journal, expected: OperationRecord): OperationRecord {
+    const current = journal.data.records.find(r => r.requestId === expected.requestId && r.userOpHash === expected.userOpHash);
+    if (!current) throw new WalletError("operation_pending", "The x402 operation changed; check its status before retrying");
+    return current;
+  }
+  private async finishX402Delivery(s: WalletSession, journal: Journal, r: OperationRecord, req: X402Request, before: "signed" | "submission_unknown", outcome: HttpOutcome) {
+    // Another wallet session can have advanced the payment or its cancellation while HTTP was in flight.
+    const statusChanged = r.status !== "submitting";
+    const checkStatus = "The payment status changed while waiting for the seller. Check get_agent_operation before retrying.";
+    if ("error" in outcome) {
+      const error = outcome.error;
       if (neverSent(error)) {
-        await unsent();
+        r.attempts--;
+        if (statusChanged) {
+          r.sequence = ++journal.data.sequence;
+          await journal.save();
+          return { ...x402Result(r), next_action: checkStatus };
+        }
+        await journal.transition(r, before);
         if (error instanceof WalletError && error.code === "x402_payment_expired") return this.pastDeadlineX402(journal, r);
         if (error instanceof WalletError) throw error;
-        throw new WalletError("x402_request_failed", `The seller could not be reached, so this attempt sent nothing: ${error instanceof Error ? error.message.slice(0, 200) : "unknown error"}. ${first ? "Retry with the same request ID while the deadline is open; an unsent payment expires unpaid." : X402_UNKNOWN_ACTION(r.requestId)}`);
+        throw new WalletError("x402_request_failed", `The seller could not be reached, so this attempt sent nothing: ${error instanceof Error ? error.message.slice(0, 200) : "unknown error"}. ${before === "signed" ? "Retry with the same request ID while the deadline is open; an unsent payment expires unpaid." : X402_UNKNOWN_ACTION(r.requestId)}`);
       }
+      if (statusChanged) return { ...x402Result(r), next_action: checkStatus };
       r.lastError = "submission_unknown"; await journal.transition(r, "submission_unknown");
       return { ...x402Result(r), next_action: `The seller did not answer, so the payment may or may not settle. ${replayable(req) ? "Retry pay_x402_resource with the same request ID while the deadline is open; " : ""}${X402_UNKNOWN_ACTION(r.requestId)}` };
     }
+    const response = outcome.response;
     const settled = sellerSettlement(settlement(response), s.envelope.account);
     const served = httpSucceeded(response.status) && !response.incomplete;
     // The seller's report of a successful settlement is kept whatever the HTTP status, since an upfront payment
     // can settle before a handler fails. Reconciliation verifies it on chain either way.
     const paid = settled?.success === true && response.status !== 402;
-    if (settled?.success === true && settled.transaction) r.transactionHash = settled.transaction;
-    if (served) r.delivered = true;
-    if (paid) { delete r.lastError; await journal.transition(r, "submitted"); }
+    const hint = settled?.success === true ? settled.transaction : undefined;
+    const newHint = hint !== undefined && r.transactionHash !== hint && (r.status === "submitting" || r.status === "superseding");
+    const newlyDelivered = served && !r.delivered;
+    if (newHint) r.transactionHash = hint;
+    if (newlyDelivered) r.delivered = true;
+    if (statusChanged) {
+      if (newHint || newlyDelivered) { r.sequence = ++journal.data.sequence; await journal.save(); }
+    } else if (paid) { delete r.lastError; await journal.transition(r, "submitted"); }
     else {
       r.lastError = response.status === 402 ? "x402_payment_refused" : "x402_settlement_unconfirmed";
       await journal.transition(r, "submission_unknown");
@@ -1237,10 +1465,10 @@ export class WalletService {
       ...(sellerError ? { seller_error: sellerError } : {}),
       // Content the seller served is returned even when settlement is unconfirmed: it is already here.
       // The seller's report is not a receipt: settlement stays pending until get_agent_operation shows confirmed.
-      seller_reported_settlement: paid, settlement_confirmed: false,
+      seller_reported_settlement: paid, settlement_confirmed: r.status === "confirmed",
       ...(served ? { content: responseContent(response) } : { http_status: response.status }),
       ...(response.incomplete ? { response_incomplete: true } : {}),
-      next_action: paid && served ? "The seller reported settling the payment; it is pending until get_agent_operation shows it confirmed on chain. Check it before buying again."
+      next_action: statusChanged ? checkStatus : paid && served ? "The seller reported settling the payment; it is pending until get_agent_operation shows it confirmed on chain. Check it before buying again."
         : paid ? `The seller reported settling the payment but ${response.incomplete ? "the response ended before its answer was complete" : `answered HTTP ${response.status} without its answer`}. ${recover} Settlement is pending until get_agent_operation shows it confirmed on chain.`
         : response.status === 402 ? `The seller refused the payment. ${X402_UNKNOWN_ACTION(r.requestId)}`
         : served ? `The seller served its answer without confirming settlement. ${X402_UNKNOWN_ACTION(r.requestId)}`
@@ -1271,8 +1499,8 @@ export class WalletService {
   }
   async operation(id: string) {
     return this.store.session(async s => {
-      const journal = await Journal.open(s); await this.reconcile(journal);
       const key = id.toLowerCase();
+      const journal = await Journal.open(s); await this.reconcile(journal, false, key);
       const r = journal.data.records.find(r => r.requestId === key || r.userOpHash === key ||
         r.replacement?.userOpHash === key || signedReplacements(r).some(candidate => candidate.userOpHash === key));
       const archived = r ? undefined : journal.data.archived?.find(a => a.requestId === key || a.userOpHash === key ||
@@ -1367,7 +1595,7 @@ export class WalletService {
   async x402Bindings(cutoff: number) {
     return this.store.session(async s => {
       const journal = await Journal.open(s); await this.reconcile(journal);
-      const probes = journal.data.probes ?? [], clearable = probes.filter(p => p.at <= cutoff);
+      const probes = journal.data.probes ?? [], clearable = probes.filter(p => p.at <= cutoff && !journal.data.x402Flights?.some(flight => flight.requestId === p.requestId));
       return { wallet: publicWallet(s.envelope), cutoff: new Date(cutoff).toISOString(), total: probes.length, limit: MAX_PROBES, clearable: clearable.length,
         by_outcome: Object.fromEntries(["sending", "not_required", "payment_required"].map(o => [o, clearable.filter(p => p.outcome === o).length])),
         request_ids: clearable.map(p => p.requestId) };
@@ -1378,7 +1606,7 @@ export class WalletService {
     return this.store.session(async s => {
       await authorize(s.envelope.policy, passphrase);
       const journal = await Journal.open(s); await this.reconcile(journal);
-      const ids = (journal.data.probes ?? []).filter(p => p.at <= cutoff).map(p => p.requestId);
+      const ids = (journal.data.probes ?? []).filter(p => p.at <= cutoff && !journal.data.x402Flights?.some(flight => flight.requestId === p.requestId)).map(p => p.requestId);
       if (digest(ids) !== reviewedDigest) throw new WalletError("approval_required", "Saved POST bindings changed; review them again");
       const cleared = new Set(ids);
       journal.data.probes = (journal.data.probes ?? []).filter(p => !cleared.has(p.requestId));
@@ -1646,7 +1874,7 @@ const answerAdvice = (req: X402Request) => replayable(req) ? "retry this request
  * slow settlement still returns the answer instead of finishing after the wallet stopped waiting.
  */
 const PAID_REQUEST_TIMEOUT_MS = 90_000;
-/** An unpaid request runs under the wallet lock in pay_x402_resource, so it gets the same short bound as get_x402_payment_requirements. */
+/** Quotes and unpaid purchase requests share a 30-second timeout. */
 const UNPAID_REQUEST_TIMEOUT_MS = 30_000;
 /**
  * Reorg check window for existing settlements that predate recording their receipt block.
@@ -1686,11 +1914,12 @@ const MAX_PROBES = 10_000;
  */
 async function compactX402(journal: Journal, now = Date.now()) {
   let changed = false;
-  const probes = journal.data.probes?.filter(p => p.outcome !== "payment_required" || p.at > now - REFUSED_PROBE_MS);
+  const inFlight = new Set(journal.data.x402Flights?.map(flight => flight.requestId));
+  const probes = journal.data.probes?.filter(p => inFlight.has(p.requestId) || p.outcome !== "payment_required" || p.at > now - REFUSED_PROBE_MS);
   if (probes && probes.length !== journal.data.probes!.length) { journal.data.probes = probes; changed = true; }
   const archive = [...journal.data.archived ?? []];
   const records = journal.data.records.filter(r => {
-    if (r.intent.kind !== "x402_payment" || !terminal(r.status)) return true;
+    if (r.intent.kind !== "x402_payment" || !terminal(r.status) || inFlight.has(r.requestId)) return true;
     if (!UNSENT_TERMINAL.includes(r.status)) {
       if (r.updatedAt > now - COMPACT_AFTER_MS) return true;
       if (r.settledBlock !== undefined && !r.settlementFinal) return true;
@@ -1726,6 +1955,8 @@ function covers(balances: Spend, journal: Journal, spend: Spend, except?: Operat
 
 /** Whether x402 names the sites it may reach; only then does an answer that needed no payment reach the caller. */
 const siteListed = (limits: Limits) => limits.x402?.origins.mode === "allowlist";
+const originListed = (limits: Limits, origin: string) =>
+  limits.x402?.origins.mode === "allowlist" && limits.x402.origins.origins.includes(origin);
 
 /**
  * Whether the emergency-disable marker is present. An enabled policy that sees it is saved disabled, so only
