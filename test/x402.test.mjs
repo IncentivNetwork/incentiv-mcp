@@ -842,6 +842,90 @@ test("x402 rechecks cheaper offers when the account deploys between batches", as
   assert.deepEqual(f.seen.payments.map(payment => payment.accepted.amount), [cheap[0].amount]);
 });
 
+for (const change of ["fees fall", "balance rises"]) {
+  test(`x402 rechecks cheaper offers when ${change} between batches`, async t => {
+    const f = await x402Fixture(t), mock = f.service.http, build = f.chain.build;
+    const feeChange = change === "fees fall";
+    const cheap = Array.from({ length: 6 }, (_, i) => ({
+      ...requirements, amount: String(10_000 + i),
+      ...(feeChange ? { extra: { ...requirements.extra, data: "x".repeat(7_400) } } : {}),
+    }));
+    const resource = { url: URL_, description: "Weather" };
+    const challenge = { x402Version: 2, resource, accepts: [...cheap, requirements] };
+    const headers = feeChange ? { "x-pad-a": "x".repeat(840), "x-pad-b": "x".repeat(840) } : {};
+    f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+      status: 402, headers: {}, body: Buffer.from(JSON.stringify(challenge)), truncated: false,
+    });
+
+    const session = f.store.session.bind(f.store);
+    let walletSession = 0;
+    f.store.session = work => session(s => { walletSession++; return work(s); });
+    const builds = [];
+    if (feeChange) {
+      const state = f.chain.state.bind(f.chain);
+      f.chain.state = async (...args) => {
+        const current = await state(...args);
+        const maxFeePerGas = builds.length < cheap.length ? (1n << 120n) - 1n : 1n;
+        return { ...current, fees: { ...current.fees, maxFeePerGas } };
+      };
+    } else {
+      const balances = f.chain.balances;
+      f.chain.balances = async (...args) => ({ ...await balances(...args), native: builds.length < cheap.length ? "299" : "1000000" });
+    }
+    f.chain.build = async (...params) => {
+      const prepared = await build(...params);
+      builds.push({ amount: params[1].amount, walletSession });
+      if (feeChange) {
+        prepared.op.maxFeePerGas = params[2].fees.maxFeePerGas;
+        prepared.userOpHash = computeUserOpHash(prepared.op, entryPoint, MAINNET.identity.chainId);
+      }
+      return prepared;
+    };
+    const sign = t.mock.method(f.service, "signRaw");
+    const result = await f.service.payX402({ url: URL_, headers, ...(feeChange ? {} : { gas_token: "native" }), max_amount: "0.05", request_id: randomUUID() });
+    assert.equal(result.status, "submitted");
+    assert.deepEqual(builds.map(row => row.amount), [...cheap.map(offer => offer.amount), cheap[0].amount]);
+    assert.equal(new Set(builds.slice(0, 6).map(row => row.walletSession)).size, 1);
+    assert.notEqual(builds[6].walletSession, builds[5].walletSession);
+    assert.equal(sign.mock.callCount(), 1);
+    assert.deepEqual(f.seen.payments.map(payment => payment.accepted.amount), [cheap[0].amount]);
+  });
+}
+
+test("x402 leaves a repeatedly changing offer search unpaid and retryable", async t => {
+  const f = await x402Fixture(t), mock = f.service.http, build = f.chain.build;
+  const expensiveHeaders = Array.from({ length: 6 }, (_, i) => ({
+    ...requirements, amount: String(10_000 + i), extra: { ...requirements.extra, data: "x".repeat(7_400) },
+  }));
+  const challenge = { x402Version: 2, resource: { url: URL_ }, accepts: [...expensiveHeaders, requirements] };
+  f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify(challenge)), truncated: false,
+  });
+  const state = f.chain.state.bind(f.chain);
+  let builds = 0, changing = true;
+  f.chain.state = async (...args) => {
+    const current = await state(...args);
+    const maxFeePerGas = changing ? 1n + BigInt(Math.floor(builds / 6)) : 1n;
+    return { ...current, fees: { ...current.fees, maxFeePerGas } };
+  };
+  f.chain.build = (...args) => { builds++; return build(...args); };
+  const sign = t.mock.method(f.service, "signRaw");
+  const purchase = {
+    url: URL_, headers: { "x-pad-a": "x".repeat(1800), "x-pad-b": "x".repeat(1800) },
+    max_amount: "0.05", request_id: randomUUID(),
+  };
+  await assert.rejects(f.service.payX402(purchase), /conditions kept changing.*nothing was paid.*same request ID/);
+  assert.equal(builds, 18);
+  assert.equal(sign.mock.callCount(), 0);
+  assert.equal(f.seen.payments.length, 0);
+  assert.deepEqual(await f.records(), []);
+
+  changing = false;
+  assert.equal((await f.service.payX402(purchase)).status, "submitted");
+  assert.equal(sign.mock.callCount(), 1);
+  assert.deepEqual(f.seen.payments.map(payment => payment.accepted.amount), [requirements.amount]);
+});
+
 test("a policy-blocked reserve-only quote omits the exact-size flag", async t => {
   const f = await x402Fixture(t, { usdcLimits: { perTransaction: "9999" } });
   const offer = { ...requirements, amount: "10000", extra: { ...requirements.extra, data: "x".repeat(5_700) } };

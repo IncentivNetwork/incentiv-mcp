@@ -55,8 +55,8 @@ type X402OfferSearch = {
   listedAtSend: boolean;
   paymentId: Hex;
   nextOffer: number;
-  policyDigest?: Hex;
-  deployed?: boolean;
+  contextDigest?: Hex;
+  restarts: number;
   firstRefusal?: { record: OperationRecord; error: WalletError };
 };
 // This also lets the same process recover a flight if a lock timeout interrupted its final cleanup.
@@ -1185,7 +1185,7 @@ export class WalletService {
     await bind("payment_required");
     const search = {
       required, listedAtSend,
-      paymentId: `0x${randomBytes(32).toString("hex")}` as Hex, nextOffer: 0,
+      paymentId: `0x${randomBytes(32).toString("hex")}` as Hex, nextOffer: 0, restarts: 0,
     };
     return this.prepareX402Offers(s, journal, requestId, req, request, maxAmount, gasToken, search, signal);
   }
@@ -1198,7 +1198,6 @@ export class WalletService {
     assertX402Active(signal);
     assertPolicyLive(limits, "nothing was paid");
     await this.reconcile(journal, true);
-    const policyDigest = digest(s.envelope.policy);
     const { required, paymentId } = search;
     const sized = search.sized ??= sizeRequirements(required, cfg,
       search.listedAtSend && originListed(limits, req.origin) && !await latchDisabled(s), req);
@@ -1219,13 +1218,22 @@ export class WalletService {
     const state = await this.chain.state(s.envelope).catch(rethrowSnapshotError);
     const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state);
     assertDeploysOnce(state.deployed, journal);
-    // A deployment change can remove factory fields, making previously oversized cheaper headers fit.
-    if (search.policyDigest !== policyDigest || search.deployed !== state.deployed) {
-      search.policyDigest = policyDigest;
-      search.deployed = state.deployed;
+    // Deployment and fees can change the encoded header. Spend state can make a refused offer affordable.
+    const { baseFeePerGas, maxFeePerGas, maxPriorityFeePerGas } = state.fees;
+    const contextDigest = digest({
+      policy: s.envelope.policy, deployed: state.deployed,
+      fees: [baseFeePerGas, maxFeePerGas, maxPriorityFeePerGas].map(String),
+      balances, reserved: reservedSpend(journal), used: journal.used(),
+    });
+    if (search.contextDigest !== undefined && search.contextDigest !== contextDigest) {
+      if (search.restarts >= MAX_X402_SEARCH_RESTARTS) {
+        throw new WalletError("operation_pending", "Wallet or fee conditions kept changing while comparing payment offers; nothing was paid. Retry with the same request ID");
+      }
+      search.restarts++;
       search.nextOffer = 0;
       delete search.firstRefusal;
     }
+    search.contextDigest = contextDigest;
     const preparedOffers = new Map<string, {
       validUntil: number; laneNonce: bigint; prepared: Awaited<ReturnType<WalletChain["build"]>>;
     }>();
@@ -2069,6 +2077,7 @@ const answerAdvice = (req: X402Request) => replayable(req) ? "retry this request
 const PAID_REQUEST_TIMEOUT_MS = 90_000;
 /** Limit new builds per wallet session so the remaining offers can be checked after releasing the lock. */
 const MAX_X402_BUILDS_PER_BATCH = 6;
+const MAX_X402_SEARCH_RESTARTS = 2;
 /** Quotes and unpaid purchase requests share a 30-second timeout. */
 const UNPAID_REQUEST_TIMEOUT_MS = 30_000;
 /**
@@ -2137,14 +2146,19 @@ async function compactX402(journal: Journal, now = Date.now()) {
   if (changed) { journal.data.records = records; journal.data.archived = archive; journal.data.sequence++; await journal.save(); }
 }
 
+function reservedSpend(journal: Journal, except?: OperationRecord): Spend {
+  const reserved: Spend = {};
+  for (const o of journal.data.records) if (o !== except && ownsNonce(o.status)) for (const [token, amount] of Object.entries(pendingReservation(o))) addSpend(reserved, token, BigInt(amount));
+  return reserved;
+}
+
 /**
  * Whether the balance covers `spend` once every other pending operation's reservation is set aside. x402 payments
  * hold their own nonce lanes, so several can be pending beside each other and beside one main-nonce operation.
  * A payment the seller settled is counted against both until its receipt confirms it, which errs on refusing.
  */
 function covers(balances: Spend, journal: Journal, spend: Spend, except?: OperationRecord): boolean {
-  const reserved: Spend = {};
-  for (const o of journal.data.records) if (o !== except && ownsNonce(o.status)) for (const [token, amount] of Object.entries(pendingReservation(o))) addSpend(reserved, token, BigInt(amount));
+  const reserved = reservedSpend(journal, except);
   return Object.entries(spend).every(([token, amount]) => BigInt(balances[token] ?? "0") - BigInt(reserved[token] ?? "0") >= BigInt(amount));
 }
 
