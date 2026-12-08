@@ -473,6 +473,8 @@ export class WalletService {
         if (r.approval && (r.approval.intentHash !== r.intentHash || r.approval.userOpHash !== validated.hash || r.approval.operationDigest !== digest(r.operation) || r.approval.expiresAt <= Date.now())) throw new WalletError("approval_required", "Approval no longer matches the exact operation");
         // Cross-check nonce again immediately before the signature, after asynchronous simulation.
         const fresh = await this.chain.state(s.envelope);
+        // A rollback during simulation leaves the same exact approval usable once its nonce is current again.
+        if (r.approval && fresh.nonce < state.nonce) assertCurrentNonce(journal, r, fresh, "retry this request");
         if (fresh.nonce !== state.nonce || fresh.deployed !== state.deployed) throw new WalletError("validation_failed", "Account state changed during build; use a new request ID after review");
         if (fresh.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", "Gas fee no longer covers the current base fee");
         if (isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent, fresh);
