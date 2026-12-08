@@ -746,6 +746,52 @@ test("broadcast_transaction distinguishes a mined replacement from an unrelated 
   assert.equal((await call()).status, "reverted");
 });
 
+test("broadcast_transaction finds a replacement after the node dropped the original", async t => {
+  const { privateKeyToAccount } = await import("viem/accounts");
+  const sender = privateKeyToAccount(hash("41"));
+  const raw = await sender.signTransaction({
+    type: "eip1559", chainId: MAINNET.identity.chainId, nonce: 7, gas: 21_000n,
+    maxFeePerGas: 10n, maxPriorityFeePerGas: 1n, to: recipient,
+  });
+  const original = keccak256(raw), replacement = hash("22");
+  const client = await connect(t, new Ctx(MAINNET));
+  const queries = [];
+  let replacementNonce = "0x7";
+  t.mock.method(globalThis, "fetch", async (_url, { body }) => {
+    const { method, params, id } = JSON.parse(body);
+    queries.push({ method, params });
+    const reply = result => Response.json({ jsonrpc: "2.0", id, result });
+    switch (method) {
+      case "eth_sendRawTransaction": return reply(original);
+      case "eth_blockNumber": return reply("0xa");
+      case "eth_getTransactionByHash": return reply(null);
+      case "eth_getTransactionBySenderAndNonce": return reply({
+        hash: replacement, nonce: replacementNonce, from: sender.address.toLowerCase(),
+        to: recipient, value: "0x0", input: "0x", blockNumber: "0xa",
+      });
+      case "eth_getTransactionReceipt": return reply(params[0] === replacement
+        ? { transactionHash: replacement, blockNumber: "0xa", blockHash: hash("33"), status: "0x1", logs: [] }
+        : null);
+      default: assert.fail(method);
+    }
+  });
+
+  const call = async () => data(await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw } }, undefined, { timeout: 2_000 }));
+  const result = await call();
+  const slot = queries.find(query => query.method === "eth_getTransactionBySenderAndNonce");
+  assert.deepEqual(slot?.params, [sender.address, "0x7"]);
+  assert.equal(result.transaction_hash, original);
+  assert.equal(result.status, "replaced");
+  assert.equal(result.replacement_transaction_hash, replacement);
+
+  replacementNonce = "0x8";
+  const setTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => setTimeout(callback, ms === 45_000 ? 100 : ms, ...args));
+  const pending = await call();
+  assert.match(pending.status, /confirmation pending/);
+  assert.equal(pending.replacement_transaction_hash, undefined);
+});
+
 test("receipt verification requires one matching EntryPoint event in a canonical successful bundle", async t => {
   const transactionHash = hash("11");
   const userOpHash = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);

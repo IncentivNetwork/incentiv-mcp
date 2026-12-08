@@ -55,8 +55,8 @@ export async function broadcastRawTx(ctx: Pick<Ctx, "client">, rawSigned: Hex): 
 }
 
 
-/** Hash the signed envelope, excluding blob sidecars carried only in the RPC submission wrapper. */
-export function signedTransactionHash(raw: string): Hex | undefined {
+/** Parse and hash the signed envelope, excluding blob sidecars carried only in the RPC submission wrapper. */
+export function signedTransactionDetails(raw: string) {
   if (!/^0x(?:[0-9a-fA-F]{2})+$/.test(raw)) return;
   try {
     let envelope = raw as TransactionSerialized;
@@ -71,7 +71,7 @@ export function signedTransactionHash(raw: string): Hex | undefined {
     }
     const tx = parseTransaction(envelope);
     if (!tx.r || !tx.s) return;
-    return keccak256(envelope);
+    return { envelope, hash: keccak256(envelope), nonce: tx.nonce };
   } catch {
     return undefined;
   }

@@ -13,6 +13,7 @@ import {
   isAddress,
   getAddress,
   parseUnits,
+  recoverTransactionAddress,
   RpcRequestError,
   type Address,
   type Hex,
@@ -46,7 +47,7 @@ import {
   type Call,
 } from "./userop.js";
 import { buildSwapCalls, planRoute, quoteRoute, DEFAULT_FEE_TIER } from "./swap.js";
-import { buildUnsignedTx, broadcastRawTx, signedTransactionHash } from "./eoa.js";
+import { buildUnsignedTx, broadcastRawTx, signedTransactionDetails } from "./eoa.js";
 import {
   assertBridgeChainNames,
   getBridgeConfig,
@@ -1344,7 +1345,8 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       if (chainName !== "incentiv" && !remote) {
         return err(`Unknown chain "${args.chain}". Use "incentiv" or one of: ${Object.keys(REMOTE_CHAINS).join(", ")}.`);
       }
-      const expected = signedTransactionHash(args.signed_transaction);
+      const signed = signedTransactionDetails(args.signed_transaction);
+      const expected = signed?.hash;
       const explorerTx = (hash: Hex) => remote ? remote.explorerTx(hash) : ctx.explorerTx(hash);
       let attempted = false;
       let rpcError: string | undefined;
@@ -1384,11 +1386,22 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
             throw new Error(`Broadcast rejected: ${describeEstimationError(new Error(reason))}`);
           }
         }
+        if (args.wait === false || signal.aborted) return;
+        // A node can drop the original before the first receipt poll. Identify its nonce slot from the signed bytes.
+        const sender = signed && Number.isSafeInteger(signed.nonce)
+          ? await recoverTransactionAddress({ serializedTransaction: signed.envelope }).catch(() => undefined)
+          : undefined;
+        const replacement = sender && signed?.nonce !== undefined ? { from: sender, nonce: signed.nonce } : undefined;
         // This client does not retry, and one failed read ends viem's wait, so the wait starts again until the deadline.
-        while (args.wait !== false && !signal.aborted) {
+        while (!signal.aborted) {
+          replacedBy = undefined;
           const found = await client.waitForTransactionReceipt({
-            hash: hash!, signal, timeout: 0,
-            onReplaced: ({ transaction }) => { replacedBy = transaction.hash; },
+            hash: hash!, signal, timeout: 0, replacement,
+            onReplaced: ({ transaction }) => {
+              if (!replacement || (typeof transaction.from === "string"
+                && transaction.from.toLowerCase() === replacement.from.toLowerCase()
+                && transaction.nonce === replacement.nonce)) replacedBy = transaction.hash;
+            },
           }).catch(() => undefined);
           // A pending or unrelated receipt says nothing yet, so it is waited past like a failed read.
           if (found && settle(found, hash!)) return found;
