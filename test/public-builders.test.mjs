@@ -87,8 +87,8 @@ test("gas options survive explorer errors and bound optional token discovery", a
     if (explorerFailure === "timeout") {
       explorerDeadline.abort(new DOMException("Explorer timed out", "TimeoutError"));
       explorerAborted = signal.aborted;
-      signal.throwIfAborted();
-      assert.fail("Explorer did not receive its deadline");
+      // The tool should return its available prices even if fetch ignores cancellation.
+      return new Promise(() => {});
     }
     if (explorerFailure === "oversized") return new Response(new ReadableStream({
       start(controller) {
@@ -147,7 +147,7 @@ test("gas options survive explorer errors and bound optional token discovery", a
   };
   ctx.deadlineClient = () => ctx.client;
   const client = await connect(t, ctx);
-  const call = async (args = {}) => data(await client.callTool({ name: "get_gas_payment_options", arguments: args }));
+  const call = async (args = {}) => data(await client.callTool({ name: "get_gas_payment_options", arguments: args }, undefined, { timeout: 2_000 }));
   const fallback = await call();
   assert.equal(fallback.discovery_available, false);
   assert.equal(fallback.discovery_truncated, undefined);
