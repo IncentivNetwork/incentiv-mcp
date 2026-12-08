@@ -448,6 +448,10 @@ export class WalletService {
         const initial = policyViolations(limits, { ...this.registryPolicy(intent), token: intent.token, tokenOut: intent.tokenOut, amount: intent.amount, to: intent.to, swap: kind === "swap", slippage: intent.slippageBps, spend: initialSpend, used, balances, gasCost: 0n, fee: 0n, gasUnits: 0n, gasToken: intent.gasToken, gasCharge: 0n, calls: [] });
         if (kind === "swap") await this.chain.verifySwap(s.envelope, intent, limits, state);
         if (r.approval && !this.approved(s, r)) delete r.approval;
+        // An exact approval above the unused nonce can still be used once the gap is filled.
+        if (r.approval && r.nonce !== undefined && BigInt(r.nonce) > state.nonce) {
+          assertCurrentNonce(journal, r, state, "retry this request");
+        }
         if (!r.approval) {
           if (kind === "link_agent") r.deadline = Number(intent.registryApproval!.parent_deadline);
           if (kind === "swap") r.deadline = Math.min(Math.floor(Date.now() / 1000), state.timestamp) + SWAP_DEADLINE_SECONDS;
