@@ -212,6 +212,12 @@ test("gas options survive explorer errors and bound optional token discovery", a
   }
 });
 
+test("the gas discovery client disables CCIP Read", () => {
+  const ctx = new Ctx(structuredClone(MAINNET));
+  assert.equal(ctx.deadlineClient(new AbortController().signal).ccipRead, false);
+  assert.notEqual(ctx.client.ccipRead, false);
+});
+
 test("the deadline client retries a rate-limited read and stops retrying once its deadline passes", async t => {
   const ctx = new Ctx(structuredClone(MAINNET));
   let requests = 0, limited = 1;

@@ -31,6 +31,7 @@ export interface TokenInfo {
 export class Ctx {
   readonly client: PublicClient;
   readonly indexer: IndexerClient;
+  private readonly gasDiscoveryClient: PublicClient;
   private tokenCache = new Map<string, TokenInfo>(); // key: lowercase address or "native"
   private tokenDecimals = new Map<string, number>(); // on-chain units, never overwritten by the explorer
   private tokenListLoaded = 0;
@@ -38,19 +39,21 @@ export class Ctx {
   private tokenListInflight?: Promise<void>;
 
   constructor(readonly config: Config) {
-    this.client = createPublicClient({ transport: http(config.endpoints.rpcUrls[0], { fetchOptions: { redirect: "error" }, timeout: 20_000 }) });
+    const transport = http(config.endpoints.rpcUrls[0], { fetchOptions: { redirect: "error" }, timeout: 20_000 });
+    this.client = createPublicClient({ transport });
+    this.gasDiscoveryClient = createPublicClient({ transport, ccipRead: false });
     this.indexer = makeIndexer(config);
   }
 
   /**
-   * Scope the shared read client so cancellation reaches both in-flight fetches and viem's retry delay.
+   * Keep gas discovery on the configured RPC and scope its fetches and retry delays to the signal.
    * Forward deadline and caller reasons as an AbortError, which viem's public actions recognize as cancellation.
    */
   deadlineClient(signal: AbortSignal): PublicClient {
     const ended = new AbortController();
     if (signal.aborted) ended.abort();
     else signal.addEventListener("abort", () => ended.abort(), { once: true });
-    return this.client.scope({ signal: ended.signal });
+    return this.gasDiscoveryClient.scope({ signal: ended.signal });
   }
 
   async isDeployed(address: Address): Promise<boolean> {
