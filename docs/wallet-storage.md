@@ -273,11 +273,20 @@ operation/hash, gas/payment limits, and swap minimum/deadline for at most five
 minutes. Wallet policy expiry ends any remaining approval window. After expiry,
 the wallet refuses new approvals, signatures, and relay of original operations.
 Previously transmitted signatures can still settle. Status checks and locally
-reviewed same-nonce cancellation remain available. While an approval is valid,
-retrying the same request ID consumes it. After policy renewal, retry a pending
-unsigned request with the same ID to have it evaluated under the renewed
-policy. A signed request that was never sent is relayed on retry only if it
-needed no exception approval and the renewed policy permits it; otherwise
+reviewed same-nonce cancellation remain available. Approval covers the displayed
+policy exceptions, including the specific assets over their daily limits.
+The wallet checks for new exceptions before signing and relaying. If one
+appears, retrying an unsigned request with the same ID returns
+it for review. A signed request keeps its reservation and relay is refused.
+`wallet approve` also refuses unsigned reviews made under a different policy,
+saved without a policy digest, or missing the assets for a daily-limit exception.
+Retry with the same request ID to review the operation under the current policy,
+including after renewal. A signed operation with an older, unscoped daily-limit
+approval can be retried once it fits each daily budget, provided the exact
+approval is still unexpired and matches the current policy. If the approval
+expires or the policy changes, clear the operation with a same-nonce
+replacement. A signed request that was never sent is relayed after renewal only
+if it needed no exception approval and the renewed policy permits it. Otherwise,
 cancel it with a same-nonce replacement. The journal keeps every signed request
 for the wallet's lifetime, except archived x402 payments you clear. Transfers
 and swaps are recorded only once they await review or are
@@ -316,6 +325,11 @@ any replacement, including a token-paid replacement or an x402 cancellation, or
 records a search for, or the hash of, an operation another signer used the nonce
 for (`external_user_op_hash`), opening the journal or its backup requires a build
 that supports those records.
+Saving an unsigned approval review can write `reviewPolicyDigest` or
+`reviewDailyLimitAssets` before anything is signed or approved. Reopening that
+journal or restoring a backup containing either field requires a build that
+supports those fields. Older builds with strict schemas refuse the journal or
+backup.
 The same applies once the journal records issued agent consent metadata or
 a consent revocation. Version 0.4.0 and earlier refuse such a journal with
 `Journal authentication or schema validation failed` and such a backup with

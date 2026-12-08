@@ -60,7 +60,8 @@ const recordSchema = z.strictObject({
   operation: z.record(z.string(), z.string()).optional(), userOpHash: hash.optional(), nonce: uint.optional(),
   deadline: z.number().int().positive().optional(),
   reservation: z.record(tokenId, uint), consumed: z.record(tokenId, uint).optional(), consumedAt: z.number().int().optional(),
-  reasons: z.array(z.string()).optional(), lastError: z.string().optional(),
+  reasons: z.array(z.string()).optional(), reviewDailyLimitAssets: z.array(tokenId).optional(),
+  reviewPolicyDigest: hash.optional(), lastError: z.string().optional(),
   approval: z.strictObject({
     intentHash: hash, userOpHash: hash, expiresAt: z.number().int(), operationDigest: hash,
     policyDigest: hash.optional(),

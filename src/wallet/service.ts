@@ -15,7 +15,7 @@ import { RpcDisagreementError, WalletLockBusyError } from "./errors.js";
 import { rpcOutage } from "./outage.js";
 import { localWalletStore, type WalletSession, type WalletStore } from "./store.js";
 import { archivedSchema, Journal, digest, holdsMainNonce, intentSchema, ownsNonce, pendingReservation, signedReplacements, terminal, unsignedReviewLapsed, type ArchivedMainOperation, type Intent, type OperationRecord } from "./journal.js";
-import { addSpend, authorize, limitsSchema, newAdministration, policyViolations, registryParentAllowed, x402QuoteViolations, x402Violations, type Limits, type Spend } from "./policy.js";
+import { addSpend, assessPolicy, authorize, limitsSchema, newAdministration, policyViolations, registryParentAllowed, x402QuoteViolations, x402Violations, type Limits, type PolicyAssessment, type Spend } from "./policy.js";
 import { MIN_SWAP_REMAINING_SECONDS, REORG_MARGIN_BLOCKS, SWAP_DEADLINE_SECONDS, WalletChain, isTransportFailure, type ChainState } from "./chain.js";
 import { hostIdentity } from "./files.js";
 import type { JournalData, Probe } from "./journal.js";
@@ -135,15 +135,17 @@ export class WalletService {
     if (ownsNonce(r.status)) for (const [token, amount] of Object.entries(pendingReservation(r))) addSpend(used, token, -BigInt(amount));
     const policyInput = { ...this.registryPolicy(r.intent), token: r.intent.token, tokenOut: r.intent.tokenOut, amount: r.intent.amount, to: r.intent.to, swap: r.intent.kind === "swap", slippage: r.intent.slippageBps, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: r.intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls };
     const permitted = () => {
-      const violations = policyViolations(limits, policyInput).filter(reason => r.intent.kind !== "revoke_agent_consent" ||
-        (reason !== "target_or_selector_not_allowed" && reason !== "policy_expired"));
-      if (revocationDraft && violations.length) throw new WalletError("policy_denied", `Current policy refuses revocation: ${violations.join(", ")}. Nothing was signed`);
+      const assessment = assessPolicy(limits, policyInput);
+      if (r.intent.kind === "revoke_agent_consent") {
+        assessment.reasons = assessment.reasons.filter(reason => reason !== "target_or_selector_not_allowed" && reason !== "policy_expired");
+      }
+      if (revocationDraft && assessment.reasons.length) throw new WalletError("policy_denied", `Current policy refuses revocation: ${assessment.reasons.join(", ")}. Nothing was signed`);
       const approved = this.approved(s, r);
       // Only a funded test can be approved again once signed; any other signed request whose approval lapsed is cleared by a same-nonce replacement.
       // Other signed bytes the policy refuses may pass once it changes, so their refusal offers a retry beside the replacement.
       const resolve = `review a same-nonce replacement with wallet operation resolve ${r.requestId} --replace in your local terminal`;
       const replace = r.approval && !approved && !r.approval.liveTest ? `. A signed request cannot be approved again, so ${resolve}` : "";
-      if (violations.includes("exposure_limit") || (violations.length && (!approved || r.approval?.liveTest))) throw new WalletError("policy_denied", `Current policy does not permit this signed operation; reservation preserved${replace || `. Retry once the policy permits it, or ${resolve}`}`);
+      if (assessment.reasons.length && (!approved || hasUnapprovedViolations(r, assessment))) throw new WalletError("policy_denied", `Current policy does not permit this signed operation; reservation preserved${replace || `. Retry once the policy permits it, or ${resolve}`}`);
       if (r.approval && !approved) throw new WalletError("approval_required", `Exact-operation approval expired or policy changed; reservation preserved${replace}`);
     };
     permitted();
@@ -485,7 +487,8 @@ export class WalletService {
       if (!existing && isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent);
       if (r?.status === "approval_required") {
         if (r.lastError === "policy_expired" || TEMPORARY_ERRORS.includes(r.lastError ?? "")) delete r.lastError;
-        if (r.approval && r.approval.policyDigest !== digest(s.envelope.policy)) delete r.approval;
+        const policyDigest = digest(s.envelope.policy);
+        if (r.approval && (r.approval.policyDigest !== policyDigest || r.reviewPolicyDigest !== policyDigest || lacksDailyLimitScope(r))) delete r.approval;
         if (r.approval && r.approval.expiresAt <= Date.now()) { await journal.transition(r, "expired"); return result(r); }
         await journal.transition(r, "preparing");
       }
@@ -494,13 +497,17 @@ export class WalletService {
       if (draft) { await journal.reserveNewOperation(); journal.pruneUnsigned(now); }
       r ??= draft ? journal.draft(requestId, intent) : await journal.create(requestId, intent);
       // A new review request is refused, unjournaled, once too many already await review.
-      const review = async (record: OperationRecord) => {
+      const review = async (record: OperationRecord, assessment: PolicyAssessment) => {
         // Preparation can outlast a saved review, which then returns as a new one: capped, with a fresh day.
         const at = Date.now(), renewed = journal.saved(record) && unsignedReviewLapsed(record, at);
         // The user's own local test transfer is not capped.
         const open = !prepareOnly && (!journal.saved(record) || renewed) ? journal.openReviews(at) : undefined;
         if (open && open.count >= MAX_OPEN_REVIEWS) throw new WalletError("policy_denied", `${MAX_OPEN_REVIEWS} transfers or swaps already await local review or were just refused after it, so this one was not recorded. Retry after ${new Date(open.nextLapse!).toISOString()}, when the first of them lapses, or have the user approve one with incentiv-mcp wallet approve REQUEST_ID and retry that request within five minutes`);
         if (renewed) record.createdAt = at;
+        record.reasons = assessment.reasons;
+        if (assessment.dailyLimitAssets.length) record.reviewDailyLimitAssets = assessment.dailyLimitAssets;
+        else delete record.reviewDailyLimitAssets;
+        record.reviewPolicyDigest = digest(s.envelope.policy);
         await journal.transition(record, "approval_required"); return result(record);
       };
       try {
@@ -523,16 +530,15 @@ export class WalletService {
           r.operation = userOpToJson(built.op); r.userOpHash = built.userOpHash; r.nonce = built.op.nonce.toString();
         }
         const validated = validateOperation(this.ctx.config, s.envelope, intent, r.operation!, { nonce: state.nonce, deployed: state.deployed, hash: r.userOpHash!, deadline: r.deadline });
-        const violations = [...new Set([...initial, ...policyViolations(limits, { ...this.registryPolicy(intent), token: intent.token, tokenOut: intent.tokenOut, amount: intent.amount, to: intent.to, swap: kind === "swap", slippage: intent.slippageBps, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls })])];
+        const assessment = assessPolicy(limits, { ...this.registryPolicy(intent), token: intent.token, tokenOut: intent.tokenOut, amount: intent.amount, to: intent.to, swap: kind === "swap", slippage: intent.slippageBps, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
+        assessment.reasons = [...new Set([...initial, ...assessment.reasons])];
         if (!covers(balances, journal, validated.spend, r)) throw new WalletError("policy_denied", "Insufficient input balance plus maximum gas payment beside other pending operations");
         r.reservation = validated.spend;
         await this.chain.simulate(validated);
         assertSpendPolicyLive(limits, r);
-        // Exposure must be addressed by configuring limits or reducing wallet funding.
-        if (violations.includes("exposure_limit")) delete r.approval;
-        if (violations.length && (!r.approval || r.approval.liveTest)) {
+        if (hasUnapprovedViolations(r, assessment)) {
           delete r.approval;
-          r.reasons = violations; return await review(r);
+          return await review(r, assessment);
         }
         if (r.approval && (r.approval.intentHash !== r.intentHash || r.approval.userOpHash !== validated.hash || r.approval.operationDigest !== digest(r.operation) || r.approval.expiresAt <= Date.now())) throw new WalletError("approval_required", "Approval no longer matches the exact operation");
         // Cross-check nonce again immediately before the signature, after asynchronous simulation.
@@ -546,13 +552,14 @@ export class WalletService {
         if (reopened) throw mainNoncePending(reopened, "retry this request");
         assertDeploysOnce(fresh.deployed, journal);
         assertSpendPolicyLive(limits, r);
-        const finalViolations = policyViolations(limits, { ...this.registryPolicy(intent), token: intent.token, tokenOut: intent.tokenOut, amount: intent.amount, to: intent.to, swap: kind === "swap", slippage: intent.slippageBps, spend: validated.spend, used: journal.used(), balances: freshBalances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
-        if (finalViolations.includes("exposure_limit") || (finalViolations.length && (!r.approval || r.approval.liveTest))) {
-          r.reasons = finalViolations; delete r.approval; return await review(r);
+        const finalAssessment = assessPolicy(limits, { ...this.registryPolicy(intent), token: intent.token, tokenOut: intent.tokenOut, amount: intent.amount, to: intent.to, swap: kind === "swap", slippage: intent.slippageBps, spend: validated.spend, used: journal.used(), balances: freshBalances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
+        if (hasUnapprovedViolations(r, finalAssessment)) {
+          delete r.approval;
+          return await review(r, finalAssessment);
         }
         if (!covers(freshBalances, journal, validated.spend, r)) throw new WalletError("policy_denied", "Balance changed before signing");
         if (prepareOnly || (!this.signingEnabled && !this.liveTestApproved(s, r))) {
-          r.reasons = ["release_test_approval_required"]; return await review(r);
+          return await review(r, { reasons: ["release_test_approval_required"], dailyLimitAssets: [] });
         }
         await this.canSubmit(s, r);
         if (r.approval && r.approval.expiresAt <= Date.now()) throw new WalletError("approval_required", "Exact-operation approval expired before signing");
@@ -573,10 +580,16 @@ export class WalletService {
           // Only a retry under the renewed policy can continue it, so reasons found under the expired one are dropped.
           delete r.approval;
           delete r.reasons;
+          delete r.reviewDailyLimitAssets;
+          delete r.reviewPolicyDigest;
           r.lastError = "policy_expired";
           await journal.transition(r, "approval_required");
         }
-        else if (r.status === "preparing" && TEMPORARY_ERRORS.includes(failure?.code ?? "")) { r.lastError = failure!.code; if (!r.approval) delete r.reasons; await journal.transition(r, "approval_required"); }
+        else if (r.status === "preparing" && TEMPORARY_ERRORS.includes(failure?.code ?? "")) {
+          r.lastError = failure!.code;
+          if (!r.approval) { delete r.reasons; delete r.reviewDailyLimitAssets; delete r.reviewPolicyDigest; }
+          await journal.transition(r, "approval_required");
+        }
         else if (r.status === "preparing") { r.lastError = failure?.code ?? "validation_failed"; await journal.transition(r, "failed"); }
         if (failure) throw failure;
         throw new WalletError("validation_failed", "Local operation preparation failed");
@@ -1514,10 +1527,18 @@ export class WalletService {
       return operationResult(operation);
     });
   }
-  async review(id?: string) {
+  async review(id?: string, { forApproval = false } = {}) {
     return this.store.session(async s => {
       const journal = await Journal.open(s, !s.envelope.policy.configured); await this.reconcile(journal);
-      return { wallet: publicWallet(s.envelope), records: journal.data.records.filter(r => id ? r.requestId === id : !terminal(r.status)) };
+      const records = journal.data.records.filter(r => id ? r.requestId === id : !terminal(r.status));
+      if (forApproval) {
+        const [record] = records;
+        if (!id || !record) throw new WalletError("operation_not_found", "Unknown request ID");
+        if (record.status !== "approval_required") throw new WalletError("approval_required", "Review the current locally validated operation first");
+        assertApprovalReview(record, digest(s.envelope.policy));
+        if (!record.operation || !record.userOpHash) throw new WalletError("approval_required", "Review the current locally validated operation first");
+      }
+      return { wallet: publicWallet(s.envelope), records };
     });
   }
   async configure(limits: Limits, passphrase: Buffer, acknowledgedRestored: boolean, reviewedDigest: Hex, enabled = true, reviewedConsentParents: readonly string[] = []) {
@@ -1545,28 +1566,60 @@ export class WalletService {
       const journal = await Journal.open(s); await this.reconcile(journal);
       const r = journal.data.records.find(r => r.requestId === id);
       const retry = liveTest && !!r?.approval?.liveTest && (r.status === "signed" || r.status === "submission_unknown");
-      if (!r || (r.status !== "approval_required" && !retry) || !r.operation || !r.userOpHash || digest(r) !== reviewedDigest) throw new WalletError("approval_required", "Review the current locally validated operation first");
-      assertNeedsApproval(r);
+      if (!r || (r.status !== "approval_required" && !retry) || !r.operation || !r.userOpHash) throw new WalletError("approval_required", "Review the current locally validated operation first");
+      const policyDigest = digest(s.envelope.policy);
+      assertApprovalReview(r, policyDigest);
+      if (digest(r) !== reviewedDigest) throw new WalletError("approval_required", "Review the current locally validated operation first");
       if (r.reasons?.includes("exposure_limit")) throw new WalletError("policy_denied", "Change exposure limits interactively or reduce wallet funding first");
       if (liveTest && (r.intent.kind !== "transfer" || r.intent.gasToken !== "native" || r.replacement)) throw new WalletError("policy_denied", "Funded test approval only permits a transfer with native gas and no replacement");
+      const usableUntil = r.deadline ? (r.deadline - MIN_SWAP_REMAINING_SECONDS) * 1000 : Infinity;
+      const clearUnsignedApproval = async () => {
+        if (r.status !== "approval_required" || !r.approval) return;
+        delete r.approval;
+        r.sequence = ++journal.data.sequence;
+        await journal.save();
+      };
+      const refuseExpiredReview = async () => {
+        if (r.intent.kind === "link_agent") throw new WalletError("registry_approval_expired", "The reviewed Portal approval expired or is too close to expiry. Obtain a fresh Portal approval and use a new request ID");
+        await clearUnsignedApproval();
+        throw new WalletError("approval_required", "The reviewed swap deadline passed or is too close. Retry with the same request ID to review a fresh swap");
+      };
+      const refuseChangedAccount = async () => {
+        if (retry) throw new WalletError("operation_pending", "Account state changed. Check the signed request status and reconcile its nonce before retrying");
+        await clearUnsignedApproval();
+        throw new WalletError("approval_required", "Account state changed. Retry with the same request ID to review the current operation");
+      };
+      if (usableUntil <= Date.now()) await refuseExpiredReview();
       const state = await this.chain.state(s.envelope);
+      if (usableUntil <= Math.max(Date.now(), state.timestamp * 1000)) await refuseExpiredReview();
       const unsigned = { ...r.operation, signature: "0x" };
+      if ((r.nonce !== undefined && r.nonce !== state.nonce.toString()) || Boolean(r.operation.factory) === state.deployed) await refuseChangedAccount();
       const validated = validateOperation(this.ctx.config, s.envelope, r.intent, unsigned, { nonce: state.nonce, deployed: state.deployed, hash: r.userOpHash, deadline: r.deadline });
       if (isRegistryIntent(r.intent)) await this.chain.verifyRegistry(s.envelope, r.intent, state);
       if (r.intent.kind === "swap") await this.chain.verifySwap(s.envelope, r.intent, limits, state);
-      if (liveTest) {
-        const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state), used = journal.used();
-        // An exact retry already owns this reservation; do not count it twice.
-        if (ownsNonce(r.status)) for (const [token, amount] of Object.entries(pendingReservation(r))) addSpend(used, token, -BigInt(amount));
-        const violations = policyViolations(limits, { ...this.registryPolicy(r.intent), token: r.intent.token, amount: r.intent.amount, to: r.intent.to, swap: false, slippage: 0, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: r.intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
-        if (violations.length || Object.entries(validated.spend).some(([token, amount]) => BigInt(balances[token] ?? "0") < BigInt(amount))) throw new WalletError("policy_denied", "A funded test must satisfy every policy and balance limit; it cannot approve exceptions");
-        if (state.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", "Reviewed gas fee no longer covers the current base fee");
-      }
       await this.chain.simulate(validated);
+      assertSpendPolicyLive(limits, r);
+      // Simulation can outlast the snapshot used for the initial review checks.
+      const fresh = await this.chain.state(s.envelope);
+      if (fresh.nonce !== state.nonce || fresh.deployed !== state.deployed) await refuseChangedAccount();
+      const balances = await this.spendingBalances(journal, this.balanceTokens(limits), fresh), used = journal.used();
+      // The policy or reviewed deadline may expire while these reads run.
       const approvedAt = Date.now();
       assertSpendPolicyLive(limits, r, approvedAt);
       assertReviewCurrent(r, approvedAt);
-      r.approval = { intentHash: r.intentHash, userOpHash: r.userOpHash, operationDigest: digest(unsigned), policyDigest: digest(s.envelope.policy), expiresAt: Math.min(approvedAt + 300_000, limits.expiresAt ?? Infinity, r.deadline ? (r.deadline - MIN_SWAP_REMAINING_SECONDS) * 1000 : Infinity), ...(liveTest ? { liveTest: { requestId: r.requestId, policyDigest: digest(s.envelope.policy) } } : {}) };
+      if (usableUntil <= Math.max(approvedAt, fresh.timestamp * 1000)) await refuseExpiredReview();
+      // An exact funded-test retry already owns this reservation.
+      if (ownsNonce(r.status)) for (const [token, amount] of Object.entries(pendingReservation(r))) addSpend(used, token, -BigInt(amount));
+      const assessment = assessPolicy(limits, { ...this.registryPolicy(r.intent), token: r.intent.token, tokenOut: r.intent.tokenOut, amount: r.intent.amount, to: r.intent.to, swap: r.intent.kind === "swap", slippage: r.intent.slippageBps, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: r.intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
+      if (liveTest) {
+        if (assessment.reasons.length || Object.entries(validated.spend).some(([token, amount]) => BigInt(balances[token] ?? "0") < BigInt(amount))) throw new WalletError("policy_denied", "A funded test must satisfy every policy and balance limit; it cannot approve exceptions");
+        if (fresh.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", "Reviewed gas fee no longer covers the current base fee");
+      } else if (hasUnreviewedExceptions(r, assessment)) {
+        await clearUnsignedApproval();
+        throw new WalletError("approval_required", "New policy exceptions are required. Retry with the same request ID to review the current operation");
+      }
+      const expiresAt = Math.min(approvedAt + 300_000, limits.expiresAt ?? Infinity, usableUntil);
+      r.approval = { intentHash: r.intentHash, userOpHash: r.userOpHash, operationDigest: digest(unsigned), policyDigest, expiresAt, ...(liveTest ? { liveTest: { requestId: r.requestId, policyDigest } } : {}) };
       r.sequence = ++journal.data.sequence; await journal.save();
     });
   }
@@ -1862,6 +1915,29 @@ export function assertNeedsApproval(r: OperationRecord) {
   if (r.status === "approval_required" && !r.reasons?.length) throw new WalletError("validation_failed", r.lastError === "policy_expired"
     ? `This request was set aside when the wallet policy expired, so it has nothing to approve until a retry reviews it again. Renew the policy with incentiv-mcp setup if it is still expired, then retry with the same request ID${r.intent.kind === "link_agent" ? " while the Portal approval is still valid" : ""}`
     : "This request does not need terminal approval; retry it with the same request ID");
+}
+
+/** Match reason codes and the assets whose daily limit was shown during review. */
+function hasUnreviewedExceptions(record: OperationRecord, assessment: PolicyAssessment) {
+  return assessment.reasons.some(reason => !record.reasons?.includes(reason))
+    || assessment.dailyLimitAssets.some(asset => !record.reviewDailyLimitAssets?.includes(asset));
+}
+
+/** Terminal approval covers only the displayed exceptions. Exposure cannot be approved per operation. */
+function hasUnapprovedViolations(record: OperationRecord, assessment: PolicyAssessment) {
+  return assessment.reasons.length > 0 && (!record.approval || record.approval.liveTest
+    || assessment.reasons.includes("exposure_limit") || hasUnreviewedExceptions(record, assessment));
+}
+
+function lacksDailyLimitScope(record: OperationRecord) {
+  return record.reasons?.includes("daily_limit") && !record.reviewDailyLimitAssets?.length;
+}
+
+function assertApprovalReview(record: OperationRecord, policyDigest: Hex) {
+  assertNeedsApproval(record);
+  if (record.status !== "approval_required") return;
+  if (record.reviewPolicyDigest !== policyDigest) throw new WalletError("approval_required", "This review does not match the current wallet policy. Retry with the same request ID to review it under the current policy");
+  if (lacksDailyLimitScope(record)) throw new WalletError("approval_required", "This review does not identify which assets exceeded their daily limit. Retry with the same request ID to review the current operation");
 }
 
 /** Whether a paid request may be sent again: a GET, or a POST the caller marked with an Idempotency-Key for the seller. */
