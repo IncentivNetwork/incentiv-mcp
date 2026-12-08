@@ -1003,17 +1003,18 @@ export class WalletService {
     tryComplete: () => Promise<object | WalletError | undefined>,
     outcomeNote = "The payment may already have been sent and the seller may have received the request. Check get_agent_operation for this request ID before retrying",
   ): Promise<object> {
-    const start = performance.now();
-    const lockDeadline = start + X402_COMPLETION_RETRY_MS;
-    const credentialDeadline = start + X402_CREDENTIAL_RETRY_MS;
+    const lockDeadline = performance.now() + X402_COMPLETION_RETRY_MS;
+    let credentialDeadline: number | undefined;
     for (;;) {
       const result = await tryComplete();
       if (!(result instanceof WalletError) && result !== undefined) return result;
+      const now = performance.now();
       if (result instanceof WalletError) {
-        if (performance.now() >= credentialDeadline) {
+        credentialDeadline ??= Math.min(lockDeadline, now + X402_CREDENTIAL_RETRY_MS);
+        if (now >= credentialDeadline) {
           throw new WalletError("wallet_locked", `${result.detail} while recording the x402 outcome. ${outcomeNote}`);
         }
-      } else if (performance.now() >= lockDeadline) {
+      } else if (now >= lockDeadline) {
         throw new WalletError("operation_pending", `The wallet stayed busy while recording the x402 outcome. ${outcomeNote}`);
       }
       await delay(100);

@@ -3872,6 +3872,39 @@ test("credential storage failure at paid write or completion preserves its cause
   assert.equal(recovered.content.text, '{"tempC":21}');
   assert.equal((await f2.service.operation(postArgs.request_id)).transaction_hash, `0x${"ab".repeat(32)}`);
 
+  // Lock contention past the 2s credential window followed by a transient credential failure still recovers without resending.
+  const f3 = await x402Fixture(t), original3 = f3.service.http, session3 = f3.store.session.bind(f3.store);
+  const now3 = performance.now.bind(performance);
+  let skew3 = 0, completionStage = 0, postCalls3 = 0;
+  t.mock.method(performance, "now", () => now3() + skew3);
+  t.mock.method(f3.store, "session", async work => {
+    if (completionStage === 1) {
+      completionStage = 2;
+      skew3 += 2_400;
+      throw new WalletLockBusyError("Another wallet operation is in progress. Nothing was changed; retry shortly (reusing a request ID is safe)");
+    }
+    if (completionStage === 2) {
+      completionStage = 0;
+      throw new WalletError("wallet_locked", "OS credential storage is unavailable or locked");
+    }
+    return session3(work);
+  });
+  f3.service.http = async req => {
+    const answer = await original3(req);
+    if (req.headers?.["payment-signature"]) {
+      postCalls3++;
+      completionStage = 1;
+    }
+    return answer;
+  };
+  const postArgs3 = { url: URL_, request_id: randomUUID(), method: "POST", body: "{}", max_amount: "0.05" };
+  const recovered3 = await f3.service.payX402(postArgs3);
+  assert.equal(postCalls3, 1);
+  assert.equal(completionStage, 0);
+  assert.equal(recovered3.status, "submitted");
+  assert.equal(recovered3.content.text, '{"tempC":21}');
+  assert.equal((await f3.service.operation(postArgs3.request_id)).transaction_hash, `0x${"ab".repeat(32)}`);
+
   // Persistent credential storage failure at completion preserves its cause and warns the payment may have been sent.
   const now = performance.now.bind(performance);
   let skew = 0;
