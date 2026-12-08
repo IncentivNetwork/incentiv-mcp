@@ -270,6 +270,21 @@ test("a rejected link request leaves no journal record and oversized signatures 
   await f.store.session(async s => assert.equal((await Journal.open(s)).data.records.length, 0));
 });
 
+test("terminal approval refuses a Portal deadline that expires during simulation", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const f = await registryFixture(t, false), id = randomUUID();
+  const request = { request_id: id, approval: f.approval };
+  assert.equal((await f.service.send("link_agent", request)).status, "approval_required");
+  const [review] = (await f.service.review(id, { forApproval: true })).records;
+  f.chain.simulate = async () => { now = review.deadline * 1000; };
+  await assert.rejects(f.service.approve(id, password, digest(review)),
+    { code: "registry_approval_expired", message: /fresh Portal approval/ });
+  const [current] = (await f.service.review(id)).records;
+  assert.equal(current.approval, undefined);
+  assert.equal(f.submissions.length, 0);
+});
+
 test("bad consent closes an existing link record on retry", async t => {
   const f = await registryFixture(t, false), id = randomUUID(), args = { request_id: id, approval: f.approval };
   assert.equal((await f.service.send("link_agent", args)).status, "approval_required");

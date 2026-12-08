@@ -72,9 +72,12 @@ test("gas options survive explorer errors and bound optional token discovery", a
   const rateLimited = () => new RpcRequestError({ url: "https://rpc.example.test", status: 429, body: {}, error: { code: -32007, message: "request rate exceeded" } });
   let explorerRequests = 0, cancelled = false, pageSize = optional.length, nextPage = true;
   const explorerDeadline = new AbortController(), timeout = AbortSignal.timeout;
-  let explorerAborted = false;
+  let explorerAborted = false, useExplorerDeadline = true;
   t.mock.method(AbortSignal, "timeout", ms => {
-    if (ms === 5_000 && explorerFailure === "timeout") return explorerDeadline.signal;
+    if (ms === 5_000 && explorerFailure === "timeout" && useExplorerDeadline) {
+      useExplorerDeadline = false;
+      return explorerDeadline.signal;
+    }
     return timeout(ms);
   });
   t.mock.method(globalThis, "fetch", async (url, { signal }) => {
@@ -84,8 +87,8 @@ test("gas options survive explorer errors and bound optional token discovery", a
     if (explorerFailure === "timeout") {
       explorerDeadline.abort(new DOMException("Explorer timed out", "TimeoutError"));
       explorerAborted = signal.aborted;
-      signal.throwIfAborted();
-      assert.fail("Explorer did not receive its deadline");
+      // The tool should return its available prices even if fetch ignores cancellation.
+      return new Promise(() => {});
     }
     if (explorerFailure === "oversized") return new Response(new ReadableStream({
       start(controller) {
@@ -142,8 +145,9 @@ test("gas options survive explorer errors and bound optional token discovery", a
       }
     },
   };
+  ctx.deadlineClient = () => ctx.client;
   const client = await connect(t, ctx);
-  const call = async (args = {}) => data(await client.callTool({ name: "get_gas_payment_options", arguments: args }));
+  const call = async (args = {}) => data(await client.callTool({ name: "get_gas_payment_options", arguments: args }, undefined, { timeout: 2_000 }));
   const fallback = await call();
   assert.equal(fallback.discovery_available, false);
   assert.equal(fallback.discovery_truncated, undefined);
@@ -206,6 +210,370 @@ test("gas options survive explorer errors and bound optional token discovery", a
     pageSize = size; nextPage = next;
     assert.equal((await call()).discovery_truncated, truncated, `${size} additional tokens, next page ${next}`);
   }
+});
+
+test("the gas discovery client disables CCIP Read", () => {
+  const ctx = new Ctx(structuredClone(MAINNET));
+  assert.equal(ctx.deadlineClient(new AbortController().signal).ccipRead, false);
+  assert.notEqual(ctx.client.ccipRead, false);
+});
+
+test("the deadline client retries a rate-limited read and stops retrying once its deadline passes", async t => {
+  const ctx = new Ctx(structuredClone(MAINNET));
+  let requests = 0, limited = 1;
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    requests++;
+    if (init.signal?.aborted) throw init.signal.reason;
+    if (limited-- > 0) return new Response("rate limited", { status: 429 });
+    const { id } = JSON.parse(init.body);
+    return Response.json({ jsonrpc: "2.0", id, result: "0x10" });
+  });
+  assert.equal(await ctx.deadlineClient(new AbortController().signal).getBlockNumber(), 16n);
+  assert.equal(requests, 2);
+  // A deadline aborts with a TimeoutError and a cancel can carry its own reason; neither is retried.
+  for (const reason of [new DOMException("deadline", "TimeoutError"), "client cancelled", undefined]) {
+    const expired = new AbortController();
+    expired.abort(reason);
+    requests = 0; limited = 10;
+    await assert.rejects(ctx.deadlineClient(expired.signal).getBlockNumber());
+    assert.equal(requests, 0, String(reason));
+  }
+});
+
+test("the deadline client cancels an already scheduled RPC retry", { timeout: 2_000 }, async t => {
+  const ctx = new Ctx(structuredClone(MAINNET));
+  const deadline = new AbortController();
+  const retryScheduled = Promise.withResolvers();
+  const setTimer = globalThis.setTimeout;
+  const clearTimer = globalThis.clearTimeout;
+  const timerCleared = t.mock.method(globalThis, "clearTimeout", clearTimer);
+  t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+    const timer = setTimer(callback, delay, ...args);
+    if (delay === 30_000) retryScheduled.resolve(timer);
+    return timer;
+  });
+  const fetchRpc = t.mock.method(globalThis, "fetch", async () =>
+    new Response("rate limited", { status: 429, headers: { "Retry-After": "30" } }));
+
+  const rejected = assert.rejects(ctx.deadlineClient(deadline.signal).getBlockNumber(), { name: "AbortError" });
+  const retryTimer = await retryScheduled.promise;
+  t.after(() => clearTimer(retryTimer));
+  deadline.abort(new DOMException("request deadline", "TimeoutError"));
+  assert.ok(timerCleared.mock.calls.some(call => call.arguments[0] === retryTimer), "retry timer was not cleared");
+  await rejected;
+  assert.equal(fetchRpc.mock.callCount(), 1);
+});
+
+test("gas options abort a hanging fee or paymaster read and keep the priced options", { timeout: 2_000 }, async t => {
+  const ctx = new Ctx(structuredClone(MAINNET));
+  const wcent = ctx.config.manifest.contracts.wcent.address;
+  const createClient = ctx.deadlineClient.bind(ctx);
+  const timeout = AbortSignal.timeout;
+  let deadlineMs = 100;
+  t.mock.method(AbortSignal, "timeout", ms => timeout(ms === 45_000 ? deadlineMs : ms));
+  ctx.indexer.sampleAssetAddresses = async () => ({ addresses: [], truncated: false });
+  let hang, requests = 0, aborted = 0;
+  let started = Promise.withResolvers();
+  const replies = [];
+  const cancelled = Promise.withResolvers();
+  t.mock.method(globalThis, "fetch", async (_url, { signal }) => {
+    requests++;
+    started.resolve();
+    // Observe cancellation, but leave the transport pending to prove the tool has its own deadline.
+    signal.addEventListener("abort", () => {
+      aborted++;
+      if (deadlineMs === 45_000) cancelled.resolve();
+    }, { once: true });
+    const reply = Promise.withResolvers();
+    replies.push(reply);
+    return reply.promise;
+  });
+  ctx.deadlineClient = signal => {
+    const rpc = createClient(signal);
+    return {
+      getBlock: async () => {
+        if (hang === "fees") return rpc.getBlock();
+        if (hang === "fatal") {
+          await started.promise;
+          throw new Error("invalid fee response");
+        }
+        return { baseFeePerGas: 1n };
+      },
+      readContract: async call => {
+        switch (call.functionName) {
+          case "usdcToken": return usdc;
+          case "usdcPoolFee": return 3000;
+          case "overheadGas": return 50_000n;
+          case "maxVerificationGas": return 1_000_000n;
+          case "requiredPaymentUsdc": return hang === "fees" ? 50_000n : rpc.readContract(call);
+          case "decimals": return 6;
+          case "symbol":
+          case "name": return call.address === wcent ? "WCENT" : "USDC";
+          case "quoteExactInputSingle": return [1_000_000n];
+          default: assert.fail(call.functionName);
+        }
+      },
+    };
+  };
+  t.after(() => {
+    for (const reply of replies) reply.reject(new Error("test transport closed"));
+  });
+  const client = await connect(t, ctx);
+  for (const [part, options] of [["fees", ["USDC", "WCENT"]], ["paymaster", ["CENT"]]]) {
+    hang = part;
+    const result = data(await client.callTool({ name: "get_gas_payment_options", arguments: {} }));
+    assert.equal(result.native_pricing_available, part !== "fees");
+    assert.equal(result.token_pricing_available, part !== "paymaster");
+    assert.deepEqual(result.options.map(option => option.token), options);
+  }
+  hang = "fatal";
+  started = Promise.withResolvers();
+  const failure = await client.callTool({ name: "get_gas_payment_options", arguments: {} });
+  assert.equal(failure.isError, true);
+  assert.match(failure.content[0].text, /invalid fee response/);
+  assert.equal(requests, 3);
+  assert.equal(aborted, 3);
+
+  deadlineMs = 45_000;
+  hang = "fees";
+  started = Promise.withResolvers();
+  const caller = new AbortController();
+  const pending = client.callTool({ name: "get_gas_payment_options", arguments: {} }, undefined, { signal: caller.signal });
+  await started.promise;
+  caller.abort();
+  await assert.rejects(pending, /abort/i);
+  await cancelled.promise;
+  assert.equal(aborted, 4);
+});
+
+test("stalled token reads leave or release queue slots for explorer tokens", { timeout: 2_000 }, async t => {
+  const ctx = new Ctx(structuredClone(MAINNET));
+  let optional = indivisible;
+  const wcent = ctx.config.manifest.contracts.wcent.address;
+  let deadline, overallSignal, mode;
+  const slowTokens = ["0x0000000000000000000000000000000000000011", "0x0000000000000000000000000000000000000012"];
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => {
+    if (ms === 45_000) {
+      overallSignal = ["all-price", "all-balance", "symbol"].includes(mode)
+        ? AbortSignal.any([deadline.signal, timeout(500)]) : deadline.signal;
+      return overallSignal;
+    }
+    return timeout((["all-price", "all-balance"].includes(mode) && ms === 5_000) || (mode === "symbol" && ms === 1_000) ? 50 : ms);
+  });
+  ctx.indexer.sampleAssetAddresses = async () => ({ addresses: ["all-price", "all-balance"].includes(mode) ? [...slowTokens, optional] : [optional], truncated: false });
+  let stalled, optionalBalance;
+  const stalledPrices = [];
+  const stalledBalances = new Map();
+  let stalledLabel;
+  ctx.deadlineClient = signal => ({
+    getBlock: async () => ({ baseFeePerGas: 1n }),
+    getBalance: async () => 1n,
+    readContract: async ({ address, functionName, args }) => {
+      switch (functionName) {
+        case "usdcToken": return usdc;
+        case "usdcPoolFee": return 3000;
+        case "overheadGas": return 50_000n;
+        case "maxVerificationGas": return 1_000_000n;
+        case "requiredPaymentUsdc": return 50_000n;
+        case "decimals":
+          if ((mode === "price" && address === usdc) || (mode === "all-price" && address !== optional)) {
+            stalledPrices.push(signal);
+            stalled.resolve();
+            return new Promise(() => {});
+          }
+          return 6;
+        case "symbol":
+          if (mode === "symbol" && address === optional) {
+            stalledLabel = signal;
+            stalled.resolve();
+            return new Promise(() => {});
+          }
+          return address === wcent ? "WCENT" : address === usdc ? "USDC" : "OPTIONAL";
+        case "name": return address === wcent ? "WCENT" : address === usdc ? "USDC" : "OPTIONAL";
+        case "allowedPaymentToken": return args[0] === optional || (mode === "all-balance" && slowTokens.includes(args[0]));
+        case "quoteExactOutputSingle": return [1_000_000n];
+        case "quoteExactInputSingle": return [args[0].tokenIn === usdc ? 500_000n : 1_000_000n];
+        case "balanceOf":
+          if (mode === "all-balance" && address !== optional) {
+            stalledBalances.set(address, signal);
+            stalled.resolve();
+            return new Promise(() => {});
+          }
+          if (address === optional) {
+            if (mode === "all-balance") {
+              assert.equal(stalledBalances.size, 4);
+              assert.ok([...stalledBalances.values()].some(slot => slot.aborted));
+              assert.equal(overallSignal.aborted, false);
+            }
+            optionalBalance.resolve();
+          }
+          if (mode === "balance" && address === usdc) {
+            stalled.resolve();
+            return new Promise(() => {});
+          }
+          return 1_000_000n;
+        default: assert.fail(functionName);
+      }
+    },
+  });
+  const client = await connect(t, ctx);
+  for (mode of ["all-price", "price", "balance", "symbol", "all-balance"]) {
+    optional = mode === "symbol" ? "0x0000000000000000000000000000000000000013" : indivisible;
+    deadline = new AbortController();
+    stalled = Promise.withResolvers();
+    optionalBalance = Promise.withResolvers();
+    const response = client.callTool({ name: "get_gas_payment_options", arguments: { address: account } });
+    assert.equal(await Promise.race([stalled.promise.then(() => true), response.then(() => false)]), true, mode);
+    assert.equal(await Promise.race([optionalBalance.promise.then(() => true), response.then(() => false)]), true, mode);
+    await new Promise(resolve => setImmediate(resolve));
+    if (mode === "all-price") {
+      assert.ok(stalledPrices.filter(signal => signal.aborted).length >= 4);
+    }
+    if (mode !== "all-balance") deadline.abort();
+    const result = data(await response);
+    assert.deepEqual(result.options.map(option => option.token),
+      mode === "all-price" ? ["CENT", "OPTIONAL"] : mode === "price" ? ["CENT", "WCENT", "OPTIONAL"]
+      : mode === "all-balance" ? ["CENT", "USDC", "WCENT", "OPTIONAL", "OPTIONAL", "OPTIONAL"]
+        : ["CENT", "USDC", "WCENT", mode === "symbol" ? "?" : "OPTIONAL"]);
+    if (mode === "all-price") {
+      const seeds = Object.values(ctx.config.manifest.canonicalTokens).map(pin => getAddress(pin.address));
+      assert.deepEqual(new Set(result.temporarily_unavailable), new Set([getAddress(usdc), getAddress(wcent), ...seeds, ...slowTokens]));
+    }
+    else assert.deepEqual(result.temporarily_unavailable, mode === "price" ? [usdc] : []);
+    if (mode === "balance") assert.equal(result.options.find(option => option.token === "USDC").balance_available, false);
+    if (mode === "all-balance") {
+      assert.equal(overallSignal.aborted, false);
+      for (const [address, slot] of stalledBalances) {
+        assert.equal(slot.aborted, true);
+        assert.equal(result.options.find(option => option.address === address).balance_available, false);
+      }
+    }
+    const option = result.options.find(option => option.address === optional);
+    assert.equal(option.balance_available, true);
+    if (mode === "symbol") assert.equal(stalledLabel.aborted, true);
+  }
+});
+
+test("gas options keep quotes when labels stall near the overall deadline", { timeout: 3_000 }, async t => {
+  for (const pendingLabel of ["symbol", "name"]) await t.test(pendingLabel, async t => {
+    const ctx = new Ctx(structuredClone(MAINNET));
+    const wcent = ctx.config.manifest.contracts.wcent.address;
+    const timeout = AbortSignal.timeout;
+    t.mock.method(AbortSignal, "timeout", ms => timeout(ms === 45_000 ? 450 : ms));
+    ctx.indexer.sampleAssetAddresses = async () => ({ addresses: [], truncated: false });
+    let labelSignal, quotes = 0;
+    ctx.deadlineClient = signal => ({
+      getBlock: async () => ({ baseFeePerGas: 1n }),
+      readContract: async ({ address, functionName }) => {
+        switch (functionName) {
+          case "usdcToken": return usdc;
+          case "usdcPoolFee": return 3000;
+          case "overheadGas": return 50_000n;
+          case "maxVerificationGas": return 1_000_000n;
+          case "requiredPaymentUsdc":
+            await new Promise(resolve => setTimeout(resolve, 150));
+            return 50_000n;
+          case "decimals": return 6;
+          case "symbol":
+          case "name":
+            if (address === wcent && functionName === pendingLabel) {
+              labelSignal = signal;
+              return new Promise(() => {});
+            }
+            return address === wcent ? "WCENT" : "USDC";
+          case "allowedPaymentToken": return false;
+          case "quoteExactInputSingle": quotes++; return [500_000n];
+          default: assert.fail(functionName);
+        }
+      },
+    });
+    const client = await connect(t, ctx);
+    const result = data(await client.callTool({ name: "get_gas_payment_options", arguments: {} }));
+    assert.equal(quotes, 1);
+    assert.equal(labelSignal?.aborted, true);
+    assert.deepEqual(result.temporarily_unavailable, []);
+    const option = result.options.find(option => option.address === wcent);
+    assert.equal(option.token, pendingLabel === "symbol" ? "?" : "WCENT");
+    assert.match(option.estimated_cost, /^0\.51 /);
+  });
+});
+
+test("a pending gas quote preserves a newer explorer refresh for duplicate tickers", async t => {
+  const { ctx } = context();
+  const first = "0x0000000000000000000000000000000000000011";
+  const second = "0x0000000000000000000000000000000000000012";
+  let now = Date.now(), refreshed = false;
+  t.mock.method(Date, "now", () => now);
+  ctx.indexer.listAssets = async () => ({ items: [
+    { contract: first, symbol: "DUP", name: "First", type: "ERC20", totalHolders: refreshed ? 1 : 1000 },
+    { contract: second, symbol: "DUP", name: "Second", type: "ERC20", totalHolders: refreshed ? 80 : 10 },
+  ] });
+  ctx.indexer.sampleAssetAddresses = async () => ({ addresses: [first], truncated: false });
+  const quoteStarted = Promise.withResolvers(), resumeQuote = Promise.withResolvers();
+  ctx.deadlineClient = () => ({
+    getBlock: async () => ({ baseFeePerGas: 1n }),
+    readContract: async ({ functionName, args }) => {
+      switch (functionName) {
+        case "usdcToken": return usdc;
+        case "usdcPoolFee": return 3000;
+        case "overheadGas": return 50_000n;
+        case "maxVerificationGas": return 1_000_000n;
+        case "requiredPaymentUsdc": return 50_000n;
+        case "decimals": return 6;
+        case "symbol":
+        case "name": return "TOKEN";
+        case "allowedPaymentToken": return args[0] === first;
+        case "quoteExactInputSingle": return [args[0].tokenIn === usdc ? 500_000n : 1_000_000n];
+        case "quoteExactOutputSingle":
+          assert.equal(args[0].tokenIn, first);
+          quoteStarted.resolve();
+          await resumeQuote.promise;
+          return [1_000_000n];
+        default: assert.fail(functionName);
+      }
+    },
+  });
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(url, MAINNET.endpoints.bundlerUrl);
+    assert.equal(JSON.parse(options.body).method, "eth_estimateUserOperationGas");
+    return Response.json({ result: { callGasLimit: "0x100", verificationGasLimit: "0x100", preVerificationGas: "0x100" } });
+  });
+  const client = await connect(t, ctx);
+  assert.equal((await ctx.resolveToken("DUP")).address, first);
+  now += 299_999;
+  const pending = client.callTool({ name: "get_gas_payment_options", arguments: {} }, undefined, { timeout: 2_000 });
+  try {
+    await Promise.race([quoteStarted.promise, pending.then(() => assert.fail("Gas quote did not pause"))]);
+    refreshed = true;
+    now += 2;
+    const tokens = await ctx.knownTokens();
+    assert.deepEqual(tokens.filter(token => token.symbol === "DUP").map(token => token.holders), [1, 80]);
+  } finally {
+    resumeQuote.resolve();
+  }
+  assert.ok(data(await pending).options.some(option => option.address === first));
+  const transfer = data(await client.callTool({ name: "build_transfer", arguments: { account, to: recipient, token: "DUP", amount: "1" } }));
+  const batch = decodeFunctionData({ abi: accountAbi, data: transfer.user_operation.callData });
+  assert.equal(batch.args[0][0], second);
+  assert.deepEqual((await ctx.knownTokens()).filter(token => token.symbol === "DUP").map(token => token.holders), [1, 80]);
+});
+
+test("aborting explorer sampling cancels a stalled response body", async t => {
+  const indexer = new IndexerClient("https://explorer.example.test/api/v2");
+  const caller = new AbortController();
+  const reading = Promise.withResolvers();
+  let bodyCancelled = false;
+  t.mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
+    pull() { reading.resolve(); },
+    cancel() { bodyCancelled = true; },
+  }, { highWaterMark: 0 })));
+
+  const sample = indexer.sampleAssetAddresses(10, caller.signal);
+  await reading.promise;
+  caller.abort();
+  await assert.rejects(sample, { name: "AbortError" });
+  assert.equal(bodyCancelled, true);
 });
 
 test("explorer token sampling reports a cut page or a following page as truncated", async t => {
