@@ -238,10 +238,12 @@ export class WalletService {
       // last written, which also drops search progress past the settlement, and the next reconciliation records it again.
       let journaled = structuredClone(r);
       const record = async (settle: () => Promise<void>) => {
+        const sequence = journal.data.sequence;
         try { await settle(); } catch (error) {
           // A write that failed after replacing the journal left it holding the settlement.
           if (isCommittedWriteError(error)) { if (error instanceof WalletError) throw error; return; }
           restoreRecord(r, journaled);
+          journal.data.sequence = sequence;
           // Only a failed write is absorbed. Any other error reaches the handling below with the record as journaled,
           // so a submitted request can become submission_unknown, as after a failed lookup.
           if (!writeFailure(error)) throw error;

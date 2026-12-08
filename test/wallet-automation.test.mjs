@@ -852,6 +852,33 @@ test("a failed settlement write defers x402 compaction until the journal can be 
   assert.deepEqual(await probes(), []);
 });
 
+test("the archive reports the size of the last committed journal after a settlement write error", async t => {
+  const { f, control } = await failingWrites(t), id = randomUUID();
+  const opened = () => f.store.session(async s => {
+    const journal = await Journal.open(s);
+    return { bytes: journal.bytes, sequence: journal.data.sequence };
+  });
+  assert.equal((await f.service.send("transfer", args(id))).status, "submitted");
+  const before = await opened();
+  f.setReceipt({ transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n });
+  control.failing = status => status === "confirmed";
+
+  const archive = () => f.service.x402Archive(Date.now());
+  assert.equal((await archive()).journal_bytes, before.bytes);
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    await f.service.reconcile(journal);
+    assert.equal(journal.data.sequence, before.sequence);
+  });
+
+  control.point = "renamed";
+  const committed = await archive(), after = await opened();
+  assert.equal(committed.journal_bytes, after.bytes);
+  assert.ok(after.bytes > before.bytes);
+  assert.equal(after.sequence, before.sequence + 1);
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+});
+
 test("failed settlement retries discard their temporary journal files", async t => {
   const { f, control } = await failingWrites(t), id = randomUUID();
   await f.service.send("transfer", args(id));
