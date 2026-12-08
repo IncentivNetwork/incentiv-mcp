@@ -49,7 +49,8 @@ export class IndexerClient {
       url.searchParams.set(k, v === null ? "" : String(v));
     }
     const timeout = AbortSignal.timeout(30_000);
-    const res = await fetch(url, { redirect: "error", headers: { accept: "application/json" }, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const res = await fetch(url, { redirect: "error", headers: { accept: "application/json" }, signal: requestSignal });
     if (!res.ok) {
       if (maxBytes !== undefined) {
         void res.body?.cancel().catch(() => {});
@@ -62,18 +63,23 @@ export class IndexerClient {
     if (!reader) throw new Error("Explorer response has no body");
     const chunks: Uint8Array[] = [];
     let bytes = 0;
+    const cancelBody = () => { void reader.cancel().catch(() => {}); };
+    requestSignal.addEventListener("abort", cancelBody, { once: true });
     try {
+      requestSignal.throwIfAborted();
       for (;;) {
         const { done, value } = await reader.read();
+        requestSignal.throwIfAborted();
         if (done) break;
         bytes += value.byteLength;
         if (bytes > maxBytes) throw new Error("Explorer response exceeds the byte limit");
         chunks.push(value);
       }
     } catch (error) {
-      void reader.cancel().catch(() => {});
+      cancelBody();
       throw error;
     } finally {
+      requestSignal.removeEventListener("abort", cancelBody);
       reader.releaseLock();
     }
     return JSON.parse(Buffer.concat(chunks, bytes).toString("utf8")) as Rec;

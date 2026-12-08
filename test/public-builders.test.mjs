@@ -430,6 +430,23 @@ test("stalled token reads leave or release queue slots for explorer tokens", { t
   }
 });
 
+test("aborting explorer sampling cancels a stalled response body", async t => {
+  const indexer = new IndexerClient("https://explorer.example.test/api/v2");
+  const caller = new AbortController();
+  const reading = Promise.withResolvers();
+  let bodyCancelled = false;
+  t.mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
+    pull() { reading.resolve(); },
+    cancel() { bodyCancelled = true; },
+  }, { highWaterMark: 0 })));
+
+  const sample = indexer.sampleAssetAddresses(10, caller.signal);
+  await reading.promise;
+  caller.abort();
+  await assert.rejects(sample, { name: "AbortError" });
+  assert.equal(bodyCancelled, true);
+});
+
 test("explorer token sampling reports a cut page or a following page as truncated", async t => {
   const page = {}, tokens = ["0x00000000000000000000000000000000000000a1", "0x00000000000000000000000000000000000000a2", "0x00000000000000000000000000000000000000a3"];
   t.mock.method(globalThis, "fetch", async () => Response.json(page));
