@@ -1241,6 +1241,12 @@ export class WalletService {
       const usableUntil = r.deadline ? (r.deadline - MIN_SWAP_REMAINING_SECONDS) * 1000 : Infinity;
       if (usableUntil <= Math.max(approvedAt, fresh.timestamp * 1000)) {
         if (r.intent.kind === "link_agent") throw new WalletError("registry_approval_expired", "The reviewed Portal approval expired or is too close to expiry. Obtain a fresh Portal approval and use a new request ID");
+        if (r.approval) {
+          // An earlier approval would otherwise make send expire or reuse this unsigned swap.
+          delete r.approval;
+          r.sequence = ++journal.data.sequence;
+          await journal.save();
+        }
         throw new WalletError("approval_required", "The reviewed swap deadline passed or is too close. Retry with the same request ID to review a fresh swap");
       }
       const expiresAt = Math.min(approvedAt + 300_000, limits.expiresAt ?? Infinity, usableUntil);

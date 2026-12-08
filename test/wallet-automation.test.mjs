@@ -328,6 +328,46 @@ test("in-policy swaps sign automatically and recheck the route before signing an
   });
 });
 
+test("a swap that expires during re-approval can be reviewed again under the same request ID", async t => {
+  const f = await fixture(t), id = randomUUID(), ctx = new Ctx(MAINNET);
+  const input = { address: "native", decimals: 18, symbol: "CENT" };
+  const output = { address: MAINNET.manifest.canonicalTokens.USDC.address.toLowerCase(), decimals: 18, symbol: "USDC" };
+  f.chain.token = async ref => ref === "USDC" || ref === output.address ? output : input;
+  f.chain.verifySwap = async () => {};
+  f.chain.build = async (wallet, intent, state, deadline) => {
+    const built = unsigned(wallet, { to: recipient, amount: intent.amount }, state);
+    const calls = buildSwapCalls(ctx, input, output, planRoute(ctx, input, output), BigInt(intent.amount), BigInt(intent.minimumOut), wallet.account, true, BigInt(deadline));
+    built.op.callData = encodeExecuteBatch(calls);
+    built.userOpHash = computeUserOpHash(built.op, MAINNET.identity.entryPoint.address, MAINNET.identity.chainId);
+    return built;
+  };
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const request = { request_id: id, token_in: "CENT", token_out: "USDC", amount_in: "0.000000000000001", minimum_out: "0.000000000000000995" };
+  assert.equal((await f.service.send("swap", request)).status, "approval_required");
+  const [review] = (await f.service.review(id, { forApproval: true })).records;
+  await f.service.approve(id, password, digest(review));
+  const [approved] = (await f.service.review(id, { forApproval: true })).records;
+  assert.ok(now < approved.approval.expiresAt);
+
+  const simulate = f.chain.simulate;
+  f.chain.simulate = async () => { now = approved.deadline * 1000; };
+  await assert.rejects(f.service.approve(id, password, digest(approved)),
+    { code: "approval_required", message: /reviewed swap deadline.*same request ID/ });
+  f.chain.simulate = simulate;
+  const [stale] = (await f.service.review(id)).records;
+  assert.equal(stale.approval, undefined);
+  assert.equal(stale.status, "approval_required");
+
+  assert.equal((await f.service.send("swap", request)).status, "approval_required");
+  const [refreshed] = (await f.service.review(id, { forApproval: true })).records;
+  assert.equal(refreshed.requestId, id);
+  assert.equal(refreshed.intentHash, approved.intentHash);
+  assert.notEqual(refreshed.userOpHash, approved.userOpHash);
+  assert.ok(refreshed.deadline > approved.deadline);
+  assert.equal(f.submissions.length, 0);
+});
+
 test("swap preflight verifies fresh blocks, contract pins, pool identity and zero allowance", async () => {
   const config = structuredClone(MAINNET), code = "0x6001";
   for (const pin of [...Object.values(config.manifest.contracts), ...Object.values(config.manifest.canonicalTokens)]) pin.codeHash = keccak256(code);

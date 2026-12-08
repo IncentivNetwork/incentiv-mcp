@@ -156,6 +156,41 @@ test("a new daily limit violation under the same policy needs review before sign
   assert.equal(signatures, 1);
 });
 
+test("the resend relay check refuses a daily-limit exception outside the signed approval", async t => {
+  const f = await fixture(t), id = randomUUID();
+  const transfer = { ...args(id), amount: "0.00000000000002" };
+  assert.deepEqual((await f.service.send("transfer", transfer)).reasons, ["per_transaction_limit"]);
+  const [review] = (await f.service.review(id, { forApproval: true })).records;
+  await f.service.approve(id, password, digest(review));
+
+  const relay = f.chain.relay;
+  f.chain.relay = async (...params) => { await relay(...params); throw new Error("lost response"); };
+  assert.equal((await f.service.send("transfer", transfer)).status, "submission_unknown");
+  const [signed] = (await f.service.review(id)).records;
+
+  let spent = false;
+  const used = Journal.prototype.used;
+  t.mock.method(Journal.prototype, "used", function (...params) {
+    const amounts = used.apply(this, params);
+    if (spent) amounts.native = (BigInt(amounts.native ?? "0") + BigInt(limits.tokens.native.daily)).toString();
+    return amounts;
+  });
+  // Other spending appears after the resend's preflight and before the relay's final check.
+  f.chain.relay = async (...params) => { spent = true; return relay(...params); };
+  await assert.rejects(f.service.send("transfer", transfer), { code: "policy_denied", message: /reservation preserved/ });
+  const [refused] = (await f.service.review(id)).records;
+  assert.equal(refused.status, "submission_unknown");
+  assert.equal(refused.attempts, signed.attempts);
+  assert.deepEqual(refused.reservation, signed.reservation);
+  assert.deepEqual(refused.approval, signed.approval);
+  assert.equal(f.submissions.length, 1);
+
+  spent = false;
+  f.chain.relay = relay;
+  assert.equal((await f.service.send("transfer", transfer)).status, "submitted");
+  assert.deepEqual(f.submissions[1], f.submissions[0]);
+});
+
 test("disable prevents new signatures and exact rebroadcast while allowing read-only reconciliation", async t => {
   const f = await fixture(t), id = randomUUID();
   await f.service.send("transfer", args(id)); await f.store.disable();
