@@ -236,7 +236,7 @@ export class WalletService {
       if (r.status === "submitting") await journal.transition(r, "submission_unknown");
       // A settlement is reported only once the journal holds it. If its write fails, the record returns to the copy
       // last written, which also drops search progress past the settlement, and the next reconciliation records it again.
-      let journaled = structuredClone(r);
+      const journaled = structuredClone(r);
       const record = async (settle: () => Promise<void>) => {
         const sequence = journal.data.sequence;
         try { await settle(); } catch (error) {
@@ -260,8 +260,7 @@ export class WalletService {
           return undefined;
         });
         const receipt = await findReceipt(r);
-        // Search progress is kept, so a payment settled long ago is reached over several reconciliations.
-        if (!receipt && searchProgress(r) !== searched) { r.sequence = ++journal.data.sequence; await journal.save(); journaled = structuredClone(r); }
+        let progressChanged = searchProgress(r) !== searched;
         let settled = false;
         // Each signed replacement is looked up, including a token-paid one a native replacement was reviewed over.
         for (const candidate of receipt ? [] : signedReplacements(r)) {
@@ -272,7 +271,7 @@ export class WalletService {
             for (const key of ["searchedBlock", "discoveredBlock", "retryLogs"] as const) {
               if (lookup[key] === undefined) delete candidate[key]; else Object.assign(candidate, { [key]: lookup[key] });
             }
-            r.sequence = ++journal.data.sequence; await journal.save(); journaled = structuredClone(r);
+            progressChanged = true;
           }
           if (!replaced) continue;
           await record(async () => {
@@ -290,6 +289,11 @@ export class WalletService {
         }
         if (settled) continue;
         if (!receipt && r.intent.kind !== "x402_payment" && await this.reconcileExternalNonce(journal, r, state, record)) continue;
+        // Save progress only after checking all candidates. If one settles, its write also keeps the progress.
+        if (!receipt && (progressChanged || digest(r.externalSearch ?? {}) !== digest(journaled.externalSearch ?? {}))) {
+          r.sequence = ++journal.data.sequence;
+          await journal.save();
+        }
         if (lookupFailure) throw lookupFailure.error;
         // For an x402 payment, submitted means the seller reported its settlement; keep that until the receipt shows.
         const settledBySeller = r.intent.kind === "x402_payment" && r.status === "submitted";
@@ -328,12 +332,8 @@ export class WalletService {
   private async reconcileExternalNonce(journal: Journal, r: OperationRecord, state: () => Promise<ChainState>, record: (settle: () => Promise<void>) => Promise<void>): Promise<boolean> {
     const current = await state().catch(() => undefined);
     if (!current || current.nonce <= BigInt(r.nonce!)) return false;
-    const progress = digest(r.externalSearch ?? {});
     const receipt = await this.chain.externalReceipt(r).catch(() => undefined);
-    if (!receipt?.externalUserOpHash || receipt.blockNumber === undefined || !receipt.blockHash) {
-      if (digest(r.externalSearch ?? {}) !== progress) { r.sequence = ++journal.data.sequence; await journal.save(); }
-      return false;
-    }
+    if (!receipt?.externalUserOpHash || receipt.blockNumber === undefined || !receipt.blockHash) return false;
     const blockHash = receipt.blockHash.toLowerCase() as Hex;
     // Without the write the request stays as the journal holds it, so a lookup by the other hash finds nothing yet.
     await record(async () => {

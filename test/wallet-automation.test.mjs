@@ -852,6 +852,32 @@ test("a failed settlement write defers x402 compaction until the journal can be 
   assert.deepEqual(await probes(), []);
 });
 
+test("receipt search records a settled replacement without an interim progress write", async t => {
+  const { f, control } = await failingWrites(t), id = randomUUID(), state = f.chain.state;
+  const transactionHash = `0x${"22".repeat(32)}`;
+  let nonce = 0n;
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  assert.equal((await f.service.send("transfer", args(id))).status, "submitted");
+  const [review] = (await f.service.reviewReplacement(id)).records;
+  assert.equal((await f.service.replace(id, password, digest(review))).status, "superseding");
+  const replacementHash = review.replacement.userOpHash;
+  nonce = 1n;
+  f.chain.receipt = async record => {
+    if (record.userOpHash === replacementHash) return { transactionHash, success: true, actualGasCost: 100n };
+    record.searchedBlock = "10";
+  };
+  // An attempted progress write would fail before reconciliation got to the replacement's receipt.
+  control.failing = status => status === "superseding";
+
+  const result = await f.service.operation(id);
+  assert.equal(result.status, "superseded");
+  assert.equal(result.transaction_hash, transactionHash);
+  assert.equal(result.settled_replacement_user_op_hash, replacementHash);
+  assert.equal(control.failures, 0);
+  const [record] = (await f.service.review(id)).records;
+  assert.equal(record.searchedBlock, "10");
+});
+
 test("the archive reports the size of the last committed journal after a settlement write error", async t => {
   const { f, control } = await failingWrites(t), id = randomUUID();
   const opened = () => f.store.session(async s => {
