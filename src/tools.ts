@@ -1375,16 +1375,18 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         } catch (error) {
           const rpc = error instanceof BaseError ? error.walk(cause => cause instanceof RpcRequestError) : undefined;
           const reason = rpc instanceof RpcRequestError ? rpc.details : "";
-          // Nodes reuse error codes for transaction refusals and provider failures. Only an explicit refusal
-          // says this node turned down the transaction.
-          const rejected = TXPOOL_REJECTIONS.test(reason);
-          // The node already holds this exact transaction, so its locally derived hash is the one to follow.
-          if (!signal.aborted && expected && /\balready known\b/i.test(reason)) hash = expected;
-          else {
-            if (reason) rpcError = publicErrorMessage(reason);
-            if (signal.aborted || /\balready known\b/i.test(reason) || !rejected) return;
+          if (reason) rpcError = publicErrorMessage(reason);
+          if (signal.aborted) return;
+          // A gateway timeout, rate limit, or server failure cannot establish what the node did with the send.
+          const status = rpc instanceof RpcRequestError ? rpc.status : undefined;
+          if (status === 408 || status === 429 || (status !== undefined && status >= 500)) return;
+          // Only an explicit node refusal establishes rejection. "Already known" follows the signed hash.
+          if (/\balready known\b/i.test(reason)) {
+            if (!expected) return;
+            hash = expected;
+          } else if (TXPOOL_REJECTIONS.test(reason)) {
             throw new Error(`Broadcast rejected: ${describeEstimationError(new Error(reason))}`);
-          }
+          } else return;
         }
         if (args.wait === false || signal.aborted) return;
         // A node can drop the original before the first receipt poll. Identify its nonce slot from the signed bytes.

@@ -613,6 +613,9 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
 
   for (const [transaction, expected, reply, rpcError] of [
     [raw, keccak256(raw), new Response("Unavailable", { status: 503 })],
+    [raw, keccak256(raw), Response.json({ error: { code: -32000, message: "insufficient funds" } }, { status: 503 }), "insufficient funds"],
+    [raw, keccak256(raw), Response.json({ error: { code: -32000, message: "already known" } }, { status: 429 }), "already known"],
+    [raw, keccak256(raw), Response.json({ error: { code: -32000, message: "nonce too high" } }, { status: 408 }), "nonce too high"],
     [raw, keccak256(raw), Response.json({ error: { code: -32602, message: "nonce too low" } }), "nonce too low"],
     [raw, keccak256(raw), Response.json({ error: { code: -32003, message: "upstream submission failed at https://rpc.example.com/private?token=secret" } }), "upstream submission failed at https://rpc.example.com"],
     [raw, keccak256(raw), Response.json({ result: hash("33") })],
