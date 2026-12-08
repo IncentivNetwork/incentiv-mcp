@@ -16,10 +16,11 @@ import {
   recoverTransactionAddress,
   TransactionReceiptNotFoundError,
   type Address,
+  type BlockTag,
   type Hex,
   type TransactionReceipt,
 } from "viem";
-import { waitForTransactionReceipt } from "viem/actions";
+import { getTransaction, waitForTransactionReceipt, type GetTransactionParameters } from "viem/actions";
 import type { Ctx, TokenInfo } from "./context.js";
 import { NATIVE } from "./context.js";
 import { isTransportFailure } from "./agent-registry.js";
@@ -1393,7 +1394,24 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         }
         if (args.wait === false || signal.aborted) return;
         const sent = hash;
+        // A node can drop the original before the first receipt poll. Identify its nonce slot from the signed bytes.
+        const sender = signed && Number.isSafeInteger(signed.nonce)
+          ? await recoverTransactionAddress({ serializedTransaction: signed.envelope }).catch(() => undefined)
+          : undefined;
+        const replacement = sender && signed?.nonce !== undefined ? { from: sender, nonce: signed.nonce } : undefined;
+        const inSlot = (transaction: { from?: unknown; nonce?: unknown }) => !replacement || (typeof transaction.from === "string"
+          && transaction.from.toLowerCase() === replacement.from.toLowerCase()
+          && transaction.nonce === replacement.nonce);
+        /** Another transaction viem found in the nonce slot. viem drops it while its receipt is not indexed. */
+        let slotHolder: Hex | undefined;
         const client = broadcastRpcClient(url, signal).extend(rpc => ({
+          async getTransaction<blockTag extends BlockTag = "latest">(parameters: GetTransactionParameters<blockTag>) {
+            const transaction = await getTransaction(rpc, parameters);
+            if ("sender" in parameters && replacement && inSlot(transaction)) {
+              slotHolder = transaction.hash.toLowerCase() === sent.toLowerCase() ? undefined : transaction.hash;
+            }
+            return transaction;
+          },
           async getTransactionReceipt({ hash }: { hash: Hex }) {
             const receipt = await rpc.request({ method: "eth_getTransactionReceipt", params: [hash] }, { dedupe: true });
             if (receipt === null) throw new TransactionReceiptNotFoundError({ hash });
@@ -1403,20 +1421,13 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
             return formatTransactionReceipt(receipt);
           },
         }));
-        // A node can drop the original before the first receipt poll. Identify its nonce slot from the signed bytes.
-        const sender = signed && Number.isSafeInteger(signed.nonce)
-          ? await recoverTransactionAddress({ serializedTransaction: signed.envelope }).catch(() => undefined)
-          : undefined;
-        const replacement = sender && signed?.nonce !== undefined ? { from: sender, nonce: signed.nonce } : undefined;
         const waitForReplacement = async () => {
           while (!signal.aborted) {
             let replacedBy: Hex | undefined;
             const found = await waitForTransactionReceipt(client, {
               hash: sent, signal, timeout: 0, replacement,
               onReplaced: ({ transaction }) => {
-                if (!replacement || (typeof transaction.from === "string"
-                  && transaction.from.toLowerCase() === replacement.from.toLowerCase()
-                  && transaction.nonce === replacement.nonce)) replacedBy = transaction.hash;
+                if (inSlot(transaction)) replacedBy = transaction.hash;
               },
             }).catch(() => undefined);
             const settled = found && settle(found, sent, replacedBy);
@@ -1424,18 +1435,23 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
             await sleep(RECEIPT_RETRY_MS, undefined, { signal }).catch(() => undefined);
           }
         };
-        const pollOriginalReceipt = async () => {
+        const pollReceipts = async () => {
           // viem reads immediately, then waits for new block heights. Retry by time even if heights stall.
           while (!signal.aborted) {
             await sleep(RECEIPT_RETRY_MS, undefined, { signal }).catch(() => undefined);
             if (signal.aborted) return;
             const found = await client.getTransactionReceipt({ hash: sent }).catch(() => undefined);
-            const settled = found && settle(found, sent);
+            let settled = found && settle(found, sent);
+            const holder = slotHolder;
+            if (!settled && holder && !signal.aborted) {
+              const mined = await client.getTransactionReceipt({ hash: holder }).catch(() => undefined);
+              settled = mined && settle(mined, sent, holder);
+            }
             if (settled) return settled;
           }
         };
         // The broadcast deadline aborts the other wait when either finds a valid receipt.
-        return Promise.race([waitForReplacement(), pollOriginalReceipt()]);
+        return Promise.race([waitForReplacement(), pollReceipts()]);
       }, BROADCAST_TIMEOUT_MS, requestSignal);
       if (!hash) {
         if (!attempted) return { ...ok(requestSignal?.aborted ? "Broadcast was cancelled before submission started." : "The broadcast deadline expired before submission started."), isError: true };
