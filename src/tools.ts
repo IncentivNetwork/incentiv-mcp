@@ -7,16 +7,19 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   createPublicClient,
   encodeFunctionData,
+  formatTransactionReceipt,
   formatUnits,
   http,
   isAddress,
   getAddress,
   parseUnits,
   recoverTransactionAddress,
+  TransactionReceiptNotFoundError,
   type Address,
   type Hex,
   type TransactionReceipt,
 } from "viem";
+import { waitForTransactionReceipt } from "viem/actions";
 import type { Ctx, TokenInfo } from "./context.js";
 import { NATIVE } from "./context.js";
 import { isTransportFailure } from "./agent-registry.js";
@@ -1390,7 +1393,16 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           } else return;
         }
         if (args.wait === false || signal.aborted) return;
-        const client = broadcastRpcClient(url, signal);
+        const client = broadcastRpcClient(url, signal).extend(rpc => ({
+          async getTransactionReceipt({ hash }: { hash: Hex }) {
+            const receipt = await rpc.request({ method: "eth_getTransactionReceipt", params: [hash] }, { dedupe: true });
+            if (receipt === null) throw new TransactionReceiptNotFoundError({ hash });
+            // viem coerces status and blockNumber when formatting both original and replacement receipts.
+            if (typeof receipt.blockNumber !== "string" || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(receipt.blockNumber)
+              || (receipt.status !== "0x0" && receipt.status !== "0x1")) throw new Error("Invalid transaction receipt fields");
+            return formatTransactionReceipt(receipt);
+          },
+        }));
         // A node can drop the original before the first receipt poll. Identify its nonce slot from the signed bytes.
         const sender = signed && Number.isSafeInteger(signed.nonce)
           ? await recoverTransactionAddress({ serializedTransaction: signed.envelope }).catch(() => undefined)
@@ -1399,7 +1411,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         // This client does not retry, and one failed read ends viem's wait, so the wait starts again until the deadline.
         while (!signal.aborted) {
           replacedBy = undefined;
-          const found = await client.waitForTransactionReceipt({
+          const found = await waitForTransactionReceipt(client, {
             hash: hash!, signal, timeout: 0, replacement,
             onReplaced: ({ transaction }) => {
               if (!replacement || (typeof transaction.from === "string"

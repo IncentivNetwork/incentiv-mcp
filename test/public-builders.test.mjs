@@ -714,6 +714,7 @@ test("broadcast_transaction distinguishes a mined replacement from an unrelated 
   const original = hash("11"), replacement = hash("22");
   const receipt = { transactionHash: replacement, blockNumber: "0xa", blockHash: hash("33"), status: "0x1", logs: [] };
   const transaction = { hash: original, nonce: "0x0", from: account, to: recipient, value: "0x1", input: "0x", blockNumber: null };
+  let replacementReceipt = receipt;
   let immediateReceipt, receiptReads = 0, deadlineMs = 100;
   // An incomplete or unrelated receipt is waited past until the deadline, so keep the deadline short.
   const setTimeout = globalThis.setTimeout;
@@ -723,7 +724,7 @@ test("broadcast_transaction distinguishes a mined replacement from an unrelated 
     if (method === "eth_getTransactionReceipt") receiptReads++;
     switch (method) {
       case "eth_sendRawTransaction": return Response.json({ jsonrpc: "2.0", id, result: original });
-      case "eth_getTransactionReceipt": return Response.json({ result: immediateReceipt ?? (params[0] === replacement ? receipt : null) });
+      case "eth_getTransactionReceipt": return Response.json({ result: immediateReceipt ?? (params[0] === replacement ? replacementReceipt : null) });
       case "eth_blockNumber": return Response.json({ result: "0xa" });
       case "eth_getTransactionByHash": return Response.json({ result: transaction });
       case "eth_getBlockByNumber": return Response.json({
@@ -744,7 +745,11 @@ test("broadcast_transaction distinguishes a mined replacement from an unrelated 
     receipt,
     { ...receipt, transactionHash: original, status: undefined },
     { ...receipt, transactionHash: original, status: "0x2" },
+    { ...receipt, transactionHash: original, status: ["0x1"] },
+    { ...receipt, transactionHash: original, status: ["0x0"] },
     { ...receipt, transactionHash: original, blockNumber: null },
+    { ...receipt, transactionHash: original, blockNumber: true },
+    { ...receipt, transactionHash: original, blockNumber: "0x0a" },
     { ...receipt, transactionHash: original, blockHash: null },
     { ...receipt, transactionHash: original, blockHash: [receipt.blockHash] },
   ]) {
@@ -757,6 +762,14 @@ test("broadcast_transaction distinguishes a mined replacement from an unrelated 
     assert.match(pending.status, /confirmation pending/);
     assert.equal(pending.transaction_hash, original);
     assert.equal(pending.block_number, undefined);
+    assert.equal(pending.replacement_transaction_hash, undefined);
+  }
+  immediateReceipt = undefined;
+  for (const fields of [{ status: ["0x1"] }, { blockNumber: true }]) {
+    replacementReceipt = { ...receipt, ...fields };
+    const pending = await call();
+    assert.match(pending.status, /confirmation pending/);
+    assert.equal(pending.transaction_hash, original);
     assert.equal(pending.replacement_transaction_hash, undefined);
   }
   immediateReceipt = { ...receipt, transactionHash: original, status: "0x0" };
