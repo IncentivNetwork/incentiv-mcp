@@ -161,15 +161,21 @@ export async function readJson(path: string, permissionsChecked = false): Promis
 /** Windows file scanners can temporarily block a rename by opening a path without delete sharing. */
 export async function renameWalletPath(source: string, destination: string, beforeRetry?: () => Promise<void>): Promise<void> {
   const initialBackoff = 20;
+  let renameError: unknown;
   for (let backoff = initialBackoff; ; backoff *= 2) {
+    let renaming = false;
     try {
       // The ownership check reads the lock file, which a scanner can hold too, so its sharing errors are retried like the rename's.
       if (backoff > initialBackoff) await beforeRetry?.();
+      renaming = true;
       await rename(source, destination);
       return;
     } catch (error) {
+      if (renaming) renameError = error;
       const code = (error as NodeJS.ErrnoException).code;
-      if (process.platform !== "win32" || backoff > 320 || (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) throw error;
+      if (process.platform !== "win32" || (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) throw error;
+      // Once the budget is spent, report the rename's own failure rather than a sharing error from the last ownership check.
+      if (backoff > 320) throw renameError ?? error;
       await delay(backoff);
     }
   }

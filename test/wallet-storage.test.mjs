@@ -296,6 +296,18 @@ test("wallet commits retry Windows rename sharing errors with a bounded backoff"
     assert.equal(attempts.get(path), 1);
     assert.equal(await readFile(path, "utf8"), "original");
 
+    // A sharing error from the last ownership check does not hide the rename's own failure.
+    attempts.delete(path);
+    checks = 0;
+    await assert.rejects(replacePrivate(path, "replacement", {
+      beforeRetry: async () => {
+        if (++checks === 5) throw Object.assign(new Error("Sharing error checking the lock"), { code: "EBUSY" });
+      },
+    }), { code: "EPERM", message: "Injected rename error" });
+    assert.equal(checks, windows ? 5 : 0);
+    assert.equal(attempts.get(path), windows ? 5 : 1);
+    assert.equal(await readFile(path, "utf8"), "original");
+
     persistentError = undefined;
     attempts.delete(path);
     checks = 0;
