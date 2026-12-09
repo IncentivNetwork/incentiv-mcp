@@ -608,9 +608,11 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
   ])]);
   const replyFor = (fields, init) => id => Response.json({ jsonrpc: "2.0", id, ...fields }, init);
   let answer;
+  let sends = 0;
   t.mock.method(globalThis, "fetch", async (_url, { body }) => {
     const { method, id } = JSON.parse(body);
     assert.equal(method, "eth_sendRawTransaction");
+    sends++;
     return answer(id);
   });
 
@@ -628,6 +630,8 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
     [raw, keccak256(raw), replyFor({ jsonrpc: "1.0", error: { code: -32000, message: "already known" } })],
     [raw, keccak256(raw), replyFor({ jsonrpc: undefined, result: keccak256(raw) })],
     [raw, keccak256(raw), replyFor({ error: { code: -32000, message: "insufficient funds" }, result: keccak256(raw) })],
+    // JSON-RPC 2.0 forbids a reply with both members, even when the error is null.
+    [raw, keccak256(raw), replyFor({ error: null, result: keccak256(raw) })],
     [raw, keccak256(raw), replyFor({ error: { code: "-32000", message: "insufficient funds" } })],
     [raw, keccak256(raw), replyFor({ result: keccak256(raw) }, { status: 400 })],
     [raw, keccak256(raw), replyFor({ result: keccak256(raw), extra: "a".repeat(70_000) })],
@@ -637,7 +641,10 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
     [versionedWrapper, blobHash, () => new Response("Unavailable", { status: 503 })],
   ]) {
     answer = reply;
+    sends = 0;
     const response = await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: transaction } });
+    // An unacknowledged send may have reached the node, so it is never repeated.
+    assert.equal(sends, 1);
     assert.equal(response.isError, true);
     const result = JSON.parse(response.content[0].text);
     assert.match(result.status, /submission unknown/);
