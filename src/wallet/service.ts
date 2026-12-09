@@ -455,6 +455,16 @@ export class WalletService {
     }
   }
 
+  private async recheckAccount(
+    s: WalletSession, snapshot: ChainState, refuseChangedAccount: () => Promise<never>,
+  ): Promise<ChainState> {
+    const current = await this.chain.state(s.envelope);
+    assertSnapshotNotBehind(current, snapshot);
+    if (current.nonce !== snapshot.nonce || current.deployed !== snapshot.deployed) await refuseChangedAccount();
+    if (current.block > snapshot.block) await this.chain.assertCanonicalSnapshot(snapshot).catch(rethrowSnapshotError);
+    return current;
+  }
+
   async send(kind: Intent["kind"], args: Record<string, unknown>, prepareOnly = false) {
     if (kind === "revoke_agent_consent") throw new WalletError("policy_denied", "Use wallet agent-consent revoke in your local terminal");
     const requestId = z.string().uuid().parse(args.request_id).toLowerCase();
@@ -602,6 +612,8 @@ export class WalletService {
         const freshBalances = await this.spendingBalances(journal, this.balanceTokens(limits), fresh);
         const reopened = earliestMainNonce(journal);
         if (reopened) throw mainNoncePending(reopened, "retry this request");
+        // Balance reads can outlast the snapshot even when the operation will need another review.
+        const signingState = await this.recheckAccount(s, fresh, () => refuseChangedAccount(record));
         assertDeploysOnce(fresh.deployed, journal);
         assertSpendPolicyLive(limits, r);
         const finalAssessment = assessPolicy(limits, { ...this.registryPolicy(intent), token: intent.token, tokenOut: intent.tokenOut, amount: intent.amount, to: intent.to, swap: kind === "swap", slippage: intent.slippageBps, spend: validated.spend, used: journal.used(), balances: freshBalances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
@@ -613,12 +625,6 @@ export class WalletService {
         if (prepareOnly || (!this.signingEnabled && !this.liveTestApproved(s, r))) {
           return await review(r, { reasons: ["release_test_approval_required"], dailyLimitAssets: [] });
         }
-        // Balance and registry reads can outlast the account snapshot used above, for a new request as for a retry.
-        const signingState = await this.chain.state(s.envelope);
-        // A lagging or reorged read is an RPC problem, not an account change, so it is classified first.
-        assertSnapshotNotBehind(signingState, fresh);
-        if (signingState.nonce !== fresh.nonce || signingState.deployed !== fresh.deployed) await refuseChangedAccount(r);
-        if (signingState.block > fresh.block) await this.chain.assertCanonicalSnapshot(fresh).catch(rethrowSnapshotError);
         await this.canSubmit(s, r);
         if (r.approval && r.approval.expiresAt <= Date.now()) await requireFreshReview(r, "Exact-operation approval expired");
         if (r.deadline && r.deadline <= Math.floor(Date.now() / 1000) + MIN_SWAP_REMAINING_SECONDS) throw new WalletError("validation_failed", "Operation deadline is too close");
@@ -1671,17 +1677,18 @@ export class WalletService {
       assertSnapshotNotBehind(fresh, state);
       if (fresh.nonce !== state.nonce || fresh.deployed !== state.deployed) await refuseChangedAccount();
       const balances = await this.spendingBalances(journal, this.balanceTokens(limits), fresh), used = journal.used();
+      const approvalState = retry ? fresh : await this.recheckAccount(s, fresh, refuseChangedAccount);
       // The policy or reviewed deadline may expire while these reads run.
       const approvedAt = Date.now();
       assertSpendPolicyLive(limits, r, approvedAt);
       assertReviewCurrent(r, approvedAt);
-      if (usableUntil <= Math.max(approvedAt, fresh.timestamp * 1000)) await refuseExpiredReview();
+      if (usableUntil <= Math.max(approvedAt, approvalState.timestamp * 1000)) await refuseExpiredReview();
       // An exact funded-test retry already owns this reservation.
       if (ownsNonce(r.status)) for (const [token, amount] of Object.entries(pendingReservation(r))) addSpend(used, token, -BigInt(amount));
       const assessment = assessPolicy(limits, { ...this.registryPolicy(r.intent), token: r.intent.token, tokenOut: r.intent.tokenOut, amount: r.intent.amount, to: r.intent.to, swap: r.intent.kind === "swap", slippage: r.intent.slippageBps, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: r.intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
       if (liveTest) {
         if (assessment.reasons.length || Object.entries(validated.spend).some(([token, amount]) => BigInt(balances[token] ?? "0") < BigInt(amount))) throw new WalletError("policy_denied", "A funded test must satisfy every policy and balance limit; it cannot approve exceptions");
-        if (fresh.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", "Reviewed gas fee no longer covers the current base fee");
+        if (approvalState.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", "Reviewed gas fee no longer covers the current base fee");
       } else if (hasUnreviewedExceptions(r, assessment)) {
         await clearUnsignedApproval();
         throw new WalletError("approval_required", "New policy exceptions are required. Retry with the same request ID to review the current operation");

@@ -662,6 +662,42 @@ test("repeated account changes keep an interrupted unsigned review retryable", a
   assert.equal(f.submissions.length, 1);
 });
 
+test("a nonce change during the final balance read invalidates the unsigned review", async t => {
+  for (const stage of ["terminal approval", "send retry with a new daily limit exception"]) await t.test(stage, async t => {
+    const f = await fixture(t), id = randomUUID();
+    const request = { ...args(id), amount: "0.00000000000002" };
+    const state = f.chain.state, balances = f.chain.balances, used = Journal.prototype.used;
+    let nonce = 0n, reads = 0, spent = false;
+    f.chain.state = async () => ({ ...await state(), nonce, deployed: true });
+    assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+    const [review] = (await f.service.review(id, { forApproval: true })).records;
+
+    const retry = stage !== "terminal approval";
+    if (retry) await f.service.approve(id, password, digest(review));
+    t.mock.method(Journal.prototype, "used", function (...params) {
+      return spent ? { ...used.apply(this, params), native: limits.tokens.native.daily } : used.apply(this, params);
+    });
+    f.chain.balances = async (...params) => {
+      const result = await balances(...params);
+      if (++reads === (retry ? 2 : 1)) { nonce = 1n; spent = retry; }
+      return result;
+    };
+    await assert.rejects(retry ? f.service.send("transfer", request) : f.service.approve(id, password, digest(review)),
+      { code: "approval_required", message: /Account state changed.*same request ID/ });
+    const [interrupted] = (await f.service.review(id)).records;
+    assert.equal(interrupted.status, "approval_required");
+    assert.equal(interrupted.approval, undefined);
+    assert.equal(interrupted.reviewPolicyDigest, undefined);
+    assert.equal(f.submissions.length, 0);
+
+    assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+    const [refreshed] = (await f.service.review(id, { forApproval: true })).records;
+    assert.equal(refreshed.nonce, "1");
+    await f.service.approve(id, password, digest(refreshed));
+    assert.equal((await f.service.send("transfer", request)).status, "submitted");
+  });
+});
+
 test("a new daily limit violation under the same policy needs review before signing", async t => {
   const f = await fixture(t), id = randomUUID();
   const transfer = { ...args(id), amount: "0.00000000000002" };
