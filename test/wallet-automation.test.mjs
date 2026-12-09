@@ -596,6 +596,32 @@ test("a request built on the nonce a reopened request holds is sent again under 
   assert.equal(f.submissions.length, 1);
 });
 
+test("a simulation refusal caused by a nonce rollback keeps the exact approval too", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state;
+  const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  const review = async () => (await f.service.review(id)).records[0];
+  let nonce = 1n;
+  f.chain.state = async () => ({ ...await state(), nonce, deployed: true });
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  await f.service.approve(id, password, digest(await review()));
+  const exact = await review(), simulate = f.chain.simulate;
+  // The bundler refuses the built nonce as soon as the account nonce rolls back under it, so the rollback is seen here first.
+  f.chain.simulate = async () => { nonce = 0n; throw new WalletError("simulation_failed", "AA25 invalid account nonce"); };
+
+  await assert.rejects(f.service.send("transfer", intent), {
+    code: "operation_pending", message: /An earlier nonce is still unused/,
+  });
+  const postponed = await review();
+  assert.equal(postponed.status, "approval_required");
+  assert.deepEqual(postponed.approval, exact.approval);
+  assert.equal(f.submissions.length, 0);
+
+  nonce = 1n;
+  f.chain.simulate = simulate;
+  assert.equal((await f.service.send("transfer", intent)).status, "submitted");
+  assert.equal((await review()).userOpHash, exact.userOpHash);
+});
+
 test("filling an unused nonce below a reopened request deploys an account the reorg left undeployed, but waits for a lagging head or an unreadable RPC", async t => {
   const f = await fixture(t), reopened = randomUUID(), state = f.chain.state;
   const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;

@@ -547,7 +547,13 @@ export class WalletService {
         assessment.reasons = [...new Set([...initial, ...assessment.reasons])];
         if (!covers(balances, journal, validated.spend, r)) throw new WalletError("policy_denied", "Insufficient input balance plus maximum gas payment beside other pending operations");
         r.reservation = validated.spend;
-        await this.chain.simulate(validated);
+        await this.chain.simulate(validated).catch(async (error: unknown) => {
+          // A rollback under the built nonce makes the bundler refuse it, so an exact approval stays usable once that nonce is current again.
+          if (!r.approval || !(error instanceof WalletError) || error.code !== "simulation_failed") throw error;
+          const rolled = await this.chain.state(s.envelope).catch(() => undefined);
+          if (rolled && rolled.nonce < state.nonce) assertCurrentNonce(journal, r, rolled, "retry this request");
+          throw error;
+        });
         assertSpendPolicyLive(limits, r);
         if (hasUnapprovedViolations(r, assessment)) {
           delete r.approval;
