@@ -1555,7 +1555,7 @@ export class WalletService {
       const disabled = latched || !policy.enabled || await latchDisabled(s);
       // release_approved is retained as a legacy alias for the local signing gate.
       // It never attests to public release review or npm publication.
-      return { ...publicWallet(s.envelope), reason: !policy.configured ? "policy_not_configured" : disabled ? "wallet_disabled" : "operation_required_for_gas_estimate", deployed: state.deployed, balances, entrypoint_gas_deposit_wei: gasDeposit, pending_reservations: reserved, spendable_before_new_gas: spendable, gas_options: policy.configured ? Object.keys(policy.limits.tokens) : [], estimated_max_gas_payment: null, pending_operations: journal.data.records.filter(r => !terminal(r.status)).map(operationResult), candidate_signing_enabled: this.signingEnabled, release_approved: this.signingEnabled, next_action: !policy.configured ? "Run incentiv-mcp setup in your own terminal" : disabled ? "Run incentiv-mcp setup to review permissions, back up and re-enable" : "Provide a transfer or swap intent to check exact transfer-plus-gas readiness" };
+      return { ...publicWallet(s.envelope), reason: !policy.configured ? "policy_not_configured" : disabled ? "wallet_disabled" : "operation_required_for_gas_estimate", deployed: state.deployed, balances, entrypoint_gas_deposit_wei: gasDeposit, pending_reservations: reserved, spendable_before_new_gas: spendable, gas_options: policy.configured ? Object.keys(policy.limits.tokens) : [], estimated_max_gas_payment: null, pending_operations: journal.data.records.filter(r => !terminal(r.status)).map(r => operationResult(r, journal)), candidate_signing_enabled: this.signingEnabled, release_approved: this.signingEnabled, next_action: !policy.configured ? "Run incentiv-mcp setup in your own terminal" : disabled ? "Run incentiv-mcp setup to review permissions, back up and re-enable" : "Provide a transfer or swap intent to check exact transfer-plus-gas readiness" };
     });
   }
   async operation(id: string) {
@@ -1572,7 +1572,7 @@ export class WalletService {
       if (main) return archivedMainResult(main);
       if (!operation) throw new WalletError("operation_not_found", "No journaled operation matches this ID or hash");
       // An x402 payment is shown as pay_x402_resource shows it, in USDC rather than atomic units.
-      return operationResult(operation);
+      return operationResult(operation, journal);
     });
   }
   async review(id?: string, { forApproval = false } = {}) {
@@ -2164,9 +2164,8 @@ function lagging(record: OperationRecord, state: Pick<ChainState, "block">): boo
  * can never be sent, so it is sent again under a new request ID instead, wherever that request sits in the queue.
  */
 function nonceGap(journal: Journal, earliest: OperationRecord | undefined, record: OperationRecord, next: string) {
-  const nonce = BigInt(record.nonce!);
-  const waiting = earliest && earliest !== record && BigInt(earliest.nonce!) <= nonce ? earliest : undefined;
-  const taken = journal.data.records.find(o => o !== record && holdsMainNonce(o) && BigInt(o.nonce!) === nonce);
+  const waiting = earliest && earliest !== record && BigInt(earliest.nonce!) <= BigInt(record.nonce!) ? earliest : undefined;
+  const taken = nonceTaker(journal, record);
   const takes = "takes the nonce this request was built on, so send this operation under a new request ID";
   const then = !waiting ? (taken ? `request ${taken.requestId} ${takes}` : next)
     : taken === waiting
@@ -2175,6 +2174,13 @@ function nonceGap(journal: Journal, earliest: OperationRecord | undefined, recor
         ? `${resendStep(waiting)}; request ${taken.requestId} then ${takes}`
         : `${resendStep(waiting)}, then ${next}`;
   return new WalletError("operation_pending", `An earlier nonce is still unused, so this request cannot be sent yet. Another request can use that nonce, but only one the user needs, never a repeat of a recorded request under a new request ID; once it settles, ${then}`);
+}
+
+/** The waiting main-lane request that holds the nonce `record` was built on, so `record` can never be sent at it. */
+function nonceTaker(journal: Journal, record: OperationRecord): OperationRecord | undefined {
+  if (record.nonce === undefined || record.intent.kind === "x402_payment") return undefined;
+  const nonce = BigInt(record.nonce);
+  return journal.data.records.find(o => o !== record && holdsMainNonce(o) && BigInt(o.nonce!) === nonce);
 }
 
 /**
@@ -2298,7 +2304,8 @@ function assertPolicyLive(limits: Limits, consequence: string) {
 const X402_UNKNOWN_ACTION = (id: string) => `Its amount stays reserved until the payment settles or is cancelled. Check get_agent_operation; to cancel it, the user runs incentiv-mcp wallet operation resolve ${id} --replace in their own terminal.`;
 
 /** An operation as the wallet tools show it: an x402 payment in USDC as pay_x402_resource shows it, anything else as recorded. */
-const operationResult = (r: OperationRecord) => r.intent.kind === "x402_payment" ? x402Result(r) : result(r);
+/** A record for the agent; with the journal, the next action also names a waiting request that took its nonce. */
+const operationResult = (r: OperationRecord, journal?: Journal) => r.intent.kind === "x402_payment" ? x402Result(r) : result(r, journal && nonceTaker(journal, r));
 
 /** An x402 record for the agent: the request and payment, without the seller's raw JSON. */
 function x402Result(r: OperationRecord) {
@@ -2328,7 +2335,7 @@ function archivedMainResult(record: ArchivedMainOperation) {
   };
 }
 
-function result(r: OperationRecord) {
+function result(r: OperationRecord, taken?: OperationRecord) {
   const [signedReplacement] = signedReplacements(r);
   const nativeGas = r.intent.gasToken === "native" && (r.status === "confirmed" || r.status === "reverted") && r.consumed?.native !== undefined
     ? (BigInt(r.consumed.native) - (r.status === "confirmed" && r.intent.token === "native" ? BigInt(r.intent.amount) : 0n)).toString() : r.status === "superseded" && !r.externalUserOpHash ? r.consumed?.native : undefined;
@@ -2340,9 +2347,11 @@ function result(r: OperationRecord) {
   const registryError = eventMissing || (r.status === "reverted" && isRegistryIntent(r.intent) && r.lastError?.startsWith("registry_")) ? r.lastError : undefined;
   const policyExpired = r.status === "approval_required" && r.lastError === "policy_expired";
   const interrupted = r.status === "approval_required" && TEMPORARY_ERRORS.includes(r.lastError ?? "");
+  // A waiting request on this one's nonce takes it first, so retrying this request ID can never send it.
+  const nonceTaken = interrupted && r.lastError === "operation_pending" ? taken : undefined;
   const lapsed = unsignedReviewLapsed(r, Date.now());
   return { request_id: r.requestId, ...(r.externalUserOpHash ? { external_user_op_hash: r.externalUserOpHash } : {}), intent, registry_error: registryError, ...(policyExpired ? { next_action: `Have the user renew the local wallet policy with incentiv-mcp setup, then retry with the same request ID${r.intent.kind === "link_agent" ? " while the Portal approval is still valid" : ""}.` }
-    : lapsed ? { next_action: LAPSED_REVIEW_ACTION } : eventMissing ? { next_action: REGISTRY_EVENT_MISSING_ACTION } : registryError ? { next_action: registryNextAction(r.intent.kind, registryError) } : interrupted ? { next_action: `${r.lastError === "registry_factory_not_allowed" ? "The Agent Registry does not currently allow this account's factory. Retry with the same request ID once it does, while the Portal approval is still valid" : r.lastError === "registry_parent_not_eligible" ? "The Agent Registry does not currently accept this Portal account as a parent. Retry with the same request ID once it does, while the Portal approval is still valid"
+    : lapsed ? { next_action: LAPSED_REVIEW_ACTION } : eventMissing ? { next_action: REGISTRY_EVENT_MISSING_ACTION } : registryError ? { next_action: registryNextAction(r.intent.kind, registryError) } : nonceTaken ? { next_action: `Request ${nonceTaken.requestId} holds the nonce this request was built on, so this request can never be sent. Send this operation under a new request ID instead.` } : interrupted ? { next_action: `${r.lastError === "registry_factory_not_allowed" ? "The Agent Registry does not currently allow this account's factory. Retry with the same request ID once it does, while the Portal approval is still valid" : r.lastError === "registry_parent_not_eligible" ? "The Agent Registry does not currently accept this Portal account as a parent. Retry with the same request ID once it does, while the Portal approval is still valid"
       : r.lastError === "registry_limit_reached" ? "This Portal account has reached its agent limit. Retry with the same request ID if the limit changes, while the Portal approval is still valid"
       : r.lastError === "operation_pending" ? "Check the pending operation with get_agent_operation and retry with the same request ID once it settles. If an earlier account nonce is unused, nothing settles until a request the user needs uses that nonce"
       : r.lastError === "registry_approval_outlasts_policy" ? "The Portal approval lasts past the local wallet policy's expiry. Once the user renews the policy with incentiv-mcp setup, retry with the same request ID while the Portal approval is still valid" : "A temporary RPC failure interrupted this request. Retry with the same request ID"}${r.reasons?.length ? "." : "; terminal approval is not needed."}` } : {}), status: r.status, user_op_hash: r.userOpHash, replacement_user_op_hash: signedReplacement?.userOpHash, ...(r.settledReplacementHash ? { settled_replacement_user_op_hash: r.settledReplacementHash } : {}), replacement_review_user_op_hash: ownsNonce(r.status) && !r.replacement?.signed ? r.replacement?.userOpHash : undefined, prior_replacement_user_op_hash: r.priorReplacement?.userOpHash, prior_native_replacement_hashes: r.priorNativeReplacements?.map(candidate => candidate.userOpHash), transaction_hash: r.transactionHash, actual_native_gas_cost_wei: nativeGas, reasons: r.status === "approval_required" ? r.reasons : undefined, attempts: r.attempts, last_error: ["confirmed", "reverted", "superseded"].includes(r.status) ? undefined : r.lastError };
