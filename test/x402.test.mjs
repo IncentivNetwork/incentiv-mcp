@@ -1044,6 +1044,31 @@ test("a policy-blocked reserve-only quote omits the exact-size flag", async t =>
   assert.ok(quote.policy.reasons.includes("per_transaction_limit"));
   assert.equal(quote.exact_size_checked_at_purchase, undefined);
   assert.match(quote.next_action, /policy would refuse/);
+
+  // A wallet that cannot be read after the seller answers cannot pay the same offer either.
+  const busy = await x402Fixture(t), session = busy.store.session.bind(busy.store);
+  let answered = false;
+  busy.service.http = async () => {
+    answered = true;
+    return { status: 402, headers: {}, body: Buffer.from(JSON.stringify(challenge)), truncated: false };
+  };
+  t.mock.method(busy.store, "session", async work => {
+    if (!answered) return session(work);
+    throw new WalletError("wallet_locked", "Wallet lock is busy");
+  });
+  const unavailable = await busy.service.x402Requirements(request);
+  assert.deepEqual(unavailable.policy, { allowed: false, reasons: ["wallet_unavailable"] });
+  assert.equal(unavailable.exact_size_checked_at_purchase, undefined);
+
+  // A cheaper reserve-only offer that policy refuses cannot lower the price of the costlier offer it allows.
+  const allowlist = await x402Fixture(t, { policy: { ...x402Policy, payTo: { mode: "allowlist", addresses: [seller] } } });
+  allowlist.service.http = async () => ({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify({ ...challenge, accepts: [{ ...offer, payTo: recipient }, requirements] })), truncated: false,
+  });
+  const costlier = await allowlist.service.x402Requirements(request);
+  assert.equal(costlier.price.amount_atomic, requirements.amount);
+  assert.equal(costlier.policy.allowed, true);
+  assert.equal(costlier.exact_size_checked_at_purchase, undefined);
 });
 
 test("x402 finishes searching when every distinct offer fails simulation", async t => {
@@ -1219,6 +1244,21 @@ test("x402 quotes exclude terms that cannot be recorded or fit a signature", asy
   const tooLarge = await f.service.x402Requirements(request);
   assert.equal(tooLarge.payable, false);
   assert.match(tooLarge.unsupported, /terms and request headers are too large to send/);
+});
+
+test("x402 sizing keeps terms and a resource of exactly the length a payment record holds", () => {
+  const offer = length => {
+    const base = { ...requirements, extra: { ...requirements.extra, data: "" } };
+    return { ...base, extra: { ...base.extra, data: "x".repeat(length - JSON.stringify(base).length) } };
+  };
+  const resource = length => ({ url: URL_, description: "x".repeat(length - JSON.stringify({ url: URL_, description: "" }).length) });
+  const sized = (accepts, info = { url: URL_ }) => sizeRequirements({ x402Version: 2, resource: info, accepts }, MAINNET, false, { url: URL_ });
+  assert.equal(JSON.stringify(offer(8192)).length, 8192);
+  assert.equal(sized([offer(8192)]).length, 1);
+  assert.throws(() => sized([offer(8193)]), /offer terms are too large to record/);
+  assert.equal(JSON.stringify(resource(8192)).length, 8192);
+  assert.equal(sized([requirements], resource(8192)).length, 1);
+  assert.throws(() => sized([requirements], resource(8193)), /resource terms are too large to record/);
 });
 
 test("the exact signed header budget is enforced before signing", async t => {
@@ -3252,6 +3292,21 @@ test("a POST binding restored after a request that was never sent keeps its own 
   unreachable = true;
   await assert.rejects(f.service.payX402({ ...post, max_amount: "0.10" }), { code: "x402_request_failed" });
   assert.deepEqual(await probes(), [before]);
+});
+
+test("a POST payment record replaces its unpaid binding, whether the payment is signed or refused", async t => {
+  const f = await x402Fixture(t);
+  const probes = () => f.store.session(async s => (await Journal.open(s)).data.probes ?? []);
+  const post = { url: URL_, method: "POST", body: "{}", max_amount: "0.05" };
+  assert.equal((await f.service.payX402({ ...post, request_id: randomUUID() })).status, "submitted");
+  assert.deepEqual(await probes(), []);
+  // The first payment deploys the account; a deployed account lets the next one through to simulation.
+  const state = f.chain.state.bind(f.chain);
+  f.chain.state = async (...args) => ({ ...await state(...args), deployed: true });
+  f.chain.simulate = async () => { throw new WalletError("simulation_failed", "Recipient failed transfer gate simulation"); };
+  await assert.rejects(f.service.payX402({ ...post, request_id: randomUUID() }), { code: "simulation_failed" });
+  assert.deepEqual(await probes(), []);
+  assert.deepEqual((await f.records()).map(record => record.status), ["submitted", "failed"]);
 });
 
 test("a payment record keeps the URL without its query values, while the seller gets the full request", async t => {
