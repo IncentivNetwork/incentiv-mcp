@@ -17,11 +17,10 @@ import {
   recoverTransactionAddress,
   TransactionReceiptNotFoundError,
   type Address,
-  type BlockTag,
   type Hex,
   type TransactionReceipt,
 } from "viem";
-import { getTransaction, waitForTransactionReceipt, type GetTransactionParameters } from "viem/actions";
+import { waitForTransactionReceipt } from "viem/actions";
 import type { Ctx, TokenInfo } from "./context.js";
 import { NATIVE } from "./context.js";
 import { isTransportFailure } from "./agent-registry.js";
@@ -1403,17 +1402,12 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         const inSlot = (transaction: { from?: unknown; nonce?: unknown }) => !replacement || (typeof transaction.from === "string"
           && transaction.from.toLowerCase() === replacement.from.toLowerCase()
           && transaction.nonce === replacement.nonce);
-        /** Another transaction viem found in the nonce slot. viem drops it while its receipt is not indexed. */
+        /** Another transaction viem found in the nonce slot, by lookup or block scan. viem forgets it when a later read fails. */
         let slotHolder: Hex | undefined;
         const client = broadcastRpcClient(url, signal).extend(rpc => ({
-          async getTransaction<blockTag extends BlockTag = "latest">(parameters: GetTransactionParameters<blockTag>) {
-            const transaction = await getTransaction(rpc, parameters);
-            if ("sender" in parameters && replacement && inSlot(transaction)) {
-              slotHolder = transaction.hash.toLowerCase() === sent.toLowerCase() ? undefined : transaction.hash;
-            }
-            return transaction;
-          },
           async getTransactionReceipt({ hash }: { hash: Hex }) {
+            // viem reads the receipt of another hash only for a replacement it found. A restarted wait scans only newer blocks.
+            if (replacement && hash.toLowerCase() !== sent.toLowerCase()) slotHolder = hash;
             const receipt = await rpc.request({ method: "eth_getTransactionReceipt", params: [hash] }, { dedupe: true });
             if (receipt === null) throw new TransactionReceiptNotFoundError({ hash });
             // viem coerces status and blockNumber when formatting both original and replacement receipts.

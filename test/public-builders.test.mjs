@@ -929,6 +929,75 @@ test("broadcast_transaction retries the receipt of a nonce-slot replacement whil
   }
 });
 
+test("broadcast_transaction keeps a block-scan replacement after a failed read once the height moves on", async t => {
+  const { privateKeyToAccount } = await import("viem/accounts");
+  const sender = privateKeyToAccount(hash("41"));
+  const raw = await sender.signTransaction({
+    type: "eip1559", chainId: MAINNET.identity.chainId, nonce: 7, gas: 21_000n,
+    maxFeePerGas: 10n, maxPriorityFeePerGas: 1n, to: recipient,
+  });
+  const original = keccak256(raw), replacement = hash("22");
+  const cases = [
+    { fails: "eth_getTransactionReceipt", nonce: "0x7" },
+    { fails: "eth_getTransactionByHash", nonce: "0x7" },
+    { fails: "eth_getTransactionByHash", nonce: "0x07" },
+  ];
+  for (const { fails, nonce } of cases) {
+    await t.test(`${fails} fails once, replacement nonce ${nonce}`, { timeout: 5_000 }, async t => {
+      const client = await connect(t, new Ctx(MAINNET));
+      const setTimeout = globalThis.setTimeout;
+      t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) =>
+        setTimeout(callback, ms === 45_000 ? 2_500 : ms, ...args));
+      let height = "0xa";
+      let failed = false;
+      const scans = [];
+      const slotTransaction = {
+        hash: replacement, nonce, from: sender.address.toLowerCase(),
+        to: recipient, value: "0x0", input: "0x", blockNumber: "0xa", blockHash: hash("33"),
+      };
+      t.mock.method(globalThis, "fetch", async (_url, { body }) => {
+        const { method, params, id } = JSON.parse(body);
+        const reply = result => Response.json({ jsonrpc: "2.0", id, result });
+        // The replacement is found once. Its next read fails, and a new block arrives before the wait restarts.
+        if (method === fails && params[0] === replacement && !failed) {
+          failed = true;
+          height = "0xb";
+          return new Response("Unavailable", { status: 503 });
+        }
+        switch (method) {
+          case "eth_sendRawTransaction": return reply(original);
+          case "eth_blockNumber": return reply(height);
+          // The node dropped the original and, like Incentiv nodes, has no nonce-slot lookup.
+          case "eth_getTransactionBySenderAndNonce":
+            return Response.json({ jsonrpc: "2.0", id, error: { code: -32601, message: `the method ${method} does not exist/is not available` } });
+          case "eth_getTransactionByHash": return reply(params[0] === replacement ? slotTransaction : null);
+          case "eth_getBlockByNumber":
+            scans.push(params[0]);
+            return reply({ number: params[0], hash: hash("33"), transactions: params[0] === "0xa" ? [slotTransaction] : [] });
+          case "eth_getTransactionReceipt":
+            return reply(params[0] === replacement
+              ? { transactionHash: replacement, blockNumber: "0xa", blockHash: hash("33"), status: "0x1", logs: [] }
+              : null);
+          default: assert.fail(method);
+        }
+      });
+      const result = data(await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw } }));
+      assert.ok(failed);
+      // Only the first scan covered the replacement block, so a later outcome comes from a retried read.
+      assert.deepEqual(scans.filter(block => block === "0xa"), ["0xa"]);
+      assert.equal(result.transaction_hash, original);
+      if (nonce === "0x7") {
+        assert.equal(result.status, "replaced");
+        assert.equal(result.replacement_transaction_hash, replacement);
+        assert.equal(result.replacement_status, "confirmed");
+      } else {
+        assert.match(result.status, /confirmation pending/);
+        assert.equal(result.replacement_transaction_hash, undefined);
+      }
+    });
+  }
+});
+
 test("receipt verification requires one matching EntryPoint event in a canonical successful bundle", async t => {
   const transactionHash = hash("11");
   const userOpHash = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);
