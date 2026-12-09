@@ -295,6 +295,29 @@ test("wallet commits retry Windows rename sharing errors with a bounded backoff"
     assert.equal(checks, windows ? 1 : 0);
     assert.equal(attempts.get(path), 1);
     assert.equal(await readFile(path, "utf8"), "original");
+
+    persistentError = undefined;
+    attempts.delete(path);
+    checks = 0;
+    const replace = () => replacePrivate(path, "replacement", {
+      beforeRetry: async () => {
+        if (++checks === 1) {
+          assert.equal(attempts.get(path), 1);
+          throw Object.assign(new Error("Sharing error checking the lock"), { code: "EACCES" });
+        }
+        if (checks === 2) assert.equal(attempts.get(path), 1);
+      },
+    });
+    if (windows) {
+      await replace();
+      assert.equal(attempts.get(path), 4);
+      assert.equal(checks, 4);
+    } else {
+      await assert.rejects(replace(), { code: "EPERM" });
+      assert.equal(attempts.get(path), 1);
+      assert.equal(checks, 0);
+    }
+    assert.equal(await readFile(path, "utf8"), windows ? "replacement" : "original");
   } finally {
     renameMock.mock.restore();
     syncBuiltinESMExports();
