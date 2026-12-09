@@ -159,7 +159,7 @@ export async function readJson(path: string, permissionsChecked = false): Promis
 }
 
 /** Windows file scanners can temporarily block a rename by opening a path without delete sharing. */
-export async function renameWalletPath(source: string, destination: string): Promise<void> {
+export async function renameWalletPath(source: string, destination: string, beforeRetry?: () => Promise<void>): Promise<void> {
   for (let backoff = 20; ; backoff *= 2) {
     try {
       await rename(source, destination);
@@ -168,16 +168,19 @@ export async function renameWalletPath(source: string, destination: string): Pro
       const code = (error as NodeJS.ErrnoException).code;
       if (process.platform !== "win32" || backoff > 320 || (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) throw error;
       await delay(backoff);
+      await beforeRetry?.();
     }
   }
 }
 
-export async function replacePrivate(path: string, content: string | Buffer, checkpoint?: (point: string) => Promise<void>): Promise<void> {
+export async function replacePrivate(path: string, content: string | Buffer, {
+  checkpoint, beforeRetry,
+}: { checkpoint?: (point: string) => Promise<void>; beforeRetry?: () => Promise<void> } = {}): Promise<void> {
   if (await exists(path)) await verifyPaths([path]);
   const temporary = join(dirname(path), `.commit-${randomUUID()}.tmp`);
   await writeNew(temporary, content);
   await checkpoint?.("temporary_flushed");
-  await renameWalletPath(temporary, path); await checkpoint?.("renamed");
+  await renameWalletPath(temporary, path, beforeRetry); await checkpoint?.("renamed");
   await syncDirectory(dirname(path)); await checkpoint?.("directory_flushed");
 }
 

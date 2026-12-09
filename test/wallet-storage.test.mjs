@@ -284,6 +284,17 @@ test("wallet commits retry Windows rename sharing errors with a bounded backoff"
       assert.equal(attempts.get(path), windows && code === "EBUSY" ? 6 : 1);
       assert.equal(await readFile(path, "utf8"), "original");
     }
+
+    persistentError = "EPERM";
+    attempts.delete(path);
+    const ownershipLost = new WalletError("wallet_recovery_required", "Creation lock ownership was lost");
+    let checks = 0;
+    await assert.rejects(replacePrivate(path, "replacement", {
+      beforeRetry: async () => { checks++; throw ownershipLost; },
+    }), windows ? ownershipLost : { code: "EPERM" });
+    assert.equal(checks, windows ? 1 : 0);
+    assert.equal(attempts.get(path), 1);
+    assert.equal(await readFile(path, "utf8"), "original");
   } finally {
     renameMock.mock.restore();
     syncBuiltinESMExports();
