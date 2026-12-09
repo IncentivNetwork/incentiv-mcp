@@ -607,8 +607,8 @@ export class WalletService {
         if (prepareOnly || (!this.signingEnabled && !this.liveTestApproved(s, r))) {
           return await review(r, { reasons: ["release_test_approval_required"], dailyLimitAssets: [] });
         }
-        // Balance and registry reads can outlast the account snapshot used above.
-        const signingState = retryingReview ? await this.chain.state(s.envelope) : fresh;
+        // Balance and registry reads can outlast the account snapshot used above, for a new request as for a retry.
+        const signingState = await this.chain.state(s.envelope);
         if (signingState.nonce !== fresh.nonce || signingState.deployed !== fresh.deployed) await refuseChangedAccount(r);
         if (signingState.block < fresh.block || (signingState.block === fresh.block && signingState.blockHash !== fresh.blockHash)) {
           throw new RpcDisagreementError("RPC signing state no longer matches the wallet balance snapshot");

@@ -401,6 +401,27 @@ test("an approved retry checks the account after expiry or a late balance read",
   });
 });
 
+test("a new request signs nothing if the nonce moves during the final balance read", async t => {
+  const f = await fixture(t), id = randomUUID();
+  const state = f.chain.state, balances = f.chain.balances, sign = f.service.signRaw.bind(f.service);
+  let nonce = 0n, balanceReads = 0, signatures = 0;
+  f.chain.state = async () => ({ ...await state(), nonce, deployed: true });
+  f.chain.balances = async (...args) => {
+    const value = await balances(...args);
+    if (++balanceReads === 2) nonce = 1n;
+    return value;
+  };
+  f.service.signRaw = (...args) => { signatures++; return sign(...args); };
+
+  await assert.rejects(f.service.send("transfer", args(id)), { code: "validation_failed", message: /Account state changed/ });
+  assert.equal(signatures, 0);
+  assert.equal(f.submissions.length, 0);
+
+  f.chain.balances = balances;
+  assert.equal((await f.service.send("transfer", args(id))).status, "submitted");
+  assert.equal(BigInt(f.submissions[0].nonce), 1n);
+});
+
 test("approval expiry during retry leaves the unsigned request available for fresh review", async t => {
   for (const stage of ["simulation", "balance read", "signing", "funded signing"]) await t.test(stage, async t => {
     const funded = stage === "funded signing";
