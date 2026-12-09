@@ -401,6 +401,102 @@ test("an approved retry checks the account after expiry or a late balance read",
   });
 });
 
+test("approval expiry during retry leaves the unsigned request available for fresh review", async t => {
+  for (const stage of ["simulation", "balance read", "signing", "funded signing"]) await t.test(stage, async t => {
+    const funded = stage === "funded signing";
+    const f = await fixture(t, { releaseApproved: !funded }), id = randomUUID();
+    const request = funded ? args(id) : { ...args(id), amount: "0.00000000000002" };
+    const simulate = f.chain.simulate, balances = f.chain.balances, sign = f.service.signRaw.bind(f.service);
+    let now = Date.now(), reads = 0;
+    t.mock.method(Date, "now", () => now);
+
+    assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+    const [review] = (await f.service.review(id, { forApproval: true })).records;
+    await f.service.approve(id, password, digest(review), funded);
+    const [approved] = (await f.service.review(id, { forApproval: true })).records;
+    const expire = () => { now = approved.approval.expiresAt; };
+    if (stage === "simulation") f.chain.simulate = async () => { expire(); };
+    if (stage === "balance read") f.chain.balances = async (...args) => {
+      const value = await balances(...args);
+      if (++reads === 2) expire();
+      return value;
+    };
+    if (stage.endsWith("signing")) f.service.signRaw = async (...args) => {
+      const signature = await sign(...args);
+      expire();
+      return signature;
+    };
+
+    await assert.rejects(f.service.send("transfer", request), {
+      code: "approval_required", message: /approval expired.*same request ID/i,
+    });
+    const [interrupted] = (await f.service.review(id)).records;
+    assert.equal(interrupted.status, "approval_required");
+    assert.equal(interrupted.approval, undefined);
+    assert.equal(interrupted.operation.signature, "0x");
+    assert.equal(f.submissions.length, 0);
+
+    f.chain.simulate = simulate;
+    f.chain.balances = balances;
+    f.service.signRaw = sign;
+    assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+    const [fresh] = (await f.service.review(id, { forApproval: true })).records;
+    await f.service.approve(id, password, digest(fresh), funded);
+    assert.equal((await f.service.send("transfer", request)).status, "submitted");
+  });
+});
+
+test("an approved retry waits if the final account read no longer supports the balance snapshot", async t => {
+  for (const finalRead of ["same-height reorg", "next block after reorg", "lagging head", "next canonical block"]) await t.test(finalRead, async t => {
+    const f = await fixture(t), id = randomUUID();
+    const request = { ...args(id), amount: "0.00000000000002" };
+    const baseState = f.chain.state, balances = f.chain.balances, sign = f.service.signRaw.bind(f.service);
+    const original = `0x${"ab".repeat(32)}`, replacement = `0x${"cd".repeat(32)}`;
+    let moved = false, triggerMove = false, reads = 0, signatures = 0;
+    f.chain.state = async () => {
+      if (triggerMove && reads === 2) moved = true;
+      return {
+        ...await baseState(),
+        block: !moved || finalRead === "same-height reorg" ? 10n : finalRead === "lagging head" ? 9n : 11n,
+        blockHash: moved ? replacement : original,
+      };
+    };
+    f.chain.canonicalBlockHash = async block => moved && (finalRead.includes("reorg") || block !== 10n) ? replacement : original;
+    f.chain.assertCanonicalSnapshot = async snapshot => {
+      if (snapshot.blockHash !== await f.chain.canonicalBlockHash(snapshot.block)) {
+        throw new RpcDisagreementError("Chain snapshot changed during wallet authorization");
+      }
+    };
+    f.chain.balances = async (...args) => {
+      if (triggerMove) reads++;
+      return balances(...args);
+    };
+    f.service.signRaw = (...args) => { signatures++; return sign(...args); };
+
+    assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+    const [review] = (await f.service.review(id, { forApproval: true })).records;
+    await f.service.approve(id, password, digest(review));
+    const [approved] = (await f.service.review(id, { forApproval: true })).records;
+    triggerMove = true;
+    if (finalRead === "next canonical block") {
+      assert.equal((await f.service.send("transfer", request)).status, "submitted");
+      assert.equal(signatures, 1);
+      assert.equal(f.submissions.length, 1);
+      return;
+    }
+    await assert.rejects(f.service.send("transfer", request), { code: "rpc_unavailable" });
+    const [interrupted] = (await f.service.review(id)).records;
+    assert.equal(interrupted.status, "approval_required");
+    assert.deepEqual(interrupted.approval, approved.approval);
+    assert.equal(signatures, 0);
+    assert.equal(f.submissions.length, 0);
+
+    triggerMove = moved = false;
+    assert.equal((await f.service.send("transfer", request)).status, "submitted");
+    assert.equal(signatures, 1);
+  });
+});
+
 test("an unavailable account recheck after simulation failure keeps the approved request retryable", async t => {
   const f = await fixture(t), id = randomUUID();
   const request = { ...args(id), amount: "0.00000000000002" };

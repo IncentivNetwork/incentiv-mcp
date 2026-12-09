@@ -526,11 +526,14 @@ export class WalletService {
       const draft = !r && transferOrSwap;
       if (draft) { await journal.reserveNewOperation(); journal.pruneUnsigned(now); }
       r ??= draft ? journal.draft(requestId, intent) : await journal.create(requestId, intent);
-      const refuseChangedAccount = async (record: OperationRecord): Promise<never> => {
-        if (!retryingReview) throw new WalletError("validation_failed", "Account state changed during build; use a new request ID after review");
+      const requireFreshReview = async (record: OperationRecord, reason: string): Promise<never> => {
         clearUnsignedReview(record);
         await journal.transition(record, "approval_required");
-        throw new WalletError("approval_required", "Account state changed. Retry with the same request ID to review the current operation");
+        throw new WalletError("approval_required", `${reason}. Retry with the same request ID to review the current operation`);
+      };
+      const refuseChangedAccount = async (record: OperationRecord): Promise<never> => {
+        if (!retryingReview) throw new WalletError("validation_failed", "Account state changed during build; use a new request ID after review");
+        return requireFreshReview(record, "Account state changed");
       };
       // A new review request is refused, unjournaled, once too many already await review.
       const review = async (record: OperationRecord, assessment: PolicyAssessment) => {
@@ -585,7 +588,8 @@ export class WalletService {
         // Check whether the account changed before applying the approval's expiry to the old operation.
         const fresh = await this.chain.state(s.envelope);
         if (fresh.nonce !== state.nonce || fresh.deployed !== state.deployed) await refuseChangedAccount(r);
-        if (r.approval && (r.approval.intentHash !== r.intentHash || r.approval.userOpHash !== validated.hash || r.approval.operationDigest !== digest(r.operation) || r.approval.expiresAt <= Date.now())) throw new WalletError("approval_required", "Approval no longer matches the exact operation");
+        if (r.approval && (r.approval.intentHash !== r.intentHash || r.approval.userOpHash !== validated.hash || r.approval.operationDigest !== digest(r.operation))) throw new WalletError("approval_required", "Approval no longer matches the exact operation");
+        if (r.approval && r.approval.expiresAt <= Date.now()) await requireFreshReview(r, "Exact-operation approval expired");
         if (fresh.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", "Gas fee no longer covers the current base fee");
         if (isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent, fresh);
         if (kind === "swap") await this.chain.verifySwap(s.envelope, intent, limits, fresh);
@@ -606,11 +610,16 @@ export class WalletService {
         // Balance and registry reads can outlast the account snapshot used above.
         const signingState = retryingReview ? await this.chain.state(s.envelope) : fresh;
         if (signingState.nonce !== fresh.nonce || signingState.deployed !== fresh.deployed) await refuseChangedAccount(r);
+        if (signingState.block < fresh.block || (signingState.block === fresh.block && signingState.blockHash !== fresh.blockHash)) {
+          throw new RpcDisagreementError("RPC signing state no longer matches the wallet balance snapshot");
+        }
+        if (signingState.block > fresh.block) await this.chain.assertCanonicalSnapshot(fresh).catch(rethrowSnapshotError);
         await this.canSubmit(s, r);
-        if (r.approval && r.approval.expiresAt <= Date.now()) throw new WalletError("approval_required", "Exact-operation approval expired before signing");
+        if (r.approval && r.approval.expiresAt <= Date.now()) await requireFreshReview(r, "Exact-operation approval expired");
         if (r.deadline && r.deadline <= Math.floor(Date.now() / 1000) + MIN_SWAP_REMAINING_SECONDS) throw new WalletError("validation_failed", "Operation deadline is too close");
         const signature = await this.signRaw(s, validated.hash);
         await this.canSubmit(s, r);
+        if (r.approval && r.approval.expiresAt <= Date.now()) await requireFreshReview(r, "Exact-operation approval expired");
         r.operation!.signature = signature;
         // The receipt search starts here if the bundler cannot report this operation.
         r.fromBlock = signingState.block.toString();
@@ -629,6 +638,11 @@ export class WalletService {
           delete r.reviewPolicyDigest;
           r.lastError = "policy_expired";
           await journal.transition(r, "approval_required");
+        }
+        else if (r.status === "preparing" && failure?.code === "wallet_release_unreviewed" &&
+                 r.approval?.liveTest && r.approval.expiresAt <= Date.now()) {
+          // The release gate can notice a funded approval expiring while it reads the wallet state.
+          await requireFreshReview(r, "Exact-operation approval expired");
         }
         else if (r.status === "preparing" && TEMPORARY_ERRORS.includes(failure?.code ?? "")) {
           r.lastError = failure!.code;
