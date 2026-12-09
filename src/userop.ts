@@ -255,7 +255,7 @@ export interface FeeData {
   baseFeePerGas: bigint;
 }
 
-export async function getFees(ctx: Ctx): Promise<FeeData> {
+export async function getFees(ctx: Pick<Ctx, "client" | "config">): Promise<FeeData> {
   const block = await ctx.client.getBlock();
   const base = block.baseFeePerGas ?? 12_600_000_000_000n;
   const tip = 1_000_000_000n; // 1 gwei
@@ -273,7 +273,7 @@ export interface PaymasterConfig {
 const pmConfigCache = new WeakMap<Ctx["config"], { at: number; cfg: PaymasterConfig }>();
 
 /** The paymaster's settings, read again once older than `maxAgeMs`. */
-export async function getPaymasterConfig(ctx: Ctx, maxAgeMs = 300_000): Promise<PaymasterConfig> {
+export async function getPaymasterConfig(ctx: Pick<Ctx, "client" | "config">, maxAgeMs = 300_000): Promise<PaymasterConfig> {
   const cached = pmConfigCache.get(ctx.config);
   if (cached && Date.now() - cached.at < maxAgeMs) return cached.cfg;
   const pm = ctx.config.manifest.contracts.unifiedTokenPaymaster.address;
@@ -300,7 +300,7 @@ export function billableGas(cfg: PaymasterConfig, limits: { callGasLimit: bigint
  * USDC, so the price does not move with the base fee.
  */
 export async function requiredPaymentUsdc(
-  ctx: Ctx,
+  ctx: Pick<Ctx, "client" | "config">,
   cfg: PaymasterConfig,
   limits: { callGasLimit: bigint; preVerificationGas: bigint },
 ): Promise<bigint> {
@@ -312,7 +312,7 @@ export async function requiredPaymentUsdc(
   }) as Promise<bigint>;
 }
 
-async function quoteExactOutputToWcent(ctx: Ctx, tokenIn: Address, fee: number, wcentOut: bigint): Promise<bigint> {
+async function quoteExactOutputToWcent(ctx: Pick<Ctx, "client" | "config">, tokenIn: Address, fee: number, wcentOut: bigint): Promise<bigint> {
   const [amountIn] = await ctx.client.readContract({
     address: ctx.config.manifest.contracts.quoter.address,
     abi: quoterAbi,
@@ -322,7 +322,7 @@ async function quoteExactOutputToWcent(ctx: Ctx, tokenIn: Address, fee: number, 
   return amountIn;
 }
 
-async function quoteExactInputToWcent(ctx: Ctx, tokenIn: Address, fee: number, amountIn: bigint): Promise<bigint> {
+async function quoteExactInputToWcent(ctx: Pick<Ctx, "client" | "config">, tokenIn: Address, fee: number, amountIn: bigint): Promise<bigint> {
   const [amountOut] = await ctx.client.readContract({
     address: ctx.config.manifest.contracts.quoter.address,
     abi: quoterAbi,
@@ -341,7 +341,7 @@ const QUOTE_MARGIN_PERCENT = 102n;
  * allowlist and quote to that WCENT through its default pool.
  */
 export async function computeGasTokenAmount(
-  ctx: Ctx,
+  ctx: Pick<Ctx, "client" | "config">,
   cfg: PaymasterConfig,
   token: TokenInfo,
   requiredUsdc: bigint,
