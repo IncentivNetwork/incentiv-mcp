@@ -439,7 +439,7 @@ export class WalletService {
   }
 
   private async simulateUnsignedReview(
-    s: WalletSession, validated: ReturnType<typeof validateOperation>, refuseChangedAccount: () => Promise<never>,
+    s: WalletSession, validated: ReturnType<typeof validateOperation>, state: ChainState, refuseChangedAccount: () => Promise<never>,
   ): Promise<void> {
     try {
       await this.chain.simulate(validated);
@@ -447,6 +447,8 @@ export class WalletService {
       if (error instanceof WalletError && error.code === "simulation_failed") {
         // A rejection may arrive before the normal post-simulation account check.
         const fresh = await this.chain.state(s.envelope).catch((error: unknown) => { throw rpcOutage(error); });
+        // A lagging RPC can both reject the current nonce and still show the previous one.
+        assertSnapshotNotBehind(fresh, state);
         if (validated.op.nonce !== fresh.nonce || Boolean(validated.op.factory) === fresh.deployed) await refuseChangedAccount();
       }
       throw error;
@@ -576,7 +578,7 @@ export class WalletService {
         if (!covers(balances, journal, validated.spend, r)) throw new WalletError("policy_denied", "Insufficient input balance plus maximum gas payment beside other pending operations");
         r.reservation = validated.spend;
         const record = r;
-        if (retryingReview) await this.simulateUnsignedReview(s, validated, () => refuseChangedAccount(record));
+        if (retryingReview) await this.simulateUnsignedReview(s, validated, state, () => refuseChangedAccount(record));
         else await this.chain.simulate(validated);
         assertSpendPolicyLive(limits, r);
         if (hasUnapprovedViolations(r, assessment)) {
@@ -1661,7 +1663,7 @@ export class WalletService {
       const validated = validateOperation(this.ctx.config, s.envelope, r.intent, unsigned, { nonce: state.nonce, deployed: state.deployed, hash: r.userOpHash, deadline: r.deadline });
       if (isRegistryIntent(r.intent)) await this.chain.verifyRegistry(s.envelope, r.intent, state);
       if (r.intent.kind === "swap") await this.chain.verifySwap(s.envelope, r.intent, limits, state);
-      if (!retry) await this.simulateUnsignedReview(s, validated, refuseChangedAccount);
+      if (!retry) await this.simulateUnsignedReview(s, validated, state, refuseChangedAccount);
       else await this.chain.simulate(validated);
       assertSpendPolicyLive(limits, r);
       // Simulation can outlast the snapshot used for the initial review checks.

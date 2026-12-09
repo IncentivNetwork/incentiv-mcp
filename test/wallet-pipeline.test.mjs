@@ -507,6 +507,41 @@ test("a final read from a lagging RPC that still shows the previous nonce is not
   });
 });
 
+test("a simulation rejection beside a lagging read that shows the previous nonce keeps the review", async t => {
+  for (const stage of ["first approval", "approved retry"]) await t.test(stage, async t => {
+    const f = await fixture(t), id = randomUUID();
+    const request = { ...args(id), amount: "0.00000000000002" };
+    const baseState = f.chain.state, simulate = f.chain.simulate;
+    let lag = false;
+    // The lagging head is one block before the wallet's previous operation used nonce 0.
+    f.chain.state = async () => ({ ...await baseState(), block: lag ? 9n : 10n, nonce: lag ? 0n : 1n, deployed: true });
+    const rejectWhileLagging = async () => { lag = true; throw new WalletError("simulation_failed", "AA25 invalid account nonce"); };
+
+    assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+    const [review] = (await f.service.review(id, { forApproval: true })).records;
+    if (stage === "first approval") {
+      f.chain.simulate = rejectWhileLagging;
+      await assert.rejects(f.service.approve(id, password, digest(review)), { code: "rpc_unavailable" });
+      const [kept] = (await f.service.review(id, { forApproval: true })).records;
+      assert.deepEqual(kept.reasons, review.reasons);
+      lag = false; f.chain.simulate = simulate;
+      await f.service.approve(id, password, digest(kept));
+    } else {
+      await f.service.approve(id, password, digest(review));
+      const [approved] = (await f.service.review(id, { forApproval: true })).records;
+      f.chain.simulate = rejectWhileLagging;
+      await assert.rejects(f.service.send("transfer", request), { code: "rpc_unavailable" });
+      const [kept] = (await f.service.review(id)).records;
+      assert.equal(kept.status, "approval_required");
+      assert.deepEqual(kept.approval, approved.approval);
+      lag = false; f.chain.simulate = simulate;
+    }
+    assert.equal(f.submissions.length, 0);
+    assert.equal((await f.service.send("transfer", request)).status, "submitted");
+    assert.equal(BigInt(f.submissions[0].nonce), 1n);
+  });
+});
+
 test("an approved retry waits if the final account read no longer supports the balance snapshot", async t => {
   for (const finalRead of ["same-height reorg", "next block after reorg", "lagging head", "next canonical block"]) await t.test(finalRead, async t => {
     const f = await fixture(t), id = randomUUID();
