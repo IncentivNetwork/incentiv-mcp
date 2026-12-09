@@ -441,6 +441,7 @@ export class WalletService {
 
   private async simulateUnsignedReview(
     s: WalletSession, validated: ReturnType<typeof validateOperation>, state: ChainState, refuseStaleReview: (reason: string) => Promise<never>,
+    checkDeadline: (fresh: ChainState) => Promise<void>,
   ): Promise<void> {
     try {
       await this.chain.simulate(validated);
@@ -452,6 +453,8 @@ export class WalletService {
         assertSnapshotNotBehind(fresh, state);
         if (validated.op.nonce !== fresh.nonce || Boolean(validated.op.factory) === fresh.deployed) await refuseStaleReview("Account state changed");
         if (fresh.fees.baseFeePerGas > validated.op.maxFeePerGas) await refuseStaleReview(BASE_FEE_TOO_HIGH);
+        // The chain clock can pass a swap deadline the local clock has not, and the router then reverts.
+        await checkDeadline(fresh);
       }
       throw error;
     }
@@ -597,7 +600,7 @@ export class WalletService {
         if (!covers(balances, journal, validated.spend, r)) throw new WalletError("policy_denied", "Insufficient input balance plus maximum gas payment beside other pending operations");
         r.reservation = validated.spend;
         const record = r;
-        if (retryingReview) await this.simulateUnsignedReview(s, validated, state, reason => requireFreshReview(record, reason));
+        if (retryingReview) await this.simulateUnsignedReview(s, validated, state, reason => requireFreshReview(record, reason), fresh => assertUsableDeadline(record, fresh));
         else await this.chain.simulate(validated);
         assertSpendPolicyLive(limits, r);
         if (hasUnapprovedViolations(r, assessment)) {
@@ -606,6 +609,8 @@ export class WalletService {
             reviewState = await this.chain.state(s.envelope);
             assertSnapshotNotBehind(reviewState, state);
             if (!matchesAccountState(r.operation, reviewState)) await refuseChangedAccount(r);
+            // Approval would only refuse a review whose fee cap the base fee has already passed.
+            if (reviewState.fees.baseFeePerGas > validated.op.maxFeePerGas) await requireFreshReview(r, BASE_FEE_TOO_HIGH);
           }
           await assertUsableDeadline(r, reviewState);
           delete r.approval;
@@ -1686,7 +1691,9 @@ export class WalletService {
       const validated = validateOperation(this.ctx.config, s.envelope, r.intent, unsigned, { nonce: state.nonce, deployed: state.deployed, hash: r.userOpHash, deadline: r.deadline });
       if (isRegistryIntent(r.intent)) await this.chain.verifyRegistry(s.envelope, r.intent, state);
       if (r.intent.kind === "swap") await this.chain.verifySwap(s.envelope, r.intent, limits, state);
-      if (!retry) await this.simulateUnsignedReview(s, validated, state, refuseStaleReview);
+      if (!retry) await this.simulateUnsignedReview(s, validated, state, refuseStaleReview, async fresh => {
+        if (usableUntil <= Math.max(Date.now(), fresh.timestamp * 1000)) await refuseExpiredReview();
+      });
       else await this.chain.simulate(validated);
       assertSpendPolicyLive(limits, r);
       // Simulation can outlast the snapshot used for the initial review checks.

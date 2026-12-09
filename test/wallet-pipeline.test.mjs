@@ -787,6 +787,39 @@ test("a nonce change during the final balance read invalidates the unsigned revi
   });
 });
 
+test("an approved retry that needs a new exception does not return a review the base fee has passed", async t => {
+  const f = await fixture(t), id = randomUUID();
+  const request = { ...args(id), amount: "0.00000000000002" };
+  const state = f.chain.state, used = Journal.prototype.used;
+  let reads = 0, counting = false;
+  f.chain.state = async () => {
+    const current = await state();
+    if (!counting || ++reads < 2) return current;
+    return { ...current, block: current.block + 1n, blockHash: `0x${"01".repeat(32)}`, fees: { ...current.fees, baseFeePerGas: 10n ** 30n } };
+  };
+  assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+  const [review] = (await f.service.review(id, { forApproval: true })).records;
+  await f.service.approve(id, password, digest(review));
+
+  const spent = t.mock.method(Journal.prototype, "used", function (...params) {
+    return { ...used.apply(this, params), native: limits.tokens.native.daily };
+  });
+  counting = true;
+  await assert.rejects(f.service.send("transfer", request), { code: "approval_required", message: /base fee.*same request ID/ });
+  const [stale] = (await f.service.review(id)).records;
+  assert.equal(stale.status, "approval_required");
+  assert.equal(stale.approval, undefined);
+  assert.equal(stale.reasons, undefined);
+  assert.equal(f.submissions.length, 0);
+
+  spent.mock.restore();
+  counting = false;
+  assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+  const [refreshed] = (await f.service.review(id, { forApproval: true })).records;
+  await f.service.approve(id, password, digest(refreshed));
+  assert.equal((await f.service.send("transfer", request)).status, "submitted");
+});
+
 test("a new daily limit violation under the same policy needs review before signing", async t => {
   const f = await fixture(t), id = randomUUID();
   const transfer = { ...args(id), amount: "0.00000000000002" };

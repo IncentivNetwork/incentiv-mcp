@@ -329,7 +329,7 @@ test("in-policy swaps sign automatically and recheck the route before signing an
 });
 
 test("an unsigned swap near its deadline can be reviewed under the same request ID", async t => {
-  for (const stage of ["before re-approval", "during re-approval simulation", "at the final send snapshot"]) await t.test(stage, async t => {
+  for (const stage of ["before re-approval", "during re-approval simulation", "at the final send snapshot", "after a send simulation rejection"]) await t.test(stage, async t => {
     const f = await fixture(t), id = randomUUID(), ctx = new Ctx(MAINNET);
     const input = { address: "native", decimals: 18, symbol: "CENT" };
     const output = { address: MAINNET.manifest.canonicalTokens.USDC.address.toLowerCase(), decimals: 18, symbol: "USDC" };
@@ -365,6 +365,13 @@ test("an unsigned swap near its deadline can be reviewed under the same request 
       await assert.rejects(f.service.send("swap", request),
         { code: "approval_required", message: /swap deadline.*same request ID/ });
       assert.equal(signatures, 0);
+    } else if (stage === "after a send simulation rejection") {
+      // The local clock still shows time left, but the chain clock has passed the deadline, so the router reverts.
+      now = (approved.deadline - 12) * 1000;
+      f.chain.state = async () => ({ ...await state(), timestamp: approved.deadline + 1 });
+      f.chain.simulate = async () => { throw new WalletError("simulation_failed", "Transaction too old"); };
+      await assert.rejects(f.service.send("swap", request),
+        { code: "approval_required", message: /swap deadline.*same request ID/ });
     } else {
       if (stage === "before re-approval") now = approved.deadline * 1000;
       else f.chain.simulate = async () => { now = approved.deadline * 1000; };
