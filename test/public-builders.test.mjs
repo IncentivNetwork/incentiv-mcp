@@ -874,15 +874,16 @@ test("broadcast_transaction retries the receipt of a nonce-slot replacement whil
     maxFeePerGas: 10n, maxPriorityFeePerGas: 1n, to: recipient,
   });
   const original = keccak256(raw), replacement = hash("22");
-  for (const slotNonce of ["0x7", "0x8"]) {
-    await t.test(`slot nonce ${slotNonce}`, { timeout: 5_000 }, async t => {
+  for (const { slotNonce, stalled } of [{ slotNonce: "0x7" }, { slotNonce: "0x7", stalled: true }, { slotNonce: "0x8" }]) {
+    await t.test(`slot nonce ${slotNonce}${stalled ? " while the original read stalls" : ""}`, { timeout: 5_000 }, async t => {
       const client = await connect(t, new Ctx(MAINNET));
       const setTimeout = globalThis.setTimeout;
       t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) =>
         setTimeout(callback, ms === 45_000 ? 2_500 : ms, ...args));
       let indexedAt;
       let replacementReads = 0;
-      t.mock.method(globalThis, "fetch", async (_url, { body }) => {
+      let originalReads = 0;
+      t.mock.method(globalThis, "fetch", async (_url, { body, signal }) => {
         const { method, params, id } = JSON.parse(body);
         const reply = result => Response.json({ jsonrpc: "2.0", id, result });
         switch (method) {
@@ -894,7 +895,11 @@ test("broadcast_transaction retries the receipt of a nonce-slot replacement whil
             to: recipient, value: "0x0", input: "0x", blockNumber: "0xa",
           });
           case "eth_getTransactionReceipt":
-            if (params[0] !== replacement) return reply(null);
+            if (params[0] !== replacement) {
+              // A stalled read of the original must not hold back the replacement.
+              if (stalled && originalReads++ > 0) return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+              return reply(null);
+            }
             replacementReads++;
             // viem finds the replacement before its receipt is indexed and the height never changes again.
             indexedAt ??= Date.now() + 300;

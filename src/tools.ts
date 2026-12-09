@@ -1435,23 +1435,20 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
             await sleep(RECEIPT_RETRY_MS, undefined, { signal }).catch(() => undefined);
           }
         };
-        const pollReceipts = async () => {
+        const pollReceipt = async (target: () => Hex | undefined) => {
           // viem reads immediately, then waits for new block heights. Retry by time even if heights stall.
           while (!signal.aborted) {
             await sleep(RECEIPT_RETRY_MS, undefined, { signal }).catch(() => undefined);
-            if (signal.aborted) return;
-            const found = await client.getTransactionReceipt({ hash: sent }).catch(() => undefined);
-            let settled = found && settle(found, sent);
-            const holder = slotHolder;
-            if (!settled && holder && !signal.aborted) {
-              const mined = await client.getTransactionReceipt({ hash: holder }).catch(() => undefined);
-              settled = mined && settle(mined, sent, holder);
-            }
+            const hash = target();
+            if (signal.aborted || !hash) continue;
+            const found = await client.getTransactionReceipt({ hash }).catch(() => undefined);
+            const settled = found && settle(found, sent, hash === sent ? undefined : hash);
             if (settled) return settled;
           }
         };
-        // The broadcast deadline aborts the other wait when either finds a valid receipt.
-        return Promise.race([waitForReplacement(), pollReceipts()]);
+        // Each hash is polled on its own, so a stalled read of one does not delay the other.
+        // The broadcast deadline aborts the other waits when one finds a valid receipt.
+        return Promise.race([waitForReplacement(), pollReceipt(() => sent), pollReceipt(() => slotHolder)]);
       }, BROADCAST_TIMEOUT_MS, requestSignal);
       if (!hash) {
         if (!attempted) return { ...ok(requestSignal?.aborted ? "Broadcast was cancelled before submission started." : "The broadcast deadline expired before submission started."), isError: true };
