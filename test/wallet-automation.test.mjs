@@ -592,6 +592,11 @@ test("a request built on the nonce a reopened request holds is sent again under 
   const takenAction = `Request ${reopened} holds the nonce this request was built on, so this request can never be sent. Send this operation under a new request ID instead.`;
   assert.equal((await f.service.operation(approved)).next_action, takenAction);
   assert.equal((await f.service.get()).pending_operations.find(op => op.request_id === approved).next_action, takenAction);
+  // Once another request uses nonce 0, the reopened request holds the account nonce, and the refusal still names it as
+  // the request that takes this one's nonce, not as one to wait for before a retry.
+  nonce = 1n;
+  await assert.rejects(f.service.send("transfer", approvedArgs), { code: "operation_pending", detail: takenAction });
+  assert.equal((await f.service.operation(approved)).next_action, takenAction);
   nonce = 2n; settled = true;
   assert.equal((await f.service.operation(reopened)).status, "confirmed");
   // Once that request settles its nonce is used, and the approved bytes still cannot be sent.
@@ -626,6 +631,9 @@ test("a request whose exact approval a policy change voided keeps its request ID
   assert.ok((await review()).approval);
   assert.equal((await review()).nonce, "1");
   assert.match((await f.service.operation(approved)).next_action, /retry with the same request ID once it settles/);
+  // Its retry builds again, so it waits for the request holding the account nonce once another request uses nonce 0.
+  nonce = 1n;
+  await assert.rejects(f.service.send("transfer", approvedArgs), { code: "operation_pending", detail: new RegExp(`^Request ${reopened} owns the account nonce;.*then retry this request$`) });
   nonce = 2n; settled = true;
   assert.equal((await f.service.operation(reopened)).status, "confirmed");
   assert.match((await f.service.operation(approved)).next_action, /retry with the same request ID once it settles/);
