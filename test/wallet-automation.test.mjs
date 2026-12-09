@@ -738,6 +738,52 @@ test("a simulation refusal whose nonce recheck the RPCs cannot answer keeps the 
   }
 });
 
+test("a block a reorg removed under any snapshot read keeps the exact approval", async t => {
+  // -32001 is neither a transport failure nor a disagreement, yet like them it says nothing about the request.
+  for (const read of ["first state", "final state", "balances"]) {
+    const f = await fixture(t), id = randomUUID(), state = f.chain.state, balances = f.chain.balances.bind(f.chain);
+    const simulate = f.chain.simulate.bind(f.chain);
+    const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+    const review = async () => (await f.service.review(id)).records[0];
+    let armed = false, simulated = false;
+    const missing = () => { armed = false; return new ResourceNotFoundRpcError(new Error("Resource not found")); };
+    f.chain.state = async () => {
+      if (armed && (read === "first state" || (read === "final state" && simulated))) throw missing();
+      return { ...await state(), nonce: 1n, deployed: true };
+    };
+    f.chain.balances = async (...input) => {
+      if (armed && read === "balances") throw missing();
+      return balances(...input);
+    };
+    f.chain.simulate = async validated => { await simulate(validated); simulated = true; };
+    assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+    await f.service.approve(id, password, digest(await review()));
+    const exact = await review();
+    armed = true; simulated = false;
+
+    await assert.rejects(f.service.send("transfer", intent), { code: "rpc_unavailable" }, read);
+    const postponed = await review();
+    assert.equal(postponed.status, "approval_required", read);
+    assert.deepEqual(postponed.approval, exact.approval, read);
+    assert.equal(f.submissions.length, 0, read);
+    assert.equal((await f.service.send("transfer", intent)).status, "submitted", read);
+    assert.equal((await review()).userOpHash, exact.userOpHash, read);
+  }
+
+  // Only an RPC answer earns a retry: a local bug in the same read still closes the request.
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state, simulate = f.chain.simulate.bind(f.chain);
+  const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  let armed = false, simulated = false;
+  f.chain.state = async () => { if (simulated) throw new Error("local bug"); return { ...await state(), nonce: 1n, deployed: true }; };
+  f.chain.simulate = async validated => { await simulate(validated); simulated = armed; };
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  await f.service.approve(id, password, digest((await f.service.review(id)).records[0]));
+  armed = true;
+  await assert.rejects(f.service.send("transfer", intent), { code: "validation_failed" });
+  armed = false; simulated = false;
+  assert.equal((await f.service.review(id)).records[0].status, "failed");
+});
+
 test("a rollback that also undoes the settlement on the rolled-back nonce names that request, not an unused nonce", async t => {
   for (const refused of [true, false]) {
     const f = await fixture(t), settledId = randomUUID(), id = randomUUID(), state = f.chain.state;
