@@ -3323,7 +3323,7 @@ test("a POST binding restored after a request that was never sent keeps its own 
   assert.deepEqual(await probes(), [before]);
 });
 
-test("a POST payment record replaces its unpaid binding, whether the payment is signed or refused", async t => {
+test("a POST payment record replaces its unpaid binding, whether the payment is signed, refused or fails to build", async t => {
   const f = await x402Fixture(t);
   const probes = () => f.store.session(async s => (await Journal.open(s)).data.probes ?? []);
   const post = { url: URL_, method: "POST", body: "{}", max_amount: "0.05" };
@@ -3336,6 +3336,13 @@ test("a POST payment record replaces its unpaid binding, whether the payment is 
   await assert.rejects(f.service.payX402({ ...post, request_id: randomUUID() }), { code: "simulation_failed" });
   assert.deepEqual(await probes(), []);
   assert.deepEqual((await f.records()).map(record => record.status), ["submitted", "failed"]);
+  // An outage while the payment is built closes its request ID as well.
+  f.chain.build = async () => { throw new BundlerUnavailableError("Bundler unreachable: connect failed"); };
+  const outageId = randomUUID();
+  await assert.rejects(f.service.payX402({ ...post, request_id: outageId }), { code: "rpc_unavailable" });
+  assert.deepEqual(await probes(), []);
+  const outage = (await f.records()).find(record => record.requestId === outageId);
+  assert.deepEqual([outage?.status, outage?.lastError], ["failed", "rpc_unavailable"]);
 });
 
 test("a payment record keeps the URL without its query values, while the seller gets the full request", async t => {
