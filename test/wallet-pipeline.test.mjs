@@ -422,6 +422,57 @@ test("a new request signs nothing if the nonce moves during the final balance re
   assert.equal(BigInt(f.submissions[0].nonce), 1n);
 });
 
+test("a late base fee increase leaves a new transfer or approved retry unsigned", async t => {
+  for (const approvedRetry of [false, true]) await t.test(approvedRetry ? "approved retry" : "new transfer", async t => {
+    const f = await fixture(t), id = randomUUID();
+    const request = approvedRetry ? { ...args(id), amount: "0.00000000000002" } : args(id);
+    const state = f.chain.state, balances = f.chain.balances, sign = f.service.signRaw.bind(f.service), build = f.chain.build;
+    let baseFee = 1n, reads = 0, signatures = 0;
+    f.chain.state = async () => {
+      const current = await state();
+      if (baseFee === current.fees.baseFeePerGas) return current;
+      return { ...current, block: current.block + 10n, blockHash: `0x${"01".repeat(32)}`, fees: { ...current.fees, baseFeePerGas: baseFee } };
+    };
+    if (approvedRetry) {
+      assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+      const [review] = (await f.service.review(id, { forApproval: true })).records;
+      await f.service.approve(id, password, digest(review));
+    }
+
+    f.chain.balances = async (...params) => {
+      const result = await balances(...params);
+      if (++reads === 2) baseFee = 3n;
+      return result;
+    };
+    f.service.signRaw = (...params) => { signatures++; return sign(...params); };
+    await assert.rejects(f.service.send("transfer", request), {
+      code: approvedRetry ? "approval_required" : "validation_failed",
+      message: /Gas fee no longer covers the current base fee/,
+    });
+    assert.equal(signatures, 0);
+    assert.equal(f.submissions.length, 0);
+    const [interrupted] = (await f.service.review(id)).records;
+    if (approvedRetry) {
+      assert.equal(interrupted.status, "approval_required");
+      assert.equal(interrupted.approval, undefined);
+      assert.equal(interrupted.operation.signature, "0x");
+    } else assert.equal(interrupted, undefined);
+
+    f.chain.build = async (wallet, intent, snapshot, deadline) => {
+      const { op } = await build(wallet, intent, snapshot, deadline);
+      op.maxFeePerGas = snapshot.fees.baseFeePerGas;
+      return { op, userOpHash: computeUserOpHash(op, MAINNET.identity.entryPoint.address, MAINNET.identity.chainId) };
+    };
+    if (approvedRetry) {
+      assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+      const [review] = (await f.service.review(id, { forApproval: true })).records;
+      await f.service.approve(id, password, digest(review));
+    }
+    assert.equal((await f.service.send("transfer", request)).status, "submitted");
+    assert.equal(signatures, 1);
+  });
+});
+
 test("approval expiry during retry leaves the unsigned request available for fresh review", async t => {
   for (const stage of ["simulation", "balance read", "signing", "funded signing"]) await t.test(stage, async t => {
     const funded = stage === "funded signing";

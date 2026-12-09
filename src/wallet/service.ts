@@ -606,7 +606,6 @@ export class WalletService {
         if (fresh.nonce !== state.nonce || fresh.deployed !== state.deployed) await refuseChangedAccount(r);
         if (r.approval && (r.approval.intentHash !== r.intentHash || r.approval.userOpHash !== validated.hash || r.approval.operationDigest !== digest(r.operation))) throw new WalletError("approval_required", "Approval no longer matches the exact operation");
         if (r.approval && r.approval.expiresAt <= Date.now()) await requireFreshReview(r, "Exact-operation approval expired");
-        if (fresh.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", "Gas fee no longer covers the current base fee");
         if (isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent, fresh);
         if (kind === "swap") await this.chain.verifySwap(s.envelope, intent, limits, fresh);
         const freshBalances = await this.spendingBalances(journal, this.balanceTokens(limits), fresh);
@@ -616,6 +615,11 @@ export class WalletService {
         const signingState = await this.recheckAccount(s, fresh, () => refuseChangedAccount(record));
         assertDeploysOnce(fresh.deployed, journal);
         assertSpendPolicyLive(limits, r);
+        if (signingState.fees.baseFeePerGas > validated.op.maxFeePerGas) {
+          const reason = "Gas fee no longer covers the current base fee";
+          if (retryingReview) await requireFreshReview(r, reason);
+          throw new WalletError("validation_failed", reason);
+        }
         const finalAssessment = assessPolicy(limits, { ...this.registryPolicy(intent), token: intent.token, tokenOut: intent.tokenOut, amount: intent.amount, to: intent.to, swap: kind === "swap", slippage: intent.slippageBps, spend: validated.spend, used: journal.used(), balances: freshBalances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
         if (hasUnapprovedViolations(r, finalAssessment)) {
           delete r.approval;
