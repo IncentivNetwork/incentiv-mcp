@@ -612,6 +612,41 @@ test("a request built on the nonce a reopened request holds is sent again under 
 });
 
 
+test("a request an RPC failure interrupted still reports the request that took its nonce", async t => {
+  const f = await fixture(t), approved = randomUUID(), reopened = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = false, stateReads = 0, failRead = 0;
+  f.chain.state = async () => {
+    if (++stateReads === failRead) throw new WalletError("rpc_unavailable", "RPC unavailable");
+    return { ...await state(), nonce, block: 12n, deployed: true };
+  };
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled && record.requestId === reopened
+    ? { transactionHash, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash: canonical } : undefined;
+  const approvedArgs = { ...args(approved), to: "0x0000000000000000000000000000000000000003" };
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "approval_required");
+  await f.service.approve(approved, password, digest((await f.service.review(approved)).records[0]));
+  assert.equal((await f.service.send("transfer", args(reopened))).status, "submitted");
+  nonce = 2n; settled = true;
+  assert.equal((await f.service.operation(reopened)).status, "confirmed");
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
+  assert.equal((await f.service.operation(reopened)).status, "submission_unknown");
+  // The precheck passes over the gap, and the account read inside preparation then fails.
+  failRead = stateReads + 3;
+  await assert.rejects(f.service.send("transfer", approvedArgs), { code: "rpc_unavailable" });
+  assert.equal((await f.service.review(approved)).records[0].lastError, "rpc_unavailable");
+
+  // Another request used nonce 0, so the reopened request holds the account nonce and takes this one's nonce. The
+  // refusal leaves the earlier error recorded, and the status still names that request rather than a retry.
+  nonce = 1n;
+  const takenAction = `Request ${reopened} holds the nonce this request was built on, so this request can never be sent. Send this operation under a new request ID instead.`;
+  await assert.rejects(f.service.send("transfer", approvedArgs), { code: "operation_pending", detail: takenAction });
+  assert.equal((await f.service.operation(approved)).next_action, takenAction);
+  assert.equal((await f.service.get()).pending_operations.find(op => op.request_id === approved).next_action, takenAction);
+  assert.equal(f.submissions.length, 1);
+});
+
 test("a request a balance read reopens on the nonce this one was built on is named as taking it", async t => {
   const f = await fixture(t), approved = randomUUID(), reopened = randomUUID(), state = f.chain.state;
   const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
