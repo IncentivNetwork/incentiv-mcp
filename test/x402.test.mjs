@@ -726,6 +726,15 @@ test("x402 skips equivalent offers whose gas estimate was rejected and tries ano
   assert.equal(estimate.mock.callCount(), 1);
   assert.equal(sign.mock.callCount(), 1);
   assert.deepEqual(f.seen.payments.map(payment => payment.accepted.payTo), [seller]);
+
+  // With no other offer, the refusal keeps the bundler's reason.
+  const state = f.chain.state.bind(f.chain);
+  f.chain.state = async (...args) => ({ ...await state(...args), deployed: true });
+  accepts.pop();
+  await assert.rejects(f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() }), {
+    code: "validation_failed",
+    message: /during gas estimation \(Bundler error -32521: Execution reverted for this recipient\); nothing was paid/,
+  });
 });
 
 test("x402 tries a later offer when the first payment window closes before signing", async t => {

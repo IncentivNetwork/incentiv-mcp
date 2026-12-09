@@ -1355,7 +1355,7 @@ export class WalletService {
         if (error instanceof BundlerEstimateRejectedError) {
           assertX402Active(signal);
           rejectedOffers.set(buildKey, validUntil);
-          firstRefusal ??= { record: r, error: new WalletError("validation_failed", "The bundler rejected the payment during gas estimation; nothing was paid") };
+          firstRefusal ??= { record: r, error: new WalletError("validation_failed", `The bundler rejected the payment during gas estimation (${error.message.slice(0, 300)}); nothing was paid`) };
           continue;
         }
         // A failure after choosing this candidate closes its request ID, as before. A size refusal skips it above.
