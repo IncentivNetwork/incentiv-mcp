@@ -479,13 +479,16 @@ export class WalletService {
         return result(r);
       }
       assertSpendPolicyLive(limits, r);
+      // A retry never rebuilds an exact approval, so once another request holds or used its nonce, a refusal that would
+      // wait for a holder says instead that it can never be sent under this ID, as its status does. The journal is read
+      // at the refusal, since a balance read can reopen a settlement on that nonce in between.
+      const takenBy = () => r && approvedNonceTaker(journal, r, digest(s.envelope.policy));
+      const waitFor = (holder: OperationRecord) => { const taken = takenBy(); return taken ? nonceTakenError(taken) : mainNoncePending(holder, "retry this request"); };
       // Read the chain only when a request is pending: a main-lane one may wait above the account nonce, which this request then fills.
       if (journal.data.records.some(o => ownsNonce(o.status))) {
-        // A retry never rebuilds an exact approval, so once another request holds its nonce the refusal says it can never
-        // be sent under this ID, as its status does, rather than naming whatever must settle first.
-        const taken = r && approvalCoveredByPolicy(r, digest(s.envelope.policy)) ? nonceTaker(journal, r) : undefined;
         const current = await this.pendingMainNonce(s, journal, "retry this request").catch((error: unknown) => {
-          throw taken && error instanceof WalletError && error.code === "operation_pending" ? new WalletError("operation_pending", nonceTakenAction(taken)) : error;
+          const taken = takenBy();
+          throw taken && error instanceof WalletError && error.code === "operation_pending" ? nonceTakenError(taken) : error;
         });
         assertDeploysOnce(current.deployed, journal);
       }
@@ -541,7 +544,7 @@ export class WalletService {
         const state = await this.chain.state(s.envelope).catch(snapshotFault);
         const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state);
         const previous = mainNonceHolder(journal, state);
-        if (previous) throw mainNoncePending(previous, "retry this request");
+        if (previous) throw waitFor(previous);
         if (isRegistryIntent(intent)) assertNoPendingRegistry(journal);
         assertDeploysOnce(state.deployed, journal);
         const used = journal.used();
@@ -596,7 +599,7 @@ export class WalletService {
         if (kind === "swap") await this.chain.verifySwap(s.envelope, intent, limits, fresh);
         const freshBalances = await this.spendingBalances(journal, this.balanceTokens(limits), fresh);
         const reopened = mainNonceHolder(journal, fresh);
-        if (reopened) throw mainNoncePending(reopened, "retry this request");
+        if (reopened) throw waitFor(reopened);
         if (isRegistryIntent(intent)) assertNoPendingRegistry(journal);
         assertDeploysOnce(fresh.deployed, journal);
         assertSpendPolicyLive(limits, r);
@@ -2363,6 +2366,7 @@ function approvedNonceTaker(journal: Journal, record: OperationRecord, policyDig
 
 /** Why a request whose exact approval was built on the nonce `taken` holds or used can never be sent under its own ID. */
 const nonceTakenAction = (taken: OperationRecord) => `Request ${taken.requestId} ${holdsMainNonce(taken) ? "holds" : "used"} the nonce this request was built on, so this request can never be sent. Send this operation under a new request ID instead.`;
+const nonceTakenError = (taken: OperationRecord) => new WalletError("operation_pending", nonceTakenAction(taken));
 
 /**
  * Why a caller that cannot fill an unused account nonce itself waits for `waiting`, which holds a nonce above it. A
