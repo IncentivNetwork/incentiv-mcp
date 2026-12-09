@@ -11,6 +11,7 @@ import {
   formatUnits,
   http,
   isAddress,
+  numberToHex,
   getAddress,
   parseUnits,
   recoverTransactionAddress,
@@ -1421,6 +1422,16 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
             return formatTransactionReceipt(receipt);
           },
         }));
+        /** viem coerces a malformed nonce, so a replacement counts only if its raw transaction holds the original's nonce slot. */
+        const accept = async (receipt: TransactionReceipt, replacedBy?: Hex) => {
+          const settled = settle(receipt, sent, replacedBy);
+          if (!settled?.replacement || !replacement) return settled;
+          const replacedHash = settled.replacement.transactionHash.toLowerCase();
+          const raw = await client.request({ method: "eth_getTransactionByHash", params: [replacedHash as Hex] }).catch(() => null);
+          return raw && typeof raw.hash === "string" && raw.hash.toLowerCase() === replacedHash
+            && typeof raw.from === "string" && raw.from.toLowerCase() === replacement.from.toLowerCase()
+            && typeof raw.nonce === "string" && raw.nonce.toLowerCase() === numberToHex(replacement.nonce) ? settled : undefined;
+        };
         const waitForReplacement = async () => {
           while (!signal.aborted) {
             let replacedBy: Hex | undefined;
@@ -1430,7 +1441,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
                 if (inSlot(transaction)) replacedBy = transaction.hash;
               },
             }).catch(() => undefined);
-            const settled = found && settle(found, sent, replacedBy);
+            const settled = found && await accept(found, replacedBy);
             if (settled) return settled;
             await sleep(RECEIPT_RETRY_MS, undefined, { signal }).catch(() => undefined);
           }
@@ -1442,7 +1453,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
             const hash = target();
             if (signal.aborted || !hash) continue;
             const found = await client.getTransactionReceipt({ hash }).catch(() => undefined);
-            const settled = found && settle(found, sent, hash === sent ? undefined : hash);
+            const settled = found && await accept(found, hash === sent ? undefined : hash);
             if (settled) return settled;
           }
         };

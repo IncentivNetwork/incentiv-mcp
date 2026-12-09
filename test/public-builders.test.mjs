@@ -831,6 +831,10 @@ test("broadcast_transaction finds a replacement after the node dropped the origi
   const client = await connect(t, new Ctx(MAINNET));
   const queries = [];
   let replacementNonce = "0x7";
+  const slotTransaction = () => ({
+    hash: replacement, nonce: replacementNonce, from: sender.address.toLowerCase(),
+    to: recipient, value: "0x0", input: "0x", blockNumber: "0xa",
+  });
   t.mock.method(globalThis, "fetch", async (_url, { body }) => {
     const { method, params, id } = JSON.parse(body);
     queries.push({ method, params });
@@ -838,11 +842,8 @@ test("broadcast_transaction finds a replacement after the node dropped the origi
     switch (method) {
       case "eth_sendRawTransaction": return reply(original);
       case "eth_blockNumber": return reply("0xa");
-      case "eth_getTransactionByHash": return reply(null);
-      case "eth_getTransactionBySenderAndNonce": return reply({
-        hash: replacement, nonce: replacementNonce, from: sender.address.toLowerCase(),
-        to: recipient, value: "0x0", input: "0x", blockNumber: "0xa",
-      });
+      case "eth_getTransactionByHash": return reply(params[0] === replacement ? slotTransaction() : null);
+      case "eth_getTransactionBySenderAndNonce": return reply(slotTransaction());
       case "eth_getTransactionReceipt": return reply(params[0] === replacement
         ? { transactionHash: replacement, blockNumber: "0xa", blockHash: hash("33"), status: "0x1", logs: [] }
         : null);
@@ -874,26 +875,29 @@ test("broadcast_transaction retries the receipt of a nonce-slot replacement whil
     maxFeePerGas: 10n, maxPriorityFeePerGas: 1n, to: recipient,
   });
   const original = keccak256(raw), replacement = hash("22");
-  for (const { slotNonce, stalled } of [{ slotNonce: "0x7" }, { slotNonce: "0x7", stalled: true }, { slotNonce: "0x8" }]) {
-    await t.test(`slot nonce ${slotNonce}${stalled ? " while the original read stalls" : ""}`, { timeout: 5_000 }, async t => {
+  // viem coerces a malformed nonce such as ["0x7"] or "0x07" to 7, so only a canonical raw nonce holds the slot.
+  const cases = [{ slotNonce: "0x7" }, { slotNonce: "0x7", stalled: true }, { slotNonce: "0x8" }, { slotNonce: ["0x7"] }, { slotNonce: "0x07" }];
+  for (const { slotNonce, stalled } of cases) {
+    await t.test(`slot nonce ${JSON.stringify(slotNonce)}${stalled ? " while the original read stalls" : ""}`, { timeout: 5_000 }, async t => {
       const client = await connect(t, new Ctx(MAINNET));
       const setTimeout = globalThis.setTimeout;
       t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) =>
-        setTimeout(callback, ms === 45_000 ? 2_500 : ms, ...args));
+        setTimeout(callback, ms === 45_000 ? 2_000 : ms, ...args));
       let indexedAt;
       let replacementReads = 0;
       let originalReads = 0;
+      const slotTransaction = {
+        hash: replacement, nonce: slotNonce, from: sender.address.toLowerCase(),
+        to: recipient, value: "0x0", input: "0x", blockNumber: "0xa",
+      };
       t.mock.method(globalThis, "fetch", async (_url, { body, signal }) => {
         const { method, params, id } = JSON.parse(body);
         const reply = result => Response.json({ jsonrpc: "2.0", id, result });
         switch (method) {
           case "eth_sendRawTransaction": return reply(original);
           case "eth_blockNumber": return reply("0xa");
-          case "eth_getTransactionByHash": return reply(null);
-          case "eth_getTransactionBySenderAndNonce": return reply({
-            hash: replacement, nonce: slotNonce, from: sender.address.toLowerCase(),
-            to: recipient, value: "0x0", input: "0x", blockNumber: "0xa",
-          });
+          case "eth_getTransactionByHash": return reply(params[0] === replacement ? slotTransaction : null);
+          case "eth_getTransactionBySenderAndNonce": return reply(slotTransaction);
           case "eth_getTransactionReceipt":
             if (params[0] !== replacement) {
               // A stalled read of the original must not hold back the replacement.
@@ -911,8 +915,9 @@ test("broadcast_transaction retries the receipt of a nonce-slot replacement whil
       });
       const result = data(await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw } }));
       assert.equal(result.transaction_hash, original);
+      // A malformed nonce passes viem, so its available receipt is read before the raw check refuses it.
+      if (slotNonce !== "0x8") assert.ok(replacementReads > 1);
       if (slotNonce === "0x7") {
-        assert.ok(replacementReads > 1);
         assert.equal(result.status, "replaced");
         assert.equal(result.replacement_transaction_hash, replacement);
         assert.equal(result.replacement_status, "confirmed");
