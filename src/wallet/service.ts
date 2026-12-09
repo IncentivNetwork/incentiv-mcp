@@ -30,6 +30,7 @@ import { MAX_RESPONSE_BYTES, recordedUrl, responseContent, unpaidContent, usdcAm
 export const WALLET_CANDIDATE_SIGNING_ENABLED = true;
 
 const APPROVAL_FLOW = "Open Portal, review and sign the connection (it is permanent: Portal and this wallet offer no way to disconnect it), then pass its approval JSON to link_agent with a new request UUID. Never sign a supplied digest.";
+const BASE_FEE_TOO_HIGH = "Gas fee no longer covers the current base fee";
 /** Local conditions that sign_agent_link reports as link_blocked. Any other error, such as a damaged journal, stays an error. */
 const LINK_CONSENT_REFUSALS = ["policy_not_configured", "wallet_locked", "policy_expired", "registry_parent_not_allowed", "wallet_release_unreviewed", "capability_manifest_unapproved", "operation_pending"];
 const linkRefusal = (status: object, [code, message]: [string, string]) => ({ ...status, link_blocked: code, next_action: `${message.replace(/\.$/, "")}. Do not ask the user to sign in Portal.` });
@@ -439,7 +440,7 @@ export class WalletService {
   }
 
   private async simulateUnsignedReview(
-    s: WalletSession, validated: ReturnType<typeof validateOperation>, state: ChainState, refuseChangedAccount: () => Promise<never>,
+    s: WalletSession, validated: ReturnType<typeof validateOperation>, state: ChainState, refuseStaleReview: (reason: string) => Promise<never>,
   ): Promise<void> {
     try {
       await this.chain.simulate(validated);
@@ -449,7 +450,8 @@ export class WalletService {
         const fresh = await this.chain.state(s.envelope).catch((error: unknown) => { throw rpcOutage(error); });
         // A lagging RPC can both reject the current nonce and still show the previous one.
         assertSnapshotNotBehind(fresh, state);
-        if (validated.op.nonce !== fresh.nonce || Boolean(validated.op.factory) === fresh.deployed) await refuseChangedAccount();
+        if (validated.op.nonce !== fresh.nonce || Boolean(validated.op.factory) === fresh.deployed) await refuseStaleReview("Account state changed");
+        if (fresh.fees.baseFeePerGas > validated.op.maxFeePerGas) await refuseStaleReview(BASE_FEE_TOO_HIGH);
       }
       throw error;
     }
@@ -543,6 +545,13 @@ export class WalletService {
         await journal.transition(record, "approval_required");
         throw new WalletError("approval_required", `${reason}. Retry with the same request ID to review the current operation`);
       };
+      const assertUsableDeadline = async (record: OperationRecord, state: ChainState): Promise<void> => {
+        const now = Math.max(Math.floor(Date.now() / 1000), state.timestamp);
+        if (!record.deadline || record.deadline > now + MIN_SWAP_REMAINING_SECONDS) return;
+        if (record.intent.kind === "link_agent") throw new WalletError("registry_approval_expired", "Portal approval expired or is too close to expiry. Obtain a fresh Portal approval and use a new request ID");
+        if (retryingReview) await requireFreshReview(record, "The swap deadline passed or is too close");
+        throw new WalletError("validation_failed", "Operation deadline is too close. Nothing was signed");
+      };
       const refuseChangedAccount = async (record: OperationRecord): Promise<never> => {
         if (!retryingReview) throw new WalletError("validation_failed", journal.saved(record)
           ? "Account state changed during build; use a new request ID after review"
@@ -588,15 +597,17 @@ export class WalletService {
         if (!covers(balances, journal, validated.spend, r)) throw new WalletError("policy_denied", "Insufficient input balance plus maximum gas payment beside other pending operations");
         r.reservation = validated.spend;
         const record = r;
-        if (retryingReview) await this.simulateUnsignedReview(s, validated, state, () => refuseChangedAccount(record));
+        if (retryingReview) await this.simulateUnsignedReview(s, validated, state, reason => requireFreshReview(record, reason));
         else await this.chain.simulate(validated);
         assertSpendPolicyLive(limits, r);
         if (hasUnapprovedViolations(r, assessment)) {
+          let reviewState = state;
           if (retryingReview) {
-            const fresh = await this.chain.state(s.envelope);
-            assertSnapshotNotBehind(fresh, state);
-            if (!matchesAccountState(r.operation, fresh)) await refuseChangedAccount(r);
+            reviewState = await this.chain.state(s.envelope);
+            assertSnapshotNotBehind(reviewState, state);
+            if (!matchesAccountState(r.operation, reviewState)) await refuseChangedAccount(r);
           }
+          await assertUsableDeadline(r, reviewState);
           delete r.approval;
           return await review(r, assessment);
         }
@@ -615,10 +626,10 @@ export class WalletService {
         const signingState = await this.recheckAccount(s, fresh, () => refuseChangedAccount(record));
         assertDeploysOnce(fresh.deployed, journal);
         assertSpendPolicyLive(limits, r);
+        await assertUsableDeadline(r, signingState);
         if (signingState.fees.baseFeePerGas > validated.op.maxFeePerGas) {
-          const reason = "Gas fee no longer covers the current base fee";
-          if (retryingReview) await requireFreshReview(r, reason);
-          throw new WalletError("validation_failed", reason);
+          if (retryingReview) await requireFreshReview(r, BASE_FEE_TOO_HIGH);
+          throw new WalletError("validation_failed", BASE_FEE_TOO_HIGH);
         }
         const finalAssessment = assessPolicy(limits, { ...this.registryPolicy(intent), token: intent.token, tokenOut: intent.tokenOut, amount: intent.amount, to: intent.to, swap: kind === "swap", slippage: intent.slippageBps, spend: validated.spend, used: journal.used(), balances: freshBalances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
         if (hasUnapprovedViolations(r, finalAssessment)) {
@@ -631,10 +642,11 @@ export class WalletService {
         }
         await this.canSubmit(s, r);
         if (r.approval && r.approval.expiresAt <= Date.now()) await requireFreshReview(r, "Exact-operation approval expired");
-        if (r.deadline && r.deadline <= Math.floor(Date.now() / 1000) + MIN_SWAP_REMAINING_SECONDS) throw new WalletError("validation_failed", "Operation deadline is too close");
+        if (r.deadline) await assertUsableDeadline(r, signingState);
         const signature = await this.signRaw(s, validated.hash);
         await this.canSubmit(s, r);
         if (r.approval && r.approval.expiresAt <= Date.now()) await requireFreshReview(r, "Exact-operation approval expired");
+        if (r.deadline) await assertUsableDeadline(r, signingState);
         r.operation!.signature = signature;
         // The receipt search starts here if the bundler cannot report this operation.
         r.fromBlock = signingState.block.toString();
@@ -1658,13 +1670,14 @@ export class WalletService {
         await clearUnsignedApproval();
         throw new WalletError("approval_required", "The reviewed swap deadline passed or is too close. Retry with the same request ID to review a fresh swap");
       };
-      const refuseChangedAccount = async (): Promise<never> => {
+      const refuseStaleReview = async (reason: string): Promise<never> => {
         if (retry) throw new WalletError("operation_pending", "Account state changed. Check the signed request status and reconcile its nonce before retrying");
         clearUnsignedReview(r);
         r.sequence = ++journal.data.sequence;
         await journal.save();
-        throw new WalletError("approval_required", "Account state changed. Retry with the same request ID to review the current operation");
+        throw new WalletError("approval_required", `${reason}. Retry with the same request ID to review the current operation`);
       };
+      const refuseChangedAccount = () => refuseStaleReview("Account state changed");
       if (usableUntil <= Date.now()) await refuseExpiredReview();
       const state = await this.chain.state(s.envelope);
       if (usableUntil <= Math.max(Date.now(), state.timestamp * 1000)) await refuseExpiredReview();
@@ -1673,7 +1686,7 @@ export class WalletService {
       const validated = validateOperation(this.ctx.config, s.envelope, r.intent, unsigned, { nonce: state.nonce, deployed: state.deployed, hash: r.userOpHash, deadline: r.deadline });
       if (isRegistryIntent(r.intent)) await this.chain.verifyRegistry(s.envelope, r.intent, state);
       if (r.intent.kind === "swap") await this.chain.verifySwap(s.envelope, r.intent, limits, state);
-      if (!retry) await this.simulateUnsignedReview(s, validated, state, refuseChangedAccount);
+      if (!retry) await this.simulateUnsignedReview(s, validated, state, refuseStaleReview);
       else await this.chain.simulate(validated);
       assertSpendPolicyLive(limits, r);
       // Simulation can outlast the snapshot used for the initial review checks.
@@ -1687,12 +1700,13 @@ export class WalletService {
       assertSpendPolicyLive(limits, r, approvedAt);
       assertReviewCurrent(r, approvedAt);
       if (usableUntil <= Math.max(approvedAt, approvalState.timestamp * 1000)) await refuseExpiredReview();
+      if (!retry && approvalState.fees.baseFeePerGas > validated.op.maxFeePerGas) await refuseStaleReview(BASE_FEE_TOO_HIGH);
       // An exact funded-test retry already owns this reservation.
       if (ownsNonce(r.status)) for (const [token, amount] of Object.entries(pendingReservation(r))) addSpend(used, token, -BigInt(amount));
       const assessment = assessPolicy(limits, { ...this.registryPolicy(r.intent), token: r.intent.token, tokenOut: r.intent.tokenOut, amount: r.intent.amount, to: r.intent.to, swap: r.intent.kind === "swap", slippage: r.intent.slippageBps, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: r.intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
       if (liveTest) {
         if (assessment.reasons.length || Object.entries(validated.spend).some(([token, amount]) => BigInt(balances[token] ?? "0") < BigInt(amount))) throw new WalletError("policy_denied", "A funded test must satisfy every policy and balance limit; it cannot approve exceptions");
-        if (approvalState.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", "Reviewed gas fee no longer covers the current base fee");
+        if (retry && approvalState.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", "Reviewed gas fee no longer covers the current base fee");
       } else if (hasUnreviewedExceptions(r, assessment)) {
         await clearUnsignedApproval();
         throw new WalletError("approval_required", "New policy exceptions are required. Retry with the same request ID to review the current operation");

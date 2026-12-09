@@ -593,6 +593,44 @@ test("a simulation rejection beside a lagging read that shows the previous nonce
   });
 });
 
+test("a base fee increase during simulation keeps an unsigned request reviewable", async t => {
+  for (const stage of ["approved send retry", "terminal approval with rejected simulation", "terminal approval with successful simulation"]) await t.test(stage, async t => {
+    const f = await fixture(t), id = randomUUID();
+    const request = { ...args(id), amount: "0.00000000000002" };
+    const state = f.chain.state, simulate = f.chain.simulate;
+    let feeRose = false;
+    f.chain.state = async () => {
+      const current = await state();
+      if (!feeRose) return current;
+      return { ...current, block: current.block + 10n, blockHash: `0x${"01".repeat(32)}`, fees: { ...current.fees, baseFeePerGas: 3n } };
+    };
+    assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+    const [review] = (await f.service.review(id, { forApproval: true })).records;
+    const retry = stage === "approved send retry";
+    if (retry) await f.service.approve(id, password, digest(review));
+
+    f.chain.simulate = async () => {
+      feeRose = true;
+      if (stage !== "terminal approval with successful simulation") throw new WalletError("simulation_failed", "The operation failed simulation");
+    };
+    await assert.rejects(retry ? f.service.send("transfer", request) : f.service.approve(id, password, digest(review)),
+      { code: "approval_required", message: /Gas fee no longer covers the current base fee.*same request ID/ });
+    const [interrupted] = (await f.service.review(id)).records;
+    assert.equal(interrupted.status, "approval_required");
+    assert.equal(interrupted.approval, undefined);
+    assert.equal(interrupted.reviewPolicyDigest, undefined);
+    assert.equal(interrupted.operation.signature, "0x");
+    assert.equal(f.submissions.length, 0);
+
+    feeRose = false;
+    f.chain.simulate = simulate;
+    assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+    const [refreshed] = (await f.service.review(id, { forApproval: true })).records;
+    await f.service.approve(id, password, digest(refreshed));
+    assert.equal((await f.service.send("transfer", request)).status, "submitted");
+  });
+});
+
 test("an approved retry waits if the final account read no longer supports the balance snapshot", async t => {
   for (const finalRead of ["same-height reorg", "next block after reorg", "lagging head", "next canonical block"]) await t.test(finalRead, async t => {
     const f = await fixture(t), id = randomUUID();

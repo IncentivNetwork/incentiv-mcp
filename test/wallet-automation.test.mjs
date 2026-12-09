@@ -328,8 +328,8 @@ test("in-policy swaps sign automatically and recheck the route before signing an
   });
 });
 
-test("an expired swap re-approval can be reviewed under the same request ID", async t => {
-  for (const expiredBeforeApproval of [true, false]) await t.test(expiredBeforeApproval ? "already expired" : "expires in simulation", async t => {
+test("an unsigned swap near its deadline can be reviewed under the same request ID", async t => {
+  for (const stage of ["before re-approval", "during re-approval simulation", "at the final send snapshot"]) await t.test(stage, async t => {
     const f = await fixture(t), id = randomUUID(), ctx = new Ctx(MAINNET);
     const input = { address: "native", decimals: 18, symbol: "CENT" };
     const output = { address: MAINNET.manifest.canonicalTokens.USDC.address.toLowerCase(), decimals: 18, symbol: "USDC" };
@@ -351,12 +351,29 @@ test("an expired swap re-approval can be reviewed under the same request ID", as
     const [approved] = (await f.service.review(id, { forApproval: true })).records;
     assert.ok(now < approved.approval.expiresAt);
 
-    const simulate = f.chain.simulate;
-    if (expiredBeforeApproval) now = approved.deadline * 1000;
-    else f.chain.simulate = async () => { now = approved.deadline * 1000; };
-    await assert.rejects(f.service.approve(id, password, digest(approved)),
-      { code: "approval_required", message: /reviewed swap deadline.*same request ID/ });
+    const simulate = f.chain.simulate, state = f.chain.state, balances = f.chain.balances;
+    if (stage === "at the final send snapshot") {
+      now = (approved.deadline - 12) * 1000;
+      let reads = 0, signatures = 0;
+      const sign = f.service.signRaw.bind(f.service);
+      f.service.signRaw = (...args) => { signatures++; return sign(...args); };
+      f.chain.balances = async (...args) => { const result = await balances(...args); reads++; return result; };
+      f.chain.state = async () => {
+        const current = await state();
+        return reads < 2 ? current : { ...current, block: current.block + 1n, blockHash: `0x${"01".repeat(32)}`, timestamp: approved.deadline - 10 };
+      };
+      await assert.rejects(f.service.send("swap", request),
+        { code: "approval_required", message: /swap deadline.*same request ID/ });
+      assert.equal(signatures, 0);
+    } else {
+      if (stage === "before re-approval") now = approved.deadline * 1000;
+      else f.chain.simulate = async () => { now = approved.deadline * 1000; };
+      await assert.rejects(f.service.approve(id, password, digest(approved)),
+        { code: "approval_required", message: /reviewed swap deadline.*same request ID/ });
+    }
     f.chain.simulate = simulate;
+    f.chain.state = state;
+    f.chain.balances = balances;
     const [stale] = (await f.service.review(id)).records;
     assert.equal(stale.approval, undefined);
     assert.equal(stale.status, "approval_required");
