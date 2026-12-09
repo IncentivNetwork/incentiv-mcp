@@ -596,6 +596,41 @@ test("a request built on the nonce a reopened request holds is sent again under 
   assert.equal(f.submissions.length, 1);
 });
 
+test("a reopened request later in the queue still takes the nonce this one was built on", async t => {
+  const f = await fixture(t), approved = randomUUID(), lower = randomUUID(), same = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = new Set();
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled.has(record.requestId)
+    ? { transactionHash, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash: canonical } : undefined;
+  const approvedArgs = { ...args(approved), to: "0x0000000000000000000000000000000000000003" };
+
+  // Nonce 1 is spent and settles, so the approved request is built on nonce 2, which another request then spends.
+  assert.equal((await f.service.send("transfer", args(lower))).status, "submitted");
+  nonce = 2n; settled.add(lower);
+  assert.equal((await f.service.operation(lower)).status, "confirmed");
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "approval_required");
+  const [review] = (await f.service.review(approved)).records;
+  await f.service.approve(approved, password, digest(review));
+  assert.equal(review.nonce, "2");
+  assert.equal((await f.service.send("transfer", args(same))).status, "submitted");
+  assert.equal(BigInt(f.submissions.at(-1).nonce), 2n);
+  nonce = 3n; settled.add(same);
+  assert.equal((await f.service.operation(same)).status, "confirmed");
+
+  // A reorg takes the account back to nonce 0 and reopens both, so the earlier one is no longer the one that takes nonce 2.
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = new Set();
+  assert.equal((await f.service.operation(lower)).status, "submission_unknown");
+  assert.equal((await f.service.operation(same)).status, "submission_unknown");
+  await assert.rejects(f.service.send("transfer", approvedArgs), {
+    code: "operation_pending",
+    message: new RegExp(`retry request ${lower}; request ${same} then takes the nonce this request was built on, so send this operation under a new request ID$`),
+  });
+  assert.equal(f.submissions.length, 2);
+});
+
 test("a simulation refusal caused by a nonce rollback keeps the exact approval too", async t => {
   const f = await fixture(t), id = randomUUID(), state = f.chain.state;
   const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };

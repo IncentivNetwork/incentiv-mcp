@@ -2153,14 +2153,19 @@ function lagging(record: OperationRecord, state: Pick<ChainState, "block">): boo
  * Why a request above an unused account nonce waits: another request has to use that nonce, then the waiting ones go
  * in nonce order. Only an operation the user asked for may fill it, since every waiting request is still live and a
  * repeat of one under a new request ID would pay twice. A request built on the nonce another waiting request holds
- * can never be sent, so it is sent again under a new request ID instead.
+ * can never be sent, so it is sent again under a new request ID instead, wherever that request sits in the queue.
  */
-function nonceGap(earliest: OperationRecord | undefined, record: OperationRecord, next: string) {
-  const waiting = earliest && earliest !== record && BigInt(earliest.nonce!) <= BigInt(record.nonce!) ? earliest : undefined;
-  const then = !waiting ? next
-    : BigInt(waiting.nonce!) === BigInt(record.nonce!)
-      ? `${resendStep(waiting)}, which takes the nonce this request was built on, so send this operation under a new request ID`
-      : `${resendStep(waiting)}, then ${next}`;
+function nonceGap(journal: Journal, earliest: OperationRecord | undefined, record: OperationRecord, next: string) {
+  const nonce = BigInt(record.nonce!);
+  const waiting = earliest && earliest !== record && BigInt(earliest.nonce!) <= nonce ? earliest : undefined;
+  const taken = journal.data.records.find(o => o !== record && holdsMainNonce(o) && BigInt(o.nonce!) === nonce);
+  const takes = "takes the nonce this request was built on, so send this operation under a new request ID";
+  const then = !waiting ? (taken ? `request ${taken.requestId} ${takes}` : next)
+    : taken === waiting
+      ? `${resendStep(waiting)}, which ${takes}`
+      : taken
+        ? `${resendStep(waiting)}; request ${taken.requestId} then ${takes}`
+        : `${resendStep(waiting)}, then ${next}`;
   return new WalletError("operation_pending", `An earlier nonce is still unused, so this request cannot be sent yet. Another request can use that nonce, but only one the user needs, never a repeat of a recorded request under a new request ID; once it settles, ${then}`);
 }
 
@@ -2202,7 +2207,7 @@ function assertCurrentNonce(journal: Journal, record: OperationRecord, state: Ch
   // Every pending main-lane request also waits above the account nonce, unless the head only lags (as in
   // mainNonceHolder). No pending request holds the unused nonce either, so nothing settles until one uses it.
   const gap = main && !anyLagging(journal, state) && (!earlier || BigInt(earlier.nonce!) > state.nonce);
-  if (gap) throw nonceGap(earlier, record, next);
+  if (gap) throw nonceGap(journal, earlier, record, next);
   if (earlier && BigInt(earlier.nonce!) < nonce) throw mainNoncePending(earlier, next);
   throw new WalletError("operation_pending", "An earlier nonce is still unused; wait for it to settle before retrying");
 }
