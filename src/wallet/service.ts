@@ -446,8 +446,8 @@ export class WalletService {
     } catch (error) {
       if (error instanceof WalletError && error.code === "simulation_failed") {
         // A rejection may arrive before the normal post-simulation account check.
-        const fresh = await this.chain.state(s.envelope).catch(() => undefined);
-        if (fresh && (validated.op.nonce !== fresh.nonce || Boolean(validated.op.factory) === fresh.deployed)) await refuseChangedAccount();
+        const fresh = await this.chain.state(s.envelope).catch((error: unknown) => { throw rpcOutage(error); });
+        if (validated.op.nonce !== fresh.nonce || Boolean(validated.op.factory) === fresh.deployed) await refuseChangedAccount();
       }
       throw error;
     }
@@ -1621,7 +1621,9 @@ export class WalletService {
       };
       const refuseChangedAccount = async (): Promise<never> => {
         if (retry) throw new WalletError("operation_pending", "Account state changed. Check the signed request status and reconcile its nonce before retrying");
-        await clearUnsignedApproval();
+        clearUnsignedReview(r);
+        r.sequence = ++journal.data.sequence;
+        await journal.save();
         throw new WalletError("approval_required", "Account state changed. Retry with the same request ID to review the current operation");
       };
       if (usableUntil <= Date.now()) await refuseExpiredReview();

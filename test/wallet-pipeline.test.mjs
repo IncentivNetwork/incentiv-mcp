@@ -273,6 +273,8 @@ test("a changed account invalidates an unsigned exact approval and allows a fres
       const [stale] = (await f.service.review(id)).records;
       assert.equal(stale.approval, undefined);
       assert.equal(stale.status, "approval_required");
+      assert.equal(stale.reviewPolicyDigest, undefined);
+      await assert.rejects(f.service.review(id, { forApproval: true }), /retry it with the same request ID/);
     }
     if (change.includes("direct-retry simulation")) {
       f.chain.simulate = async () => {
@@ -305,6 +307,42 @@ test("a changed account invalidates an unsigned exact approval and allows a fres
     assert.equal((await f.service.send("transfer", request)).status, "submitted");
     assert.equal(f.submissions.length, 1);
   });
+});
+
+test("an unavailable account recheck after simulation failure keeps the approved request retryable", async t => {
+  const f = await fixture(t), id = randomUUID();
+  const request = { ...args(id), amount: "0.00000000000002" };
+  const state = f.chain.state, simulate = f.chain.simulate;
+  let nonce = 0n, unavailable = false;
+  f.chain.state = async () => {
+    if (unavailable) throw new RpcDisagreementError("RPCs disagree about the current account state");
+    return { ...await state(), nonce, deployed: true };
+  };
+  assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+  const [review] = (await f.service.review(id, { forApproval: true })).records;
+  await f.service.approve(id, password, digest(review));
+  const [approved] = (await f.service.review(id, { forApproval: true })).records;
+
+  f.chain.simulate = async () => {
+    nonce = 1n;
+    unavailable = true;
+    throw new WalletError("simulation_failed", "Reviewed nonce changed");
+  };
+  await assert.rejects(f.service.send("transfer", request), { code: "rpc_unavailable" });
+  const [interrupted] = (await f.service.review(id)).records;
+  assert.equal(interrupted.status, "approval_required");
+  assert.equal(interrupted.approval.operationDigest, approved.approval.operationDigest);
+  assert.equal(f.submissions.length, 0);
+
+  unavailable = false;
+  f.chain.simulate = simulate;
+  assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+  const [fresh] = (await f.service.review(id, { forApproval: true })).records;
+  assert.equal(fresh.nonce, "1");
+  assert.equal(fresh.approval, undefined);
+  await f.service.approve(id, password, digest(fresh));
+  assert.equal((await f.service.send("transfer", request)).status, "submitted");
+  assert.equal(f.submissions.length, 1);
 });
 
 test("repeated account changes keep an interrupted unsigned review retryable", async t => {
