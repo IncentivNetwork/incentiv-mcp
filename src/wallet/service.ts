@@ -532,7 +532,9 @@ export class WalletService {
         throw new WalletError("approval_required", `${reason}. Retry with the same request ID to review the current operation`);
       };
       const refuseChangedAccount = async (record: OperationRecord): Promise<never> => {
-        if (!retryingReview) throw new WalletError("validation_failed", "Account state changed during build; use a new request ID after review");
+        if (!retryingReview) throw new WalletError("validation_failed", journal.saved(record)
+          ? "Account state changed during build; use a new request ID after review"
+          : "Account state changed during build. Nothing was signed or recorded; retry with the same request ID");
         return requireFreshReview(record, "Account state changed");
       };
       // A new review request is refused, unjournaled, once too many already await review.
@@ -580,6 +582,7 @@ export class WalletService {
         if (hasUnapprovedViolations(r, assessment)) {
           if (retryingReview) {
             const fresh = await this.chain.state(s.envelope);
+            assertSnapshotNotBehind(fresh, state);
             if (!matchesAccountState(r.operation, fresh)) await refuseChangedAccount(r);
           }
           delete r.approval;
@@ -587,6 +590,7 @@ export class WalletService {
         }
         // Check whether the account changed before applying the approval's expiry to the old operation.
         const fresh = await this.chain.state(s.envelope);
+        assertSnapshotNotBehind(fresh, state);
         if (fresh.nonce !== state.nonce || fresh.deployed !== state.deployed) await refuseChangedAccount(r);
         if (r.approval && (r.approval.intentHash !== r.intentHash || r.approval.userOpHash !== validated.hash || r.approval.operationDigest !== digest(r.operation))) throw new WalletError("approval_required", "Approval no longer matches the exact operation");
         if (r.approval && r.approval.expiresAt <= Date.now()) await requireFreshReview(r, "Exact-operation approval expired");
@@ -609,10 +613,9 @@ export class WalletService {
         }
         // Balance and registry reads can outlast the account snapshot used above, for a new request as for a retry.
         const signingState = await this.chain.state(s.envelope);
+        // A lagging or reorged read is an RPC problem, not an account change, so it is classified first.
+        assertSnapshotNotBehind(signingState, fresh);
         if (signingState.nonce !== fresh.nonce || signingState.deployed !== fresh.deployed) await refuseChangedAccount(r);
-        if (signingState.block < fresh.block || (signingState.block === fresh.block && signingState.blockHash !== fresh.blockHash)) {
-          throw new RpcDisagreementError("RPC signing state no longer matches the wallet balance snapshot");
-        }
         if (signingState.block > fresh.block) await this.chain.assertCanonicalSnapshot(fresh).catch(rethrowSnapshotError);
         await this.canSubmit(s, r);
         if (r.approval && r.approval.expiresAt <= Date.now()) await requireFreshReview(r, "Exact-operation approval expired");
@@ -1663,6 +1666,7 @@ export class WalletService {
       assertSpendPolicyLive(limits, r);
       // Simulation can outlast the snapshot used for the initial review checks.
       const fresh = await this.chain.state(s.envelope);
+      assertSnapshotNotBehind(fresh, state);
       if (fresh.nonce !== state.nonce || fresh.deployed !== state.deployed) await refuseChangedAccount();
       const balances = await this.spendingBalances(journal, this.balanceTokens(limits), fresh), used = journal.used();
       // The policy or reviewed deadline may expire while these reads run.
@@ -1983,6 +1987,13 @@ export function assertNeedsApproval(r: OperationRecord) {
 function hasUnreviewedExceptions(record: OperationRecord, assessment: PolicyAssessment) {
   return assessment.reasons.some(reason => !record.reasons?.includes(reason))
     || assessment.dailyLimitAssets.some(asset => !record.reviewDailyLimitAssets?.includes(asset));
+}
+
+/** A later read below, or beside, the snapshot it follows comes from a lagging RPC or a reorg, so a retry reads again. */
+function assertSnapshotNotBehind(later: Pick<ChainState, "block" | "blockHash">, earlier: Pick<ChainState, "block" | "blockHash">): void {
+  if (later.block < earlier.block || (later.block === earlier.block && later.blockHash !== earlier.blockHash)) {
+    throw new RpcDisagreementError("RPC account state is behind the snapshot this operation was checked against");
+  }
 }
 
 function clearUnsignedReview(record: OperationRecord): void {
