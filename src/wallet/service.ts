@@ -438,7 +438,7 @@ export class WalletService {
     record.operation = userOpToJson(built.op); record.userOpHash = built.userOpHash; record.nonce = built.op.nonce.toString();
   }
 
-  private async simulateApprovedOperation(
+  private async simulateUnsignedReview(
     s: WalletSession, validated: ReturnType<typeof validateOperation>, refuseChangedAccount: () => Promise<never>,
   ): Promise<void> {
     try {
@@ -494,6 +494,7 @@ export class WalletService {
       if (journal.data.records.some(o => ownsNonce(o.status))) assertDeploysOnce((await this.chain.state(s.envelope).catch((error: unknown) => { throw rpcOutage(error); })).deployed, journal);
       // Rejected new registry requests must not consume journal capacity. An existing record is checked below, where a failure closes it.
       const existing = !!r;
+      const retryingReview = r?.status === "approval_required" || (r?.status === "preparing" && r.operation !== undefined);
       // An unsigned review still needs room for signed bytes and eventual settlement.
       if (r) await journal.reserveNewOperation(now);
       if (!existing && intent.kind === "link_agent") {
@@ -518,9 +519,8 @@ export class WalletService {
       const draft = !r && transferOrSwap;
       if (draft) { await journal.reserveNewOperation(); journal.pruneUnsigned(now); }
       r ??= draft ? journal.draft(requestId, intent) : await journal.create(requestId, intent);
-      const reviewedRetry = !!r.approval;
       const refuseChangedAccount = async (record: OperationRecord): Promise<never> => {
-        if (!reviewedRetry) throw new WalletError("validation_failed", "Account state changed during build; use a new request ID after review");
+        if (!retryingReview) throw new WalletError("validation_failed", "Account state changed during build; use a new request ID after review");
         clearUnsignedReview(record);
         await journal.transition(record, "approval_required");
         throw new WalletError("approval_required", "Account state changed. Retry with the same request ID to review the current operation");
@@ -564,10 +564,14 @@ export class WalletService {
         if (!covers(balances, journal, validated.spend, r)) throw new WalletError("policy_denied", "Insufficient input balance plus maximum gas payment beside other pending operations");
         r.reservation = validated.spend;
         const record = r;
-        if (reviewedRetry) await this.simulateApprovedOperation(s, validated, () => refuseChangedAccount(record));
+        if (retryingReview) await this.simulateUnsignedReview(s, validated, () => refuseChangedAccount(record));
         else await this.chain.simulate(validated);
         assertSpendPolicyLive(limits, r);
         if (hasUnapprovedViolations(r, assessment)) {
+          if (retryingReview) {
+            const fresh = await this.chain.state(s.envelope);
+            if (!matchesAccountState(r.operation, fresh)) await refuseChangedAccount(r);
+          }
           delete r.approval;
           return await review(r, assessment);
         }
@@ -1628,7 +1632,7 @@ export class WalletService {
       const validated = validateOperation(this.ctx.config, s.envelope, r.intent, unsigned, { nonce: state.nonce, deployed: state.deployed, hash: r.userOpHash, deadline: r.deadline });
       if (isRegistryIntent(r.intent)) await this.chain.verifyRegistry(s.envelope, r.intent, state);
       if (r.intent.kind === "swap") await this.chain.verifySwap(s.envelope, r.intent, limits, state);
-      if (!retry && r.approval) await this.simulateApprovedOperation(s, validated, refuseChangedAccount);
+      if (!retry && r.approval) await this.simulateUnsignedReview(s, validated, refuseChangedAccount);
       else await this.chain.simulate(validated);
       assertSpendPolicyLive(limits, r);
       // Simulation can outlast the snapshot used for the initial review checks.

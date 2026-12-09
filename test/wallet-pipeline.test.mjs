@@ -307,6 +307,39 @@ test("a changed account invalidates an unsigned exact approval and allows a fres
   });
 });
 
+test("repeated account changes keep an interrupted unsigned review retryable", async t => {
+  const f = await fixture(t), id = randomUUID();
+  const request = { ...args(id), amount: "0.00000000000002" };
+  const state = f.chain.state;
+  let nonce = 0n;
+  f.chain.state = async () => ({ ...await state(), nonce, deployed: true });
+
+  assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+  const [review] = (await f.service.review(id, { forApproval: true })).records;
+  await f.service.approve(id, password, digest(review));
+
+  const simulate = f.chain.simulate;
+  f.chain.simulate = async () => { nonce++; };
+  for (const expected of [1n, 2n]) {
+    await assert.rejects(f.service.send("transfer", request), {
+      code: "approval_required", message: /Account state changed.*same request ID/,
+    });
+    assert.equal(nonce, expected);
+    const [interrupted] = (await f.service.review(id)).records;
+    assert.equal(interrupted.status, "approval_required");
+    assert.equal(interrupted.approval, undefined);
+    assert.equal(interrupted.operation.signature, "0x");
+  }
+  assert.equal(f.submissions.length, 0);
+  f.chain.simulate = simulate;
+  assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+  const [refreshed] = (await f.service.review(id, { forApproval: true })).records;
+  assert.equal(refreshed.nonce, "2");
+  await f.service.approve(id, password, digest(refreshed));
+  assert.equal((await f.service.send("transfer", request)).status, "submitted");
+  assert.equal(f.submissions.length, 1);
+});
+
 test("a new daily limit violation under the same policy needs review before signing", async t => {
   const f = await fixture(t), id = randomUUID();
   const transfer = { ...args(id), amount: "0.00000000000002" };
