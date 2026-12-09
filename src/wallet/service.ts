@@ -57,6 +57,8 @@ type X402OfferSearch = {
   nextOffer: number;
   contextDigest?: Hex;
   restarts: number;
+  /** New builds in every batch and restart of this purchase. */
+  builds: number;
   firstRefusal?: { record: OperationRecord; error: WalletError };
 };
 // This also lets the same process recover a flight if a lock timeout interrupted its final cleanup.
@@ -1185,7 +1187,7 @@ export class WalletService {
     await bind("payment_required");
     const search = {
       required, listedAtSend,
-      paymentId: `0x${randomBytes(32).toString("hex")}` as Hex, nextOffer: 0, restarts: 0,
+      paymentId: `0x${randomBytes(32).toString("hex")}` as Hex, nextOffer: 0, restarts: 0, builds: 0,
     };
     return this.prepareX402Offers(s, journal, requestId, req, request, maxAmount, gasToken, search, signal);
   }
@@ -1238,7 +1240,7 @@ export class WalletService {
       validUntil: number; laneNonce: bigint; prepared: Awaited<ReturnType<WalletChain["build"]>>;
     }>();
     const rejectedOffers = new Map<string, number>();
-    let firstRefusal = search.firstRefusal, built = 0;
+    let firstRefusal = search.firstRefusal, built = 0, untried = false;
     const clearProbe = () => {
       if (journal.data.probes) journal.data.probes = journal.data.probes.filter(p => p.requestId !== requestId);
     };
@@ -1274,13 +1276,18 @@ export class WalletService {
       // Every offer's terms were sized above, so a record that cannot be kept is the request's, not this offer's.
       if (!parsed.success) throw new WalletError("x402_invalid_response", "The resource's payment terms or URL are too large to record; nothing was paid");
       const intent = parsed.data;
-      // Release the wallet between batches while keeping the same authenticated purchase flight and price order.
-      if (!cached && ++built > MAX_X402_BUILDS_PER_BATCH) {
-        search.nextOffer = index;
-        search.firstRefusal = firstRefusal;
-        const prepareOffers: X402Prepare = (current, history) =>
-          this.prepareX402Offers(current, history, requestId, req, request, maxAmount, gasToken, search, signal);
-        return { prepareOffers };
+      if (!cached) {
+        // The seller sets how many offers there are, so one purchase builds a bounded number of operations.
+        if (search.builds >= MAX_X402_BUILDS_PER_PURCHASE) { untried = true; break; }
+        // Release the wallet between batches while keeping the same authenticated purchase flight and price order.
+        if (++built > MAX_X402_BUILDS_PER_BATCH) {
+          search.nextOffer = index;
+          search.firstRefusal = firstRefusal;
+          const prepareOffers: X402Prepare = (current, history) =>
+            this.prepareX402Offers(current, history, requestId, req, request, maxAmount, gasToken, search, signal);
+          return { prepareOffers };
+        }
+        search.builds++;
       }
       const r = journal.draft(requestId, intent);
       try {
@@ -1372,7 +1379,8 @@ export class WalletService {
       await journal.transition(record, "failed");
       throw error;
     }
-    throw new WalletError("x402_invalid_response", `The prepared payment terms and request headers are too large to send for the eligible offers; nothing was paid. Retry with the same request ID and fewer or shorter headers`);
+    const checked = untried ? `the cheapest eligible offers, and costlier offers were left untried after ${MAX_X402_BUILDS_PER_PURCHASE} payment builds` : "the eligible offers";
+    throw new WalletError("x402_invalid_response", `The prepared payment terms and request headers are too large to send for ${checked}; nothing was paid. Retry with the same request ID and fewer or shorter headers`);
   }
 
   /**
@@ -2077,6 +2085,8 @@ const answerAdvice = (req: X402Request) => replayable(req) ? "retry this request
 const PAID_REQUEST_TIMEOUT_MS = 90_000;
 /** Limit new builds per wallet session so the remaining offers can be checked after releasing the lock. */
 const MAX_X402_BUILDS_PER_BATCH = 6;
+/** Distinct payment operations built and checked for one purchase, across batches and restarts, before the remaining offers are left untried. */
+const MAX_X402_BUILDS_PER_PURCHASE = 5 * MAX_X402_BUILDS_PER_BATCH;
 const MAX_X402_SEARCH_RESTARTS = 2;
 /** Quotes and unpaid purchase requests share a 30-second timeout. */
 const UNPAID_REQUEST_TIMEOUT_MS = 30_000;

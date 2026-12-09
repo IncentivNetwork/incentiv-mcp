@@ -1051,6 +1051,53 @@ test("x402 finishes searching when every distinct offer fails simulation", async
   assert.deepEqual((await f.records()).map(record => record.status), ["failed"]);
 });
 
+test("x402 builds at most 30 offers for one purchase", async t => {
+  for (const restart of [false, true]) await t.test(restart ? "offers checked again after a restart" : "offers that fail simulation", async t => {
+    const f = await x402Fixture(t), mock = f.service.http, build = f.chain.build, balances = f.chain.balances;
+    const accepts = Array.from({ length: 40 }, (_, i) => ({ ...requirements, payTo: `0x${(i + 16).toString(16).padStart(40, "0")}` }));
+    f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+      status: 402, headers: {}, body: Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: URL_ }, accepts })), truncated: false,
+    });
+    const built = [];
+    let simulated = 0;
+    f.chain.build = (...params) => {
+      built.push(params[1].to);
+      // Funds change after the fourth batch, so the next batch starts again from the cheapest offer.
+      if (restart && built.length === 24) f.chain.balances = async (...args) => ({ ...await balances(...args), native: "2000000" });
+      return build(...params);
+    };
+    f.chain.simulate = async () => { simulated++; throw new WalletError("simulation_failed", "Recipient failed transfer gate simulation"); };
+    await assert.rejects(f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() }),
+      { code: "simulation_failed" });
+    const payTo = accepts.map(offer => offer.payTo.toLowerCase());
+    assert.deepEqual(built, restart ? [...payTo.slice(0, 24), ...payTo.slice(0, 6)] : payTo.slice(0, 30));
+    assert.equal(simulated, 30);
+    assert.deepEqual((await f.records()).map(record => record.status), ["failed"]);
+  });
+
+  await t.test("offers too large to send", async t => {
+    const f = await x402Fixture(t), mock = f.service.http, build = f.chain.build;
+    const oversized = Array.from({ length: 31 }, (_, i) => ({
+      ...requirements, amount: String(10_000 + i), extra: { ...requirements.extra, data: "x".repeat(7_400) },
+    }));
+    const challenge = { x402Version: 2, resource: { url: URL_, description: "Weather" }, accepts: [...oversized, requirements] };
+    f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+      status: 402, headers: {}, body: Buffer.from(JSON.stringify(challenge)), truncated: false,
+    });
+    const builds = [];
+    f.chain.build = (...params) => { builds.push(params[1].amount); return build(...params); };
+    const purchase = { url: URL_, max_amount: "0.05", request_id: randomUUID() };
+    const headers = { "x-pad-a": "x".repeat(1800), "x-pad-b": "x".repeat(1800) };
+    await assert.rejects(f.service.payX402({ ...purchase, headers }),
+      { code: "x402_invalid_response", message: /costlier offers were left untried after 30 payment builds/ });
+    assert.deepEqual(builds, oversized.slice(0, 30).map(offer => offer.amount));
+    assert.deepEqual(await f.records(), []);
+    // Nothing was recorded, so the same request ID can pay once the headers leave room.
+    assert.equal((await f.service.payX402(purchase)).status, "submitted");
+    assert.deepEqual(f.seen.payments.map(payment => payment.accepted.amount), [oversized[0].amount]);
+  });
+});
+
 test("x402 does not simulate a shared operation again after it was rejected", async t => {
   const f = await x402Fixture(t), mock = f.service.http;
   const accepts = Array.from({ length: 10 }, (_, i) => ({ ...requirements, extra: { ...requirements.extra, data: String(i) } }));
