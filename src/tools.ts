@@ -1416,7 +1416,10 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
             return formatTransactionReceipt(receipt);
           },
         }));
-        /** viem coerces a malformed nonce, so a replacement counts only if its raw transaction holds the original's nonce slot. */
+        /**
+         * viem coerces a malformed nonce, so a replacement counts only if its raw transaction holds the original's nonce slot.
+         * A late receipt can come from a block a reorganization removed, so the transaction must still be in the receipt's block.
+         */
         const accept = async (receipt: TransactionReceipt, replacedBy?: Hex) => {
           const settled = settle(receipt, sent, replacedBy);
           if (!settled?.replacement || !replacement) return settled;
@@ -1424,7 +1427,8 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           const raw = await client.request({ method: "eth_getTransactionByHash", params: [replacedHash as Hex] }).catch(() => null);
           return raw && typeof raw.hash === "string" && raw.hash.toLowerCase() === replacedHash
             && typeof raw.from === "string" && raw.from.toLowerCase() === replacement.from.toLowerCase()
-            && typeof raw.nonce === "string" && raw.nonce.toLowerCase() === numberToHex(replacement.nonce) ? settled : undefined;
+            && typeof raw.nonce === "string" && raw.nonce.toLowerCase() === numberToHex(replacement.nonce)
+            && typeof raw.blockHash === "string" && raw.blockHash.toLowerCase() === settled.replacement.blockHash.toLowerCase() ? settled : undefined;
         };
         const waitForReplacement = async () => {
           while (!signal.aborted) {
