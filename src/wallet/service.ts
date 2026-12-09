@@ -547,12 +547,18 @@ export class WalletService {
         assessment.reasons = [...new Set([...initial, ...assessment.reasons])];
         if (!covers(balances, journal, validated.spend, r)) throw new WalletError("policy_denied", "Insufficient input balance plus maximum gas payment beside other pending operations");
         r.reservation = validated.spend;
+        // The rollback may also have undone the settlement that now holds the rolled-back nonce, so settlements are
+        // reconciled at the same snapshot before the wait is described.
+        const rolledBack = async (rolled: ChainState) => {
+          await this.spendingBalances(journal, this.balanceTokens(limits), rolled);
+          assertCurrentNonce(journal, r, rolled, "retry this request");
+        };
         await this.chain.simulate(validated).catch(async (error: unknown) => {
           // A rollback under the built nonce makes the bundler refuse it, so an exact approval stays usable once that nonce is current again.
           if (!r.approval || !(error instanceof WalletError) || error.code !== "simulation_failed") throw error;
           // RPCs disagree or fail most often during the very reorg that rolls a nonce back, so such a read keeps the request too.
           const rolled = await this.chain.state(s.envelope).catch((read: unknown) => { if (rpcOutage(read) !== read) throw read; return undefined; });
-          if (rolled && rolled.nonce < state.nonce) assertCurrentNonce(journal, r, rolled, "retry this request");
+          if (rolled && rolled.nonce < state.nonce) await rolledBack(rolled);
           throw error;
         });
         assertSpendPolicyLive(limits, r);
@@ -564,7 +570,7 @@ export class WalletService {
         // Cross-check nonce again immediately before the signature, after asynchronous simulation.
         const fresh = await this.chain.state(s.envelope);
         // A rollback during simulation leaves the same exact approval usable once its nonce is current again.
-        if (r.approval && fresh.nonce < state.nonce) assertCurrentNonce(journal, r, fresh, "retry this request");
+        if (r.approval && fresh.nonce < state.nonce) await rolledBack(fresh);
         if (fresh.nonce !== state.nonce || fresh.deployed !== state.deployed) throw new WalletError("validation_failed", "Account state changed during build; use a new request ID after review");
         if (fresh.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", "Gas fee no longer covers the current base fee");
         if (isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent, fresh);
