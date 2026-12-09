@@ -660,7 +660,10 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
     answer = replyFor({ error: { code: -32000, message } });
     const rejected = await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw } });
     assert.equal(rejected.isError, true, message);
-    assert.match(rejected.content[0].text, /Broadcast rejected/, message);
+    const result = JSON.parse(rejected.content[0].text);
+    assert.equal(result.status, "Broadcast rejected", message);
+    assert.ok(result.rpc_error.startsWith(message), message);
+    assert.equal(result.transaction_hash, undefined, message);
   }
   // A node that already holds this exact transaction leaves its local hash to follow.
   answer = replyFor({ error: { code: -32602, message: "already known" } });
@@ -699,6 +702,26 @@ test("broadcast_transaction screens an ambiguous RPC error while preserving the 
   assert.equal(result.rpc_error, "[withheld: Wormhole unchecked]");
   assert.deepEqual(result.wormhole.withheld, ["rpc_error"]);
   assert.equal(result.transaction_hash, keccak256(raw));
+});
+
+test("broadcast_transaction keeps a node refusal visible when screening withholds its text", async t => {
+  const screening = new WormholeScreening({ mode: "on", warn: () => {} });
+  const client = await connect(t, new Ctx(MAINNET), screening);
+  const raw = serializeTransaction({
+    type: "eip1559", chainId: MAINNET.identity.chainId, nonce: 0, gas: 21_000n, to: recipient,
+    maxFeePerGas: 10n, maxPriorityFeePerGas: 1n,
+  }, { r: hash("11"), s: hash("22"), yParity: 0 });
+  t.mock.method(globalThis, "fetch", async (_url, { body }) => Response.json({
+    jsonrpc: "2.0", id: JSON.parse(body).id, error: { code: -32000, message: "insufficient funds for gas * price + value: balance 0" },
+  }));
+
+  const response = await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw } });
+  assert.equal(response.isError, true);
+  const result = JSON.parse(response.content[0].text);
+  assert.equal(result.status, "Broadcast rejected");
+  assert.match(result.next_step, /will not be mined/);
+  assert.equal(result.rpc_error, "[withheld: Wormhole unchecked]");
+  assert.deepEqual(result.wormhole.withheld, ["rpc_error"]);
 });
 
 test("broadcast_transaction keeps waiting for the receipt after a failed read", { timeout: 10_000 }, async t => {

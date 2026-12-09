@@ -204,7 +204,7 @@ function describeEstimationError(e: unknown): string {
   else if (msg.includes("AA23")) hint = ". Validation reverted: check the signature and the account.";
   else if (msg.includes("AA31") || msg.toLowerCase().includes("paymaster")) hint = ". The paymaster rejected the operation: check the gas token balance and minimum payment.";
   else if (msg.includes("-32521") || msg.includes("execution reverted")) hint = ". The calls revert in simulation, usually because the account lacks the funds it is sending.";
-  else if (msg.includes("balance")) hint = ". Insufficient token balance.";
+  else if (msg.includes("balance")) hint = ". Insufficient balance for the amount or gas.";
   return msg + hint;
 }
 
@@ -1357,6 +1357,8 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const explorerTx = (hash: Hex) => remote ? remote.explorerTx(hash) : ctx.explorerTx(hash);
       let attempted = false;
       let rpcError: string | undefined;
+      /** Set when the node explicitly refused the transaction, so it never reaches the chain. */
+      let rejected = false;
       let hash: Hex | undefined;
       /** A mined receipt of this transaction, or of the replacement viem saw. */
       const settle = (receipt: TransactionReceipt, sent: Hex, replacedBy?: Hex) => {
@@ -1394,7 +1396,9 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
             if (!expected) return;
             hash = expected;
           } else if (TXPOOL_REJECTIONS.test(reason)) {
-            throw new Error(`Broadcast rejected: ${describeEstimationError(new Error(reason))}`);
+            rejected = true;
+            rpcError = describeEstimationError(new Error(reason));
+            return;
           } else return;
         }
         if (args.wait === false || signal.aborted) return;
@@ -1475,6 +1479,14 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         // The broadcast deadline aborts the other waits when one finds a valid receipt.
         return Promise.race([waitForReplacement(), pollReceipts()]);
       }, BROADCAST_TIMEOUT_MS, requestSignal);
+      if (rejected) {
+        // The outcome is a local classification, so it stays visible when screening withholds the node's text.
+        return { ...ok(screening.fields({
+          status: "Broadcast rejected",
+          rpc_error: rpcError,
+          next_step: "The node refused this signed transaction, so it will not be mined. Fix the cause, then sign and send a new transaction.",
+        }, ["rpc_error"])), isError: true };
+      }
       if (!hash) {
         if (!attempted) return { ...ok(requestSignal?.aborted ? "Broadcast was cancelled before submission started." : "The broadcast deadline expired before submission started."), isError: true };
         return { ...ok(screening.fields({
