@@ -241,6 +241,8 @@ test("a changed account invalidates an unsigned exact approval and allows a fres
     "nonce before re-approval",
     "deployment during successful re-approval simulation",
     "nonce during failed re-approval simulation",
+    "nonce during successful direct-retry simulation",
+    "deployment during failed direct-retry simulation",
   ]) await t.test(change, async t => {
     const f = await fixture(t), id = randomUUID();
     const request = { ...args(id), amount: "0.00000000000002" };
@@ -271,6 +273,22 @@ test("a changed account invalidates an unsigned exact approval and allows a fres
       const [stale] = (await f.service.review(id)).records;
       assert.equal(stale.approval, undefined);
       assert.equal(stale.status, "approval_required");
+    }
+    if (change.includes("direct-retry simulation")) {
+      f.chain.simulate = async () => {
+        if (change === "nonce during successful direct-retry simulation") nonce = 1n;
+        else {
+          deployed = false;
+          throw new WalletError("simulation_failed", "Reviewed deployment changed");
+        }
+      };
+      await assert.rejects(f.service.send("transfer", request),
+        { code: "approval_required", message: /Account state changed.*same request ID/ });
+      const [stale] = (await f.service.review(id)).records;
+      assert.equal(stale.status, "approval_required");
+      assert.equal(stale.approval, undefined);
+      assert.equal(stale.reviewPolicyDigest, undefined);
+      assert.equal(f.submissions.length, 0);
     }
     f.chain.simulate = simulate;
 
