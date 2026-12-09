@@ -115,9 +115,9 @@ export class WalletService {
       && a.intentHash === digest(r.intent) && a.userOpHash === r.userOpHash
       && a.operationDigest === digest({ ...r.operation, signature: "0x" }) && a.expiresAt > Date.now();
   }
-  private async revalidate(s: WalletSession, journal: Journal, r: OperationRecord): Promise<void> {
+  private async revalidate(s: WalletSession, journal: Journal, r: OperationRecord, postSimulationRevocationState?: ChainState): Promise<void> {
     await this.canSubmit(s, r);
-    const limits = await this.enabled(s), state = await this.chain.state(s.envelope);
+    const limits = await this.enabled(s), state = postSimulationRevocationState ?? await this.chain.state(s.envelope);
     const revocationDraft = r.intent.kind === "revoke_agent_consent" && r.status === "preparing";
     if (!r.operation || !r.userOpHash) throw new WalletError("wallet_recovery_required", revocationDraft ? "Revocation review is missing its prepared operation. Review revocation again" : "Signed operation is missing");
     assertCurrentNonce(journal, r, state, "retry this request");
@@ -165,7 +165,7 @@ export class WalletService {
       throw new WalletError(error.code, `${error.detail}. Signed request ${r.requestId} cannot be sent but still holds the account nonce, so first clear it with wallet operation resolve ${r.requestId} --replace in your local terminal${r.intent.kind === "link_agent" ? ", then use a fresh Portal approval with a new request ID" : ""}`);
     });
     if (r.intent.kind === "swap") await this.chain.verifySwap(s.envelope, r.intent, limits, state);
-    await this.chain.simulate(validated).catch((error: unknown) => {
+    if (!postSimulationRevocationState) await this.chain.simulate(validated).catch((error: unknown) => {
       // The same bytes may never pass again, for example once the paymaster stops accepting their gas payment, yet they still hold the nonce.
       if (!(error instanceof WalletError) || error.code !== "simulation_failed") throw error;
       if (revocationDraft) throw new WalletError(error.code, `${error.detail}. Nothing was signed`);
@@ -825,11 +825,8 @@ export class WalletService {
       // Deployment or nonce state can change while the bundler simulates the reviewed bytes.
       const state = await this.chain.state(s.envelope);
       await checkReview(state);
-      assertRevocationNonce(journal, state, "retry revocation");
-      await this.chain.assertCanonicalSnapshot(state).catch(rethrowSnapshotError);
-      if (state.fees.baseFeePerGas > BigInt(record.operation.maxFeePerGas)) {
-        throw new WalletError("validation_failed", "Gas fee no longer covers the current base fee. Nothing was signed. Review revocation again");
-      }
+      // Recheck reservations and policy at the same snapshot used to confirm the review.
+      await this.revalidate(s, journal, record, state);
       const checkExpiry = () => {
         if (review.expiresAt <= Date.now()) throw new WalletError("approval_required", "Revocation review expired. Review revocation again");
       };

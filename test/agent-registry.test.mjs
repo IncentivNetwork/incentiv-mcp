@@ -1997,6 +1997,43 @@ test("revocation leaves a transfer reopened during revalidation in charge of its
   });
 });
 
+test("revocation rechecks balance and reopened reservations at the final signing snapshot", async t => {
+  for (const change of ["balance", "reopened transfer"]) await t.test(change, async t => {
+    const f = await signedLinkFixture(t), base = f.chain.state, build = f.chain.build;
+    const settledBlockHash = `0x${"ab".repeat(32)}`, newBlockHash = `0x${"cd".repeat(32)}`;
+    let nonce = 0n, moved = false, signatures = 0;
+    f.chain.state = async () => ({ ...await base(), deployed: true, block: moved ? 13n : 12n,
+      blockHash: moved ? newBlockHash : settledBlockHash, nonce });
+    f.chain.registryConsentNonce = async () => 4n;
+    f.chain.canonicalBlockHash = async () => moved && change === "reopened transfer" ? newBlockHash : settledBlockHash;
+    f.chain.build = async (wallet, intent, current) => intent.kind === "transfer"
+      ? unsigned(wallet, intent, current) : build(wallet, intent, current);
+
+    const id = randomUUID();
+    assert.equal((await f.service.send("transfer", transfer(id))).status, "submitted");
+    nonce = 1n;
+    f.setReceipt({ success: true, actualGasCost: 200n, transactionHash: newBlockHash, blockNumber: 11n, blockHash: settledBlockHash });
+    assert.equal((await f.service.operation(id)).status, "confirmed");
+
+    const review = await f.service.reviewAgentConsentRevocation();
+    const balances = f.chain.balances, sign = f.service.signRaw.bind(f.service);
+    f.chain.balances = async (wallet, tokens, block) => change === "balance" && block === 13n
+      ? { native: "0" } : balances(wallet, tokens, block);
+    f.service.signRaw = (...args) => { signatures++; return sign(...args); };
+    f.chain.simulate = async () => { moved = true; f.setReceipt(undefined); };
+
+    await assert.rejects(f.service.revokeAgentConsent(review, password), change === "balance"
+      ? { code: "policy_denied", message: /balance cannot cover.*Nothing was signed/ }
+      : { code: "operation_pending", message: new RegExp(id) });
+    assert.equal(signatures, 0);
+    assert.equal(f.submissions.length, 1);
+    await f.store.session(async session => {
+      const records = (await Journal.open(session)).data.records;
+      assert.deepEqual(records.map(r => [r.requestId, r.status]), [[id, change === "balance" ? "confirmed" : "submission_unknown"]]);
+    });
+  });
+});
+
 test("a deployment rollback during revocation simulation leaves no signed request", async t => {
   const f = await signedLinkFixture(t), state = f.chain.state;
   let deployed = true;
