@@ -314,7 +314,8 @@ A request already built on the nonce the reopened one holds can never be sent at
 it, so its refusal asks for a new request ID. While the chain head is below the
 block any reopened main-lane request, or one of its signed replacements, was
 signed at, the read may simply be behind, so the gap is not used and the refusal
-names the earliest reopened request instead. If the reorg also left the account
+names the earliest reopened request instead. A request signed before v0.4.0
+recorded no signing block, so a gap below it is never used. If the reorg also left the account
 undeployed, the new request deploys it: a reopened operation that carries no
 factory cannot land before the account exists, so only one that does still
 blocks a second deployment. If a different canonical EntryPoint operation

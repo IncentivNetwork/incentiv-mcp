@@ -12,7 +12,7 @@ import { authenticateWallet, parseEnvelope, sealWallet, walletAad } from "../src
 import { limitsSchema, newAdministration } from "../src/wallet/policy.ts";
 import { Journal, digest } from "../src/wallet/journal.ts";
 import { WalletService } from "../src/wallet/service.ts";
-import { WalletError } from "../src/wallet/errors.ts";
+import { RpcDisagreementError, WalletError } from "../src/wallet/errors.ts";
 import { args, fixture, limits, password, recipient, unsigned } from "../scripts/wallet-pipeline-fixture.mjs";
 
 test("default local candidate signs within policy without implying publication approval", async t => {
@@ -588,12 +588,169 @@ test("a request built on the nonce a reopened request holds is sent again under 
     code: "operation_pending",
     message: new RegExp(`retry request ${reopened}, which takes the nonce this request was built on, so send this operation under a new request ID$`),
   });
-  // Polling alone would never resolve it: the unused nonce has to be used by another request first.
-  assert.match((await f.service.operation(approved)).next_action, /nothing settles until a request the user needs uses that nonce/);
+  // The status read gives the same answer as the refusal, rather than a retry of this request ID.
+  const takenAction = `Request ${reopened} holds the nonce this request was built on, so this request can never be sent. Send this operation under a new request ID instead.`;
+  assert.equal((await f.service.operation(approved)).next_action, takenAction);
+  assert.equal((await f.service.get()).pending_operations.find(op => op.request_id === approved).next_action, takenAction);
   nonce = 2n; settled = true;
   assert.equal((await f.service.operation(reopened)).status, "confirmed");
   await assert.rejects(f.service.send("transfer", approvedArgs), { code: "validation_failed" });
   assert.equal(f.submissions.length, 1);
+});
+
+test("a reopened request later in the queue still takes the nonce this one was built on", async t => {
+  const f = await fixture(t), approved = randomUUID(), lower = randomUUID(), same = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = new Set();
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled.has(record.requestId)
+    ? { transactionHash, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash: canonical } : undefined;
+  const approvedArgs = { ...args(approved), to: "0x0000000000000000000000000000000000000003" };
+
+  // Nonce 1 is spent and settles, so the approved request is built on nonce 2, which another request then spends.
+  assert.equal((await f.service.send("transfer", args(lower))).status, "submitted");
+  nonce = 2n; settled.add(lower);
+  assert.equal((await f.service.operation(lower)).status, "confirmed");
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "approval_required");
+  const [review] = (await f.service.review(approved)).records;
+  await f.service.approve(approved, password, digest(review));
+  assert.equal(review.nonce, "2");
+  assert.equal((await f.service.send("transfer", args(same))).status, "submitted");
+  assert.equal(BigInt(f.submissions.at(-1).nonce), 2n);
+  nonce = 3n; settled.add(same);
+  assert.equal((await f.service.operation(same)).status, "confirmed");
+
+  // A reorg takes the account back to nonce 0 and reopens both, so the earlier one is no longer the one that takes nonce 2.
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = new Set();
+  assert.equal((await f.service.operation(lower)).status, "submission_unknown");
+  assert.equal((await f.service.operation(same)).status, "submission_unknown");
+  await assert.rejects(f.service.send("transfer", approvedArgs), {
+    code: "operation_pending",
+    message: new RegExp(`retry request ${lower}; request ${same} then takes the nonce this request was built on, so send this operation under a new request ID$`),
+  });
+  assert.match((await f.service.operation(approved)).next_action, new RegExp(`^Request ${same} holds the nonce this request was built on`));
+  assert.equal(f.submissions.length, 2);
+});
+
+test("a simulation refusal caused by a nonce rollback keeps the exact approval too", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state;
+  const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  const review = async () => (await f.service.review(id)).records[0];
+  let nonce = 1n;
+  f.chain.state = async () => ({ ...await state(), nonce, deployed: true });
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  await f.service.approve(id, password, digest(await review()));
+  const exact = await review(), simulate = f.chain.simulate;
+  // The bundler refuses the built nonce as soon as the account nonce rolls back under it, so the rollback is seen here first.
+  f.chain.simulate = async () => { nonce = 0n; throw new WalletError("simulation_failed", "AA25 invalid account nonce"); };
+
+  await assert.rejects(f.service.send("transfer", intent), {
+    code: "operation_pending", message: /An earlier nonce is still unused/,
+  });
+  const postponed = await review();
+  assert.equal(postponed.status, "approval_required");
+  assert.deepEqual(postponed.approval, exact.approval);
+  assert.equal(f.submissions.length, 0);
+  // Nothing else waits on this nonce, so the status read keeps the retry of the same request ID.
+  assert.match((await f.service.operation(id)).next_action, /retry with the same request ID once it settles\. If an earlier account nonce is unused, nothing settles until a request the user needs uses that nonce/);
+
+  nonce = 1n;
+  f.chain.simulate = simulate;
+  assert.equal((await f.service.send("transfer", intent)).status, "submitted");
+  assert.equal((await review()).userOpHash, exact.userOpHash);
+});
+
+test("a simulation refusal whose nonce recheck the RPCs cannot agree on keeps the exact approval", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state;
+  const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  const review = async () => (await f.service.review(id)).records[0];
+  let nonce = 1n, disagree = false;
+  f.chain.state = async () => {
+    if (disagree) throw new RpcDisagreementError("Configured RPCs disagree");
+    return { ...await state(), nonce, deployed: true };
+  };
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  await f.service.approve(id, password, digest(await review()));
+  const exact = await review(), simulate = f.chain.simulate;
+  // The reorg behind the rollback also leaves the configured RPCs disagreeing, so the recheck cannot be read.
+  f.chain.simulate = async () => { nonce = 0n; disagree = true; throw new WalletError("simulation_failed", "AA25 invalid account nonce"); };
+
+  await assert.rejects(f.service.send("transfer", intent), { code: "rpc_unavailable" });
+  const postponed = await review();
+  assert.equal(postponed.status, "approval_required");
+  assert.deepEqual(postponed.approval, exact.approval);
+  assert.equal(f.submissions.length, 0);
+
+  nonce = 1n; disagree = false;
+  f.chain.simulate = simulate;
+  assert.equal((await f.service.send("transfer", intent)).status, "submitted");
+  assert.equal((await review()).userOpHash, exact.userOpHash);
+});
+
+test("a rollback that also undoes the settlement on the rolled-back nonce names that request, not an unused nonce", async t => {
+  for (const refused of [true, false]) {
+    const f = await fixture(t), settledId = randomUUID(), id = randomUUID(), state = f.chain.state;
+    const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
+    let nonce = 1n, canonical = blockHash, settled = false;
+    f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+    f.chain.canonicalBlockHash = async () => canonical;
+    f.chain.externalReceipt = async () => undefined;
+    f.chain.receipt = async record => settled && record.requestId === settledId
+      ? { transactionHash, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash: canonical } : undefined;
+    const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+    const review = async () => (await f.service.review(id)).records[0];
+    assert.equal((await f.service.send("transfer", args(settledId))).status, "submitted");
+    nonce = 2n; settled = true;
+    assert.equal((await f.service.operation(settledId)).status, "confirmed");
+    assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+    await f.service.approve(id, password, digest(await review()));
+    const exact = await review(), simulate = f.chain.simulate;
+    // The reorg takes the account back to nonce 1 and removes the block that settled the request on it, whether the
+    // bundler then refuses the built nonce or simulation still passes.
+    f.chain.simulate = async validated => {
+      if (!refused) await simulate(validated);
+      nonce = 1n; canonical = `0x${"33".repeat(32)}`; settled = false;
+      if (refused) throw new WalletError("simulation_failed", "AA25 invalid account nonce");
+    };
+
+    await assert.rejects(f.service.send("transfer", intent), {
+      code: "operation_pending", message: new RegExp(`^operation_pending: Request ${settledId} owns the account nonce`),
+    });
+    assert.equal((await f.service.operation(settledId)).status, "submission_unknown");
+    const postponed = await review();
+    assert.equal(postponed.status, "approval_required");
+    assert.deepEqual(postponed.approval, exact.approval);
+    assert.equal(f.submissions.length, 1);
+  }
+});
+
+test("a gap below a request signed before v0.4.0 is never filled, since it recorded no signing block", async t => {
+  const f = await fixture(t), legacy = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
+  let nonce = 1n, block = 12n, settled = false;
+  f.chain.state = async () => ({ ...await state(), nonce, block, deployed: true });
+  f.chain.canonicalBlockHash = async () => blockHash;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled && record.requestId === legacy
+    ? { transactionHash, success: true, actualGasCost: 100n, blockNumber: 11n, blockHash } : undefined;
+  assert.equal((await f.service.send("transfer", args(legacy))).status, "submitted");
+  // Releases before v0.4.0 journaled a signed main-lane request without the block it was signed at.
+  await f.store.session(async s => { const journal = await Journal.open(s); delete journal.data.records[0].fromBlock; await journal.save(); });
+  nonce = 2n; settled = true;
+  assert.equal((await f.service.operation(legacy)).status, "confirmed");
+
+  // An RPC behind the settlement shows block 9 and nonce 0 of the same chain, which reopens the request.
+  nonce = 0n; block = 9n; settled = false;
+  assert.equal((await f.service.operation(legacy)).status, "submission_unknown");
+  for (const head of [9n, 500n]) {
+    block = head;
+    await assert.rejects(f.service.send("transfer", args(randomUUID())), {
+      code: "operation_pending", message: new RegExp(`Request ${legacy} owns the account nonce`),
+    });
+  }
+  assert.deepEqual(f.submissions.map(op => BigInt(op.nonce)), [1n]);
 });
 
 test("filling an unused nonce below a reopened request deploys an account the reorg left undeployed, but waits for a lagging head or an unreadable RPC", async t => {
