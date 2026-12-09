@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { setTimeout as sleep } from "node:timers/promises";
 import { publicErrorMessage, publicServiceUrl } from "./public-output.js";
 import { WormholeScreening, type WormholeReport } from "./wormhole-screening.js";
 import { NetworkError, networkStatusFields, verifyNetwork } from "./network.js";
@@ -6,14 +7,20 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   createPublicClient,
   encodeFunctionData,
+  formatTransactionReceipt,
   formatUnits,
   http,
   isAddress,
+  numberToHex,
   getAddress,
   parseUnits,
+  recoverTransactionAddress,
+  TransactionReceiptNotFoundError,
   type Address,
   type Hex,
+  type TransactionReceipt,
 } from "viem";
+import { waitForTransactionReceipt } from "viem/actions";
 import type { Ctx, TokenInfo } from "./context.js";
 import { NATIVE } from "./context.js";
 import { isTransportFailure } from "./agent-registry.js";
@@ -25,6 +32,7 @@ import {
   TRANSFER_GATE_REASONS,
 } from "./abi.js";
 import {
+  broadcastRpcClient,
   broadcastUserOp,
   BundlerUnavailableError,
   buildUserOpUnsigned,
@@ -35,17 +43,17 @@ import {
   requiredPaymentUsdc,
   userOpFromJson,
   userOpToJson,
-  USER_OP_BROADCAST_TIMEOUT_MS,
+  BROADCAST_TIMEOUT_MS,
+  withBroadcastDeadline,
   waitForUserOp,
   type Call,
 } from "./userop.js";
 import { buildSwapCalls, planRoute, quoteRoute, DEFAULT_FEE_TIER } from "./swap.js";
-import { buildUnsignedTx, broadcastRawTx } from "./eoa.js";
+import { buildUnsignedTx, broadcastRawTx, isRawTransactionHex, signedTransactionDetails } from "./eoa.js";
 import {
   assertBridgeChainNames,
   getBridgeConfig,
   findRoute,
-  remoteClient,
   buildInboundBridge,
   buildOutboundBridge,
   checkDelivered,
@@ -95,7 +103,10 @@ async function parseTokenAmount(ctx: Ctx, tokenRef: string, amount: string): Pro
   return { token, raw };
 }
 
-async function tokenBalance(ctx: Ctx, token: TokenInfo, account: Address): Promise<bigint> {
+const GAS_OPTION_READ_TIMEOUT_MS = 5_000;
+const GAS_OPTION_LABEL_TIMEOUT_MS = 1_000;
+
+async function tokenBalance(ctx: Pick<Ctx, "client">, token: TokenInfo, account: Address): Promise<bigint> {
   if (token.address === NATIVE) return ctx.client.getBalance({ address: account });
   return ctx.client.readContract({ address: token.address as Address, abi: erc20Abi, functionName: "balanceOf", args: [account] });
 }
@@ -196,7 +207,7 @@ function describeEstimationError(e: unknown): string {
   else if (msg.includes("AA23")) hint = ". Validation reverted: check the signature and the account.";
   else if (msg.includes("AA31") || msg.toLowerCase().includes("paymaster")) hint = ". The paymaster rejected the operation: check the gas token balance and minimum payment.";
   else if (msg.includes("-32521") || msg.includes("execution reverted")) hint = ". The calls revert in simulation, usually because the account lacks the funds it is sending.";
-  else if (msg.includes("balance")) hint = ". Insufficient token balance.";
+  else if (msg.includes("balance")) hint = ". Insufficient balance for the amount or gas.";
   return msg + hint;
 }
 
@@ -233,10 +244,10 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     return { content: [{ type: "text", text }], isError: true, ...(wormhole ? { _meta: { wormhole } } : {}) };
   }
 
-  function wrap(fn: (args: never) => Promise<ToolResult>): (args: unknown) => Promise<ToolResult> {
-    return async (args: unknown) => {
+  function wrap(fn: (args: never, signal?: AbortSignal) => Promise<ToolResult>) {
+    return async (args: unknown, extra?: { signal: AbortSignal }) => {
       try {
-        return await fn(args as never);
+        return await fn(args as never, extra?.signal);
       } catch (error) {
         return err(publicErrorMessage(error));
       }
@@ -599,73 +610,140 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       },
       annotations: { readOnlyHint: true },
     },
-    wrap(async (args: { address?: string }) => {
+    wrap(async (args: { address?: string }, requestSignal) => {
       const account = args.address ? ctx.resolveAccount(args.address) : undefined;
       const maxAdditionalTokens = 24;
       const configuredTokens = Object.values(cfg.manifest.canonicalTokens).map(pin => pin.address);
       const sample = { callGasLimit: 350_000n, verificationGasLimit: 400_000n, preVerificationGas: 60_000n };
-      const [pricing, fees, discovery] = await Promise.all([
-        getPaymasterConfig(ctx).then(async pmCfg => ({ pmCfg, requiredUsdc: await requiredPaymentUsdc(ctx, pmCfg, sample) }))
-          .catch(error => { if (!isTransportFailure(error)) throw error; return undefined; }),
-        getFees(ctx).catch(error => { if (!isTransportFailure(error)) throw error; return undefined; }),
-        // Allow space for samples that duplicate the canonical tokens, WCENT or the paymaster's USDC.
-        ctx.indexer.sampleAssetAddresses(maxAdditionalTokens + configuredTokens.length + 2).catch(() => undefined),
-      ]);
-      const addresses = new Map<string, Address>();
-      for (const address of [
-        pricing?.pmCfg.usdcToken, cfg.manifest.contracts.wcent.address,
-        ...configuredTokens,
-      ]) {
-        if (typeof address === "string" && isAddress(address) && !/^0x0{40}$/i.test(address)) addresses.set(address.toLowerCase(), getAddress(address));
-      }
-      const additional = discovery?.addresses.filter(address => !addresses.has(address.toLowerCase())) ?? [];
-      for (const address of additional.slice(0, maxAdditionalTokens)) addresses.set(address.toLowerCase(), getAddress(address));
-      const readBalance = (token: TokenInfo) => account ? tokenBalance(ctx, token, account).catch(() => undefined) : undefined;
-      const options: Record<string, unknown>[] = [];
-      if (fees) {
+      const controller = new AbortController();
+      const deadline = AbortSignal.timeout(45_000);
+      const signal = AbortSignal.any([controller.signal, deadline, ...(requestSignal ? [requestSignal] : [])]);
+      const expired = new Promise<undefined>(resolve => {
+        signal.addEventListener("abort", () => resolve(undefined), { once: true });
+      });
+      const withinDeadline = <T>(read: () => Promise<T>) => signal.aborted
+        ? Promise.resolve(undefined)
+        : Promise.race([read(), expired]);
+      const rpc = { config: cfg, client: ctx.deadlineClient(signal) };
+      // Release each price or balance slot promptly if a token stalls, so queued tokens can still be tried.
+      const withinSlot = async <T>(read: (client: typeof rpc, signal: AbortSignal) => Promise<T>) => {
+        if (signal.aborted) return;
+        const finished = new AbortController();
+        const slot = AbortSignal.any([signal, finished.signal, AbortSignal.timeout(GAS_OPTION_READ_TIMEOUT_MS)]);
+        const expired = new Promise<undefined>(resolve => slot.addEventListener("abort", () => resolve(undefined), { once: true }));
+        try {
+          return await Promise.race([
+            read({ config: cfg, client: ctx.deadlineClient(slot) }, slot).catch(error => {
+              if (!slot.aborted) throw error;
+              return undefined;
+            }),
+            expired,
+          ]);
+        } finally {
+          finished.abort();
+        }
+      };
+      const transportFallback = (error: unknown) => {
+        if (!signal.aborted && !isTransportFailure(error)) throw error;
+        return undefined;
+      };
+      // Allow space for samples that duplicate the canonical tokens, WCENT or the paymaster's USDC.
+      const discover = withinDeadline(() => ctx.indexer.sampleAssetAddresses(maxAdditionalTokens + configuredTokens.length + 2, signal))
+        .catch(() => undefined);
+      const readBalance = (token: TokenInfo) => account
+        ? withinSlot(client => tokenBalance(client, token, account)).catch(() => undefined)
+        : undefined;
+      const priceNative = async () => {
+        const fees = await withinDeadline(() => getFees(rpc)).catch(transportFallback);
+        if (!fees) return undefined;
         const cost = (sample.callGasLimit + sample.verificationGasLimit + sample.preVerificationGas) * fees.maxFeePerGas;
         const balance = await readBalance(ctx.nativeToken());
-        options.push({
+        return {
           token: cfg.identity.nativeSymbol,
           method: "native (no paymaster)",
           estimated_cost: `${formatUnits(cost, 18)} ${cfg.identity.nativeSymbol} (max)`,
           balance: balance !== undefined ? formatUnits(balance, 18) : undefined,
           balance_available: account ? balance !== undefined : undefined,
           sufficient: balance !== undefined ? balance >= cost : undefined,
-        });
-      }
-      const temporarilyUnavailable: Address[] = [];
-      const candidates = [...addresses.values()];
-      for (let start = 0; pricing && start < candidates.length; start += 4) {
-        const batch = await Promise.all(candidates.slice(start, start + 4).map(async address => {
-          try {
-            const t = await ctx.resolveToken(address, { loadExplorer: false });
-            const amount = await computeGasTokenAmount(ctx, pricing.pmCfg, t, pricing.requiredUsdc);
-            const balance = await readBalance(t);
-            const report = screening.report();
-            return { option: report.output({
-              token: displaySymbol(t, report, "token"),
-              address: t.address,
-              method: "Unified Token Paymaster",
-              estimated_cost: `${formatUnits(amount, t.decimals)} ${displaySymbol(t, report, "estimated_cost")}`,
-              balance: balance !== undefined ? formatUnits(balance, t.decimals) : undefined,
-              balance_available: account ? balance !== undefined : undefined,
-              sufficient: balance !== undefined ? balance >= amount : undefined,
-            }) };
-          } catch (error) {
-            return isTransportFailure(error) ? { unavailable: address } : {};
-          }
-        }));
-        for (const result of batch) {
-          if (result.option) options.push(result.option);
-          if (result.unavailable) temporarilyUnavailable.push(result.unavailable);
+        };
+      };
+      const priceTokens = async () => {
+        const pricing = await withinDeadline(async () => {
+          const pmCfg = await getPaymasterConfig(rpc);
+          signal.throwIfAborted();
+          return { pmCfg, requiredUsdc: await requiredPaymentUsdc(rpc, pmCfg, sample) };
+        }).catch(transportFallback);
+        const addresses = new Map<string, Address>();
+        for (const address of [pricing?.pmCfg.usdcToken, cfg.manifest.contracts.wcent.address, ...configuredTokens]) {
+          if (typeof address === "string" && isAddress(address) && !/^0x0{40}$/i.test(address)) addresses.set(address.toLowerCase(), getAddress(address));
         }
-      }
+        // Separate four-slot queues keep pricing, balances and labels from blocking each other.
+        const queued = <T>() => {
+          const active = new Set<Promise<T>>();
+          return async (read: () => Promise<T>) => {
+            while (active.size >= 4) await Promise.race(active);
+            const pending = read();
+            active.add(pending);
+            try { return await pending; }
+            finally { active.delete(pending); }
+          };
+        };
+        const queueBalance = queued<bigint | undefined>();
+        const queueLabels = queued<TokenInfo>();
+        const readPrice = async (address: Address) => {
+          if (!pricing) return {};
+          try {
+            const priced = await withinSlot(async (scopedRpc, slotSignal) => {
+              const reads = ctx.readAddressToken(address, scopedRpc.client);
+              const token = await reads.token;
+              slotSignal.throwIfAborted();
+              const amount = await computeGasTokenAmount(scopedRpc, pricing.pmCfg, token, pricing.requiredUsdc);
+              return { token, amount, withLabels: reads.withLabels };
+            });
+            if (!priced) return { unavailable: address };
+            const balance = queueBalance(async () => readBalance(priced.token));
+            const labels = queueLabels(async () => {
+              if (signal.aborted) return priced.token;
+              const labelSignal = AbortSignal.any([signal, AbortSignal.timeout(GAS_OPTION_LABEL_TIMEOUT_MS)]);
+              return priced.withLabels(labelSignal);
+            });
+            return { option: { amount: priced.amount, balance, labels } };
+          } catch (error) {
+            return signal.aborted || isTransportFailure(error) ? { unavailable: address } : {};
+          }
+        };
+        const queuePrice = queued<Awaited<ReturnType<typeof readPrice>>>();
+        const price = (address: Address) => queuePrice(() => readPrice(address));
+        const seeds = Promise.all([...addresses.values()].map(price));
+        const discovery = await discover;
+        const additional = discovery?.addresses.filter(address => !addresses.has(address.toLowerCase())) ?? [];
+        const sampled = Promise.all(additional.slice(0, maxAdditionalTokens).map(address => price(getAddress(address))));
+        const results = [...await seeds, ...await sampled];
+        const pricedOptions = results.flatMap(result => result.option ? [result.option] : []);
+        const temporarilyUnavailable = results.flatMap(result => result.unavailable ? [result.unavailable] : []);
+        const options: Record<string, unknown>[] = await Promise.all(pricedOptions.map(async ({ labels, amount, balance: pending }) => {
+          const [token, balance] = await Promise.all([labels, pending]);
+          const report = screening.report();
+          return report.output({
+            token: displaySymbol(token, report, "token"),
+            address: token.address,
+            method: "Unified Token Paymaster",
+            estimated_cost: `${formatUnits(amount, token.decimals)} ${displaySymbol(token, report, "estimated_cost")}`,
+            balance: balance !== undefined ? formatUnits(balance, token.decimals) : undefined,
+            balance_available: account ? balance !== undefined : undefined,
+            sufficient: balance !== undefined ? balance >= amount : undefined,
+          });
+        }));
+        return { pricing, options, temporarilyUnavailable, discovery, additional };
+      };
+      const [native, { pricing, options, temporarilyUnavailable, discovery, additional }] =
+        await Promise.all([priceNative(), priceTokens()]).finally(() => controller.abort());
+      if (native) options.unshift(native);
       return ok({
         account,
         discovery_available: discovery !== undefined,
         discovery_truncated: discovery === undefined ? undefined : discovery.truncated || additional.length > maxAdditionalTokens,
-        native_pricing_available: fees !== undefined,
+        native_pricing_available: native !== undefined,
         token_pricing_available: pricing !== undefined,
         temporarily_unavailable: temporarilyUnavailable,
         note: "Estimates assume a typical single-transfer user operation. Explorer discovery samples one page. A missing token may be outside the sample. Pass gas_token to send_transfer, send_swap or link_agent to use one.",
@@ -1030,15 +1108,15 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       },
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
-    wrap(async (args: { user_operation: Record<string, unknown>; signature?: string; wait?: boolean }) => {
-      const deadline = performance.now() + USER_OP_BROADCAST_TIMEOUT_MS;
+    wrap(async (args: { user_operation: Record<string, unknown>; signature?: string; wait?: boolean }, requestSignal) => {
+      const deadline = performance.now() + BROADCAST_TIMEOUT_MS;
       const raw = { ...args.user_operation };
       if (args.signature) raw.signature = args.signature;
       const op = userOpFromJson(raw);
       const userOpHash = computeUserOpHash(op, cfg.identity.entryPoint.address, cfg.identity.chainId);
       let returnedHash;
       try {
-        returnedHash = await broadcastUserOp(ctx, op);
+        returnedHash = await withBroadcastDeadline(signal => broadcastUserOp(ctx, op, signal), deadline - performance.now(), requestSignal);
       } catch (e) {
         if (e instanceof BundlerUnavailableError) {
           // The warning and hash are local. Only the bundler's own error text below needs screening.
@@ -1046,10 +1124,13 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         }
         return err(`Bundler rejected the operation: ${describeEstimationError(e)}`);
       }
+      if (returnedHash === undefined) {
+        return { ...ok(`Submission was not acknowledged. Check ${userOpHash} before retrying.`), isError: true };
+      }
       if (typeof returnedHash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(returnedHash) || returnedHash.toLowerCase() !== userOpHash.toLowerCase()) {
         return { ...ok(`The bundler returned an unexpected operation hash. It may still have submitted the operation. Check ${userOpHash} before retrying.`), isError: true };
       }
-      const receipt = args.wait === false ? undefined : await waitForUserOp(ctx, op, userOpHash, deadline - performance.now());
+      const receipt = args.wait === false ? undefined : await waitForUserOp(ctx, op, userOpHash, deadline - performance.now(), requestSignal);
       return ok({
         action: "USER OPERATION BROADCAST",
         user_op_hash: userOpHash,
@@ -1330,33 +1411,176 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       },
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
-    wrap(async (args: { signed_transaction: string; chain?: string; wait?: boolean }) => {
+    wrap(async (args: { signed_transaction: string; chain?: string; wait?: boolean }, requestSignal) => {
       const chainName = (args.chain ?? "incentiv").trim().toLowerCase();
       const remote = Object.hasOwn(REMOTE_CHAINS, chainName) ? REMOTE_CHAINS[chainName] : undefined;
       if (chainName !== "incentiv" && !remote) {
         return err(`Unknown chain "${args.chain}". Use "incentiv" or one of: ${Object.keys(REMOTE_CHAINS).join(", ")}.`);
       }
-      if (remote) await verifyNetwork(cfg, undefined, { remoteChain: chainName, includeLocal: false });
-      const client = remote ? remoteClient(cfg, chainName) : ctx.client;
-
-      let hash: Hex;
-      try {
-        hash = remote
-          ? ((await client.request({ method: "eth_sendRawTransaction", params: [args.signed_transaction as Hex] })) as Hex)
-          : await broadcastRawTx(ctx, args.signed_transaction as Hex);
-      } catch (e) {
-        return err(`Broadcast rejected: ${describeEstimationError(e)}`);
+      // The node would refuse these bytes before decoding them, so refuse them without sending.
+      // The text is fixed and holds no input, so it needs no screening and stays visible without it.
+      if (!isRawTransactionHex(args.signed_transaction)) {
+        return { ...ok("Broadcast rejected: signed_transaction must be 0x-prefixed hex of whole bytes."), isError: true };
       }
-      const receipt =
-        args.wait === false ? undefined : await client.waitForTransactionReceipt({ hash, timeout: 120_000 }).catch(() => undefined);
+      const signed = signedTransactionDetails(args.signed_transaction);
+      const expected = signed?.hash;
+      const explorerTx = (hash: Hex) => remote ? remote.explorerTx(hash) : ctx.explorerTx(hash);
+      let attempted = false;
+      let rpcError: string | undefined;
+      /** Set when the node explicitly refused the transaction, so it never reaches the chain. */
+      let rejected = false;
+      let hash: Hex | undefined;
+      /** A mined receipt of this transaction, or of the replacement viem saw. */
+      const settle = (receipt: TransactionReceipt, sent: Hex, replacedBy?: Hex) => {
+        const mined = typeof receipt.blockNumber === "bigint"
+          && typeof receipt.blockHash === "string" && /^0x[0-9a-f]{64}$/i.test(receipt.blockHash)
+          && (receipt.status === "success" || receipt.status === "reverted");
+        const receiptHash = mined && typeof receipt.transactionHash === "string" ? receipt.transactionHash.toLowerCase() : undefined;
+        if (!receiptHash) return undefined;
+        if (receiptHash === sent.toLowerCase()) return { confirmed: receipt, replacement: undefined };
+        if (replacedBy && /^0x[0-9a-f]{64}$/i.test(replacedBy) && receiptHash === replacedBy.toLowerCase()) return { confirmed: undefined, replacement: receipt };
+        return undefined;
+      };
+      const settlement = await withBroadcastDeadline(async signal => {
+        if (remote) await verifyNetwork(cfg, undefined, { remoteChain: chainName, includeLocal: false }, signal);
+        signal.throwIfAborted();
+        const url = remote ? cfg.endpoints.remoteChains[chainName].rpcUrls[0] : cfg.endpoints.rpcUrls[0];
+        attempted = true;
+        const reply = await broadcastRawTx(url, args.signed_transaction as Hex, signal);
+        if (!reply || signal.aborted) return;
+        if ("result" in reply) {
+          const returned = reply.result;
+          if (typeof returned !== "string" || !/^0x[0-9a-f]{64}$/i.test(returned) || (expected && returned.toLowerCase() !== expected)) return;
+          hash = returned as Hex;
+        } else {
+          const { error: reason, status } = reply;
+          if (reason.length > MAX_RPC_DIAGNOSTIC_CHARS) {
+            rpcError = "RPC error message exceeded the diagnostic limit";
+            return;
+          }
+          if (reason) rpcError = publicErrorMessage(reason);
+          // A gateway timeout, rate limit, or server failure cannot establish what the node did with the send.
+          if (status === 408 || status === 429 || status >= 500) return;
+          // Only an explicit node refusal establishes rejection. "Already known" follows the signed hash.
+          if (/\balready known\b/i.test(reason)) {
+            if (!expected) return;
+            hash = expected;
+          } else if (TXPOOL_REJECTIONS.test(reason)) {
+            rejected = true;
+            rpcError = describeEstimationError(new Error(reason));
+            return;
+          } else return;
+        }
+        if (args.wait === false || signal.aborted) return;
+        const sent = hash;
+        // A node can drop the original before the first receipt poll. Identify its nonce slot from the signed bytes.
+        const sender = signed && Number.isSafeInteger(signed.nonce)
+          ? await recoverTransactionAddress({ serializedTransaction: signed.envelope }).catch(() => undefined)
+          : undefined;
+        const replacement = sender && signed?.nonce !== undefined ? { from: sender, nonce: signed.nonce } : undefined;
+        const inSlot = (transaction: { from?: unknown; nonce?: unknown }) => !replacement || (typeof transaction.from === "string"
+          && transaction.from.toLowerCase() === replacement.from.toLowerCase()
+          && transaction.nonce === replacement.nonce);
+        /** Another transaction viem found in the nonce slot, by lookup or block scan. viem forgets it when a later read fails. */
+        let slotHolder: Hex | undefined;
+        const client = broadcastRpcClient(url, signal).extend(rpc => ({
+          async getTransactionReceipt({ hash }: { hash: Hex }) {
+            // viem reads the receipt of another hash only for a replacement it found. A restarted wait scans only newer blocks.
+            if (replacement && hash.toLowerCase() !== sent.toLowerCase()) slotHolder = hash;
+            const receipt = await rpc.request({ method: "eth_getTransactionReceipt", params: [hash] }, { dedupe: true });
+            if (receipt === null) throw new TransactionReceiptNotFoundError({ hash });
+            // viem coerces status and blockNumber when formatting both original and replacement receipts.
+            if (typeof receipt.blockNumber !== "string" || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(receipt.blockNumber)
+              || (receipt.status !== "0x0" && receipt.status !== "0x1")) throw new Error("Invalid transaction receipt fields");
+            return formatTransactionReceipt(receipt);
+          },
+        }));
+        /**
+         * viem coerces a malformed nonce, so a replacement counts only if its raw transaction holds the original's nonce slot.
+         * A late receipt can come from a block a reorganization removed, so the transaction must still be in the receipt's block.
+         */
+        const accept = async (receipt: TransactionReceipt, replacedBy?: Hex) => {
+          const settled = settle(receipt, sent, replacedBy);
+          if (!settled?.replacement || !replacement) return settled;
+          const replacedHash = settled.replacement.transactionHash.toLowerCase();
+          // viem and the receipt poll can settle the same receipt together, so they share one read.
+          const raw = await client.request({ method: "eth_getTransactionByHash", params: [replacedHash as Hex] }, { dedupe: true }).catch(() => null);
+          return raw && typeof raw.hash === "string" && raw.hash.toLowerCase() === replacedHash
+            && typeof raw.from === "string" && raw.from.toLowerCase() === replacement.from.toLowerCase()
+            && typeof raw.nonce === "string" && raw.nonce.toLowerCase() === numberToHex(replacement.nonce)
+            && typeof raw.blockHash === "string" && raw.blockHash.toLowerCase() === settled.replacement.blockHash.toLowerCase() ? settled : undefined;
+        };
+        const waitForReplacement = async () => {
+          while (!signal.aborted) {
+            let replacedBy: Hex | undefined;
+            const found = await waitForTransactionReceipt(client, {
+              hash: sent, signal, timeout: 0, replacement,
+              onReplaced: ({ transaction }) => {
+                if (inSlot(transaction)) replacedBy = transaction.hash;
+              },
+            }).catch(() => undefined);
+            const settled = found && await accept(found, replacedBy);
+            if (settled) return settled;
+            await sleep(RECEIPT_RETRY_MS, undefined, { signal }).catch(() => undefined);
+          }
+        };
+        /** Reads the original and the latest slot holder every second. A hash has at most one read in flight, so a stalled read delays no other hash. */
+        const pollReceipts = () => new Promise<Awaited<ReturnType<typeof accept>>>(resolve => {
+          const reading = new Set<Hex>();
+          const read = (hash: Hex) => {
+            if (reading.has(hash)) return;
+            reading.add(hash);
+            void client.getTransactionReceipt({ hash })
+              .then(found => accept(found, hash === sent ? undefined : hash))
+              .then(settled => { if (settled) resolve(settled); }, () => undefined)
+              .finally(() => reading.delete(hash));
+          };
+          void (async () => {
+            // viem reads immediately, then waits for new block heights. Retry by time even if heights stall.
+            while (!signal.aborted) {
+              await sleep(RECEIPT_RETRY_MS, undefined, { signal }).catch(() => undefined);
+              if (signal.aborted) break;
+              read(sent);
+              if (slotHolder) read(slotHolder);
+            }
+            resolve(undefined);
+          })();
+        });
+        // The broadcast deadline aborts the other waits when one finds a valid receipt.
+        return Promise.race([waitForReplacement(), pollReceipts()]);
+      }, BROADCAST_TIMEOUT_MS, requestSignal);
+      if (rejected) {
+        // The outcome is a local classification, so it stays visible when screening withholds the node's text.
+        return { ...ok(screening.fields({
+          status: "Broadcast rejected",
+          rpc_error: rpcError,
+          next_step: "The node refused this signed transaction, so it will not be mined. Fix the cause, then sign and send a new transaction.",
+        }, ["rpc_error"])), isError: true };
+      }
+      if (!hash) {
+        if (!attempted) return { ...ok(requestSignal?.aborted ? "Broadcast was cancelled before submission started." : "The broadcast deadline expired before submission started."), isError: true };
+        return { ...ok(screening.fields({
+          status: "submission unknown (check the explorer)",
+          transaction_hash: expected,
+          explorer: expected ? explorerTx(expected) : undefined,
+          rpc_error: rpcError,
+          next_step: "The RPC did not acknowledge this signed transaction. Check its status before retrying.",
+        }, ["rpc_error"])), isError: true };
+      }
+      const { confirmed, replacement } = settlement ?? {};
       return ok({
         action: "TRANSACTION BROADCAST",
         chain: remote ? remote.name : cfg.identity.name,
         transaction_hash: hash,
-        status: receipt ? (receipt.status === "success" ? "confirmed" : "reverted") : "submitted (confirmation pending — check the explorer)",
-        block_number: receipt ? Number(receipt.blockNumber) : undefined,
-        explorer: remote ? remote.explorerTx(hash) : ctx.explorerTx(hash),
-        next_step: remote
+        status: replacement ? "replaced" : confirmed ? (confirmed.status === "success" ? "confirmed" : "reverted") : "submitted (confirmation pending — check the explorer)",
+        block_number: confirmed ? Number(confirmed.blockNumber) : undefined,
+        explorer: explorerTx(hash),
+        ...(replacement ? {
+          replacement_transaction_hash: replacement.transactionHash,
+          replacement_status: replacement.status === "success" ? "confirmed" : "reverted",
+          replacement_explorer: explorerTx(replacement.transactionHash),
+        } : {}),
+        next_step: remote && !replacement
           ? "If this was a transferRemote, take the Hyperlane message id from the logs and poll get_bridge_status with destination=\"incentiv\"."
           : undefined,
       });
@@ -1365,3 +1589,11 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
 
   return catalog;
 }
+
+/** Bound diagnostic screening and classification before interpreting provider text. */
+const MAX_RPC_DIAGNOSTIC_CHARS = 1_024;
+
+/** Explicit refusals from the RPC or its transaction pool. */
+const TXPOOL_REJECTIONS = /\b(?:insufficient funds|intrinsic gas too low|invalid sender|nonce too high|transaction underpriced|max fee per gas less than block base fee|fee cap less than block base fee|exceeds block gas limit|only replay-protected|invalid transaction type|invalid chain id|unsupported transaction type|transaction type not supported|max priority fee per gas higher than max fee per gas|max initcode size exceeded|oversized data|txpool is full|tx fee \([^)]*\) exceeds the configured cap)\b/i;
+/** Pause between receipt retries. */
+const RECEIPT_RETRY_MS = 1_000;

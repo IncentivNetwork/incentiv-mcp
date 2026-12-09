@@ -1,3 +1,4 @@
+import { MAX_RECORDED_X402_TERMS_CHARS } from "../x402/request.js";
 import { registryApprovalSchema } from "../agent-registry.js";
 import { createHmac, hkdfSync, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
@@ -17,19 +18,23 @@ const hash = z.string().regex(/^0x[0-9a-f]{64}$/);
  */
 export const x402IntentSchema = z.strictObject({
   url: z.string().max(2048), origin: z.string().max(256), method: z.enum(["GET", "POST"]), request: hash, maxAmount: uint,
-  accepted: z.string().max(8192), resource: z.string().max(8192).optional(),
+  accepted: z.string().max(MAX_RECORDED_X402_TERMS_CHARS), resource: z.string().max(MAX_RECORDED_X402_TERMS_CHARS).optional(),
   paymentId: hash, validUntil: z.number().int().positive(),
 });
 export const intentSchema = z.strictObject({
-  intentSchemaVersion: z.literal(1), kind: z.enum(["transfer", "swap", "link_agent", "unlink_agent", "x402_payment"]),
+  intentSchemaVersion: z.literal(1), kind: z.enum(["transfer", "swap", "link_agent", "unlink_agent", "revoke_agent_consent", "x402_payment"]),
   token: tokenId, amount: uint, gasToken: tokenId, to: address.optional(),
   tokenOut: tokenId.optional(), minimumOut: uint.optional(), slippageBps: z.number().int().min(0).max(1000),
   feeTier: z.number().int().min(1).max(1_000_000),
-  registryParent: address.optional(), registryApproval: registryApprovalSchema.optional(),
+  registryParent: address.optional(), registryNonce: uint.optional(), registryApproval: registryApprovalSchema.optional(),
   x402: x402IntentSchema.optional(),
 }).superRefine((intent, ctx) => {
   if (intent.kind === "x402_payment" ? (!intent.x402 || !intent.to || intent.token === "native" || intent.tokenOut !== undefined || intent.minimumOut !== undefined || BigInt(intent.amount) > BigInt(intent.x402.maxAmount)) : intent.x402 !== undefined) {
     ctx.addIssue({ code: "custom", message: "Invalid x402 intent" });
+  }
+  if (intent.kind === "revoke_agent_consent" ? intent.registryNonce === undefined || intent.token !== "native" || intent.gasToken !== "native" ||
+    intent.amount !== "0" || intent.to !== undefined || intent.tokenOut !== undefined || intent.minimumOut !== undefined : intent.registryNonce !== undefined) {
+    ctx.addIssue({ code: "custom", message: "Invalid consent revocation intent" });
   }
   const registry = intent.kind === "link_agent" || intent.kind === "unlink_agent";
   if (registry ? (!intent.registryParent || intent.amount !== "0" || intent.token !== intent.gasToken || intent.to !== undefined || intent.tokenOut !== undefined || intent.minimumOut !== undefined || (intent.kind === "link_agent" ? !intent.registryApproval : !!intent.registryApproval)) : (intent.registryParent !== undefined || intent.registryApproval !== undefined)) {
@@ -56,7 +61,8 @@ const recordSchema = z.strictObject({
   operation: z.record(z.string(), z.string()).optional(), userOpHash: hash.optional(), nonce: uint.optional(),
   deadline: z.number().int().positive().optional(),
   reservation: z.record(tokenId, uint), consumed: z.record(tokenId, uint).optional(), consumedAt: z.number().int().optional(),
-  reasons: z.array(z.string()).optional(), lastError: z.string().optional(),
+  reasons: z.array(z.string()).optional(), reviewDailyLimitAssets: z.array(tokenId).optional(),
+  reviewPolicyDigest: hash.optional(), lastError: z.string().optional(),
   approval: z.strictObject({
     intentHash: hash, userOpHash: hash, expiresAt: z.number().int(), operationDigest: hash,
     policyDigest: hash.optional(),
@@ -116,11 +122,56 @@ export const archivedSchema = z.strictObject({
   userOpHash: hash.optional(), replacementUserOpHash: hash.optional(), priorReplacementUserOpHash: hash.optional(), priorNativeReplacementHashes: z.array(hash).optional(),
   settledReplacementHash: hash.optional(), transactionHash: hash.optional(), at: z.number().int(),
 });
+const { registryApproval: _approval, x402: _x402, kind, ...archivedIntentFields } = intentSchema.shape;
+const mainArchiveSchema = z.strictObject({
+  requestId: z.string().uuid(), intentHash: hash,
+  intent: z.strictObject({ ...archivedIntentFields, kind: kind.exclude(["x402_payment"]) }),
+  status: z.enum(["confirmed", "reverted", "superseded"]),
+  userOpHash: hash, transactionHash: hash, externalUserOpHash: hash.optional(),
+  replacementUserOpHash: hash.optional(), priorReplacementUserOpHash: hash.optional(),
+  priorNativeReplacementHashes: z.array(hash).optional(), settledReplacementHash: hash.optional(),
+  registryApprovalHash: hash.optional(), attempts: z.number().int().nonnegative(),
+  consumed: z.record(tokenId, uint).optional(), consumedAt: z.number().int().optional(),
+  lastError: z.string().optional(),
+});
+export type ArchivedMainOperation = z.infer<typeof mainArchiveSchema>;
+const JOURNAL_MAX_BYTES = 16 * 1024 * 1024;
+const JOURNAL_ADMISSION_BYTES = 12 * 1024 * 1024;
+const JOURNAL_COMPACTION_BYTES = 8 * 1024 * 1024;
+const SPEND_WINDOW_MS = 86_400_000;
+
+function archiveMainOperation(record: OperationRecord, now: number): ArchivedMainOperation | undefined {
+  const { status, userOpHash, transactionHash, intent: { registryApproval, x402, ...intent } } = record;
+  if (intent.kind === "x402_payment" || x402 || !userOpHash || !transactionHash || !record.operation?.signature ||
+    record.operation.signature === "0x" || (status !== "confirmed" && status !== "reverted" && status !== "superseded")) return;
+  // Older releases did not record block identity. Keep their already-settled verdicts for at least the full spend window.
+  const legacy = record.settledBlockHash === undefined && record.consumedAt !== undefined && record.consumedAt <= now - SPEND_WINDOW_MS;
+  if (!record.settlementFinal && !legacy) return;
+  return {
+    requestId: record.requestId, intentHash: record.intentHash, intent: { ...intent, kind: intent.kind }, status,
+    userOpHash, transactionHash, attempts: record.attempts,
+    ...(record.replacement?.signed ? { replacementUserOpHash: record.replacement.userOpHash } : {}),
+    ...(record.priorReplacement ? { priorReplacementUserOpHash: record.priorReplacement.userOpHash } : {}),
+    ...(record.priorNativeReplacements ? { priorNativeReplacementHashes: record.priorNativeReplacements.map(candidate => candidate.userOpHash) } : {}),
+    ...(record.settledReplacementHash ? { settledReplacementHash: record.settledReplacementHash } : {}),
+    ...(registryApproval ? { registryApprovalHash: digest(registryApproval) } : {}),
+    ...(record.externalUserOpHash ? { externalUserOpHash: record.externalUserOpHash } : {}),
+    ...(record.consumed ? { consumed: record.consumed } : {}),
+    ...(record.consumedAt !== undefined ? { consumedAt: record.consumedAt } : {}),
+    ...(record.lastError ? { lastError: record.lastError } : {}),
+  };
+}
 export const journalSchema = z.strictObject({
   schemaVersion: z.literal(1), walletId: z.string().uuid(), networkId: hash, manifestId: hash,
+  agentConsents: z.array(z.strictObject({ registry: address, parent: address, nonce: uint, deadline: uint, digest: hash })).max(256).optional(),
   approvedManifestIds: z.array(hash).optional(),
+  mainArchive: z.array(mainArchiveSchema).optional(),
   approvedNetworkIds: z.array(hash).optional(),
   implementationUpgrade: z.strictObject({ previousManifestId: hash, manifestId: hash }).optional(),
+  x402Flights: z.array(z.strictObject({
+    requestId: z.string().uuid(), token: z.string().uuid(), owner: z.string().uuid().optional(),
+    pid: z.number().int().positive(), host: z.string().min(1), startedAt: z.number().int().positive().optional(),
+  })).max(64).optional(),
   sequence: z.number().int().nonnegative(), records: z.array(recordSchema),
   probes: z.array(probeSchema).optional(),
   archived: z.array(archivedSchema).optional(),
@@ -138,7 +189,8 @@ const transitions: Record<OperationRecord["status"], string[]> = {
   // A nonce consumed externally may need reconciliation even if its local candidate was recorded as unsent.
   signed: ["submitting", "superseding", "expired", "submission_unknown", "superseded"],
   // Back to its earlier status only when the last check before the outbound request or broadcast refused it, so it never left.
-  submitting: ["submitted", "submission_unknown", "signed"],
+  // An x402 cancellation can be signed, or a receipt can arrive, while the seller is responding.
+  submitting: ["submitted", "submission_unknown", "signed", "superseding", "confirmed", "reverted"],
   submitted: ["confirmed", "reverted", "submission_unknown", "superseding", "superseded"],
   submission_unknown: ["submitting", "submitted", "confirmed", "reverted", "superseding", "superseded"],
   superseding: ["confirmed", "reverted", "superseded"],
@@ -147,7 +199,7 @@ const transitions: Record<OperationRecord["status"], string[]> = {
   failed: [], cancelled: [], expired: [], superseded: ["superseding", "submission_unknown"],
 };
 /** The moves above that only an x402 payment may make. */
-const X402_ONLY_TRANSITIONS = ["signed>expired", "confirmed>submitted"];
+const X402_ONLY_TRANSITIONS = ["signed>expired", "submitting>superseding", "submitting>confirmed", "submitting>reverted", "confirmed>submitted"];
 
 /** A review nobody approves is dropped a day after it was first recorded. Retries do not extend this. */
 export const UNSIGNED_RETENTION_MS = 86_400_000;
@@ -170,10 +222,7 @@ const lapsesAt = (r: OperationRecord) => r.status === "approval_required" || r.s
   : r.updatedAt + REFUSED_RETENTION_MS;
 export const unsignedReviewLapsed = (r: OperationRecord, now: number) => unsignedReview(r) && lapsesAt(r) <= now;
 
-/** One atomic authenticated snapshot retains every signed request for the wallet lifetime, except archived x402
- * payments the user clears.
- * ponytail: linear journal reads; segment with authenticated tombstones when history exceeds 16 MiB.
- */
+/** An authenticated snapshot retains request bindings and spend accounting after settled operations are compacted. */
 export class Journal {
   /** The size of the journal as last read or written, in bytes. */
   bytes = 0;
@@ -182,7 +231,7 @@ export class Journal {
     const path = join(session.directory, "operations", "journal.json");
     let data: JournalData, size = 0;
     if (await exists(path)) {
-      const bytes = await readPrivate(path, 16 * 1024 * 1024);
+      const bytes = await readPrivate(path, JOURNAL_MAX_BYTES);
       size = bytes.length;
       try {
         const parsed = signedSchema.parse(JSON.parse(bytes.toString("utf8")));
@@ -199,6 +248,10 @@ export class Journal {
     if (data.walletId !== wallet.walletId || !journalApprovesNetwork(data, wallet.networkIdentity.networkId) || !journalApprovesManifest(data, wallet.approvedCapabilityManifestId)) throw new WalletError("wallet_recovery_required", "Journal identity mismatch");
     const upgrade = data.implementationUpgrade;
     if (upgrade && (data.networkId !== PREVIOUS_ACCOUNT_NETWORK_ID || !data.approvedNetworkIds?.includes(CURRENT_ACCOUNT_NETWORK_ID) || !journalApprovesManifest(data, upgrade.previousManifestId) || !journalApprovesManifest(data, upgrade.manifestId))) throw new WalletError("wallet_recovery_required", "Invalid implementation upgrade history");
+    const flights = data.x402Flights ?? [];
+    if (new Set(flights.map(flight => flight.requestId)).size !== flights.length || new Set(flights.map(flight => flight.token)).size !== flights.length) {
+      throw new WalletError("wallet_recovery_required", "Invalid x402 request ownership");
+    }
     const ids = new Set();
     for (const record of data.records) {
       const manifest = record.manifestId ?? data.manifestId;
@@ -209,8 +262,9 @@ export class Journal {
       if (ids.has(record.requestId) || record.intentHash !== digest(record.intent) || record.sequence > data.sequence || !journalApprovesManifest(data, manifest) || (ownsNonce(record.status) && (!record.operation || !record.userOpHash || record.nonce === undefined || (manifest !== wallet.approvedCapabilityManifestId && !compatiblePending)))) throw new WalletError("wallet_recovery_required", "Invalid journal record");
       ids.add(record.requestId);
     }
-    for (const a of data.archived ?? []) { if (ids.has(a.requestId)) throw new WalletError("wallet_recovery_required", "Invalid journal record"); ids.add(a.requestId); }
-    if (new Set(data.probes?.map(p => p.requestId)).size !== (data.probes?.length ?? 0)) throw new WalletError("wallet_recovery_required", "Invalid journal record");
+    for (const a of [...(data.archived ?? []), ...(data.mainArchive ?? [])]) { if (ids.has(a.requestId)) throw new WalletError("wallet_recovery_required", "Invalid journal record"); ids.add(a.requestId); }
+    const mainIds = new Set(data.mainArchive?.map(a => a.requestId));
+    if (new Set(data.probes?.map(p => p.requestId)).size !== (data.probes?.length ?? 0) || data.probes?.some(p => mainIds.has(p.requestId))) throw new WalletError("wallet_recovery_required", "Invalid journal record");
     const journal = new Journal(session, data);
     journal.bytes = size;
     return journal;
@@ -222,24 +276,56 @@ export class Journal {
   }
   async save(): Promise<void> {
     await this.session.assertOwned();
+    if (this.bytes >= JOURNAL_COMPACTION_BYTES) this.compactMainHistory();
     journalSchema.parse(this.data);
     const content = canonicalJson({ data: this.data, mac: Journal.mac(this.session, this.data) });
     this.bytes = Buffer.byteLength(content);
-    if (this.bytes > 16 * 1024 * 1024) throw new WalletError("wallet_recovery_required", "Journal capacity reached; authenticated migration required");
+    if (this.bytes > JOURNAL_MAX_BYTES) throw new WalletError("wallet_recovery_required", "Operation journal is full; existing history was preserved");
     await replacePrivate(join(this.session.directory, "operations", "journal.json"), content, point => this.session.checkpoint?.(`journal_${this.data.records.at(-1)?.status ?? "empty"}:${point}`) ?? Promise.resolve());
     await this.session.checkpoint?.(`journal_${this.data.sequence}_${this.data.records.at(-1)?.status ?? "empty"}`);
+  }
+  private compactMainHistory(): boolean {
+    const history: ArchivedMainOperation[] = [];
+    const now = Date.now();
+    const records = this.data.records.filter(record => {
+      const archived = archiveMainOperation(record, now);
+      if (!archived) return true;
+      history.push(archived);
+      return false;
+    });
+    if (!history.length) return false;
+    this.data.records = records;
+    this.data.mainArchive = [...(this.data.mainArchive ?? []), ...history];
+    this.data.sequence++;
+    return true;
+  }
+  /** `outcome` tells the caller what the refusal left undone; a caller that already sent something must not say "sent". */
+  async reserveNewOperation(now = Date.now(), outcome = "Nothing was sent or paid"): Promise<void> {
+    if (this.bytes < JOURNAL_ADMISSION_BYTES) return;
+    const count = this.data.records.length;
+    this.pruneUnsigned(now);
+    if (this.compactMainHistory() || this.data.records.length !== count) await this.save();
+    if (this.bytes >= JOURNAL_ADMISSION_BYTES) {
+      throw new WalletError("policy_denied", `The wallet's operation history is nearly full. New operations are paused to keep room for settlement and recovery. ${outcome}. The user can free room by clearing old archived x402 payments with incentiv-mcp wallet x402 clear-archive in their own terminal`);
+    }
+  }
+  archivedMainOperation(id: string): ArchivedMainOperation | undefined {
+    return this.data.mainArchive?.find(record => record.requestId === id || record.userOpHash === id ||
+      record.externalUserOpHash === id || record.replacementUserOpHash === id || record.priorReplacementUserOpHash === id ||
+      record.priorNativeReplacementHashes?.includes(id));
   }
   async transition(record: OperationRecord, status: OperationRecord["status"]): Promise<void> {
     if (!transitions[record.status].includes(status) || (record.intent.kind !== "x402_payment" && X402_ONLY_TRANSITIONS.includes(`${record.status}>${status}`))) throw new WalletError("wallet_recovery_required", "Invalid operation transition");
     // A draft joins the journal with its first transition, so only a request that reached review or a signature is kept.
     if (!this.data.records.includes(record)) {
-      if (record.status !== "preparing" || this.data.records.some(r => r.requestId === record.requestId)) throw new WalletError("wallet_recovery_required", "Invalid operation transition");
+      if (record.status !== "preparing" || this.data.records.some(r => r.requestId === record.requestId) || this.data.mainArchive?.some(r => r.requestId === record.requestId)) throw new WalletError("wallet_recovery_required", "Invalid operation transition");
       this.data.records.push(record);
     }
     record.status = status; record.updatedAt = Date.now(); record.sequence = ++this.data.sequence;
     await this.save();
   }
   async create(requestId: string, intent: Intent): Promise<OperationRecord> {
+    await this.reserveNewOperation();
     const record = this.draft(requestId, intent);
     record.sequence = ++this.data.sequence;
     this.data.records.push(record); await this.save(); return record;
@@ -249,6 +335,7 @@ export class Journal {
    * leaves the journal unchanged, so repeated refused requests cannot fill it.
    */
   draft(requestId: string, intent: Intent): OperationRecord {
+    if (this.data.mainArchive?.some(r => r.requestId === requestId)) throw new WalletError("idempotency_conflict", "This request ID already has an archived operation");
     const record: OperationRecord = { requestId, intent, intentHash: digest(intent), manifestId: this.session.envelope.approvedCapabilityManifestId, status: "preparing", createdAt: Date.now(), updatedAt: Date.now(), sequence: 0, attempts: 0, reservation: {} };
     recordSchema.parse(record); return record;
   }
@@ -274,8 +361,8 @@ export class Journal {
   }
   used(now = Date.now()): Spend {
     const used: Spend = {};
-    for (const r of this.data.records) {
-      const spend = ownsNonce(r.status) ? pendingReservation(r) : r.consumedAt !== undefined && r.consumedAt > now - 86_400_000 ? r.consumed : undefined;
+    for (const r of [...this.data.records, ...(this.data.mainArchive ?? [])]) {
+      const spend = "reservation" in r && ownsNonce(r.status) ? pendingReservation(r) : r.consumedAt !== undefined && r.consumedAt > now - SPEND_WINDOW_MS ? r.consumed : undefined;
       for (const [token, amount] of Object.entries(spend ?? {})) addSpend(used, token, BigInt(amount));
     }
     return used;

@@ -93,6 +93,8 @@ export async function setupWallet(service: WalletService, root: string, io: Setu
   } else {
     ({ limits, tokens } = await promptPolicy(config, ref => service.chain.token(ref), ask, tell, !review || review.wallet.manifest_id === config.manifest.manifestId, review?.wallet.account));
   }
+  const outstanding = review ? await service.agentConsentsRemovedBy(limits) : [];
+  if (outstanding.length) tell(`Outstanding consent for ${outstanding.join(", ")} may remain usable until it expires or you run wallet agent-consent revoke.`);
   tell(policySummary(limits, tokens, config.identity.nativeSymbol));
   tell(SAME_USER_LIMIT);
   if (!await yesNo(ask, tell, review ? "Continue with these permissions and create an encrypted backup?" : "Create this wallet DISABLED and make an encrypted backup?")) {
@@ -134,7 +136,7 @@ export async function setupWallet(service: WalletService, root: string, io: Setu
       tell("Activation skipped. New wallets remain disabled. Rerun setup to continue.");
       return { account: review.wallet.account, configured: true, activated: false };
     }
-    await service.configure(limits, administration, true, digest(review.records));
+    await service.configure(limits, administration, true, digest(review.records), true, outstanding);
     tell(WALLET_CANDIDATE_SIGNING_ENABLED ? "Wallet enabled under the displayed policy. Your AI app may also request approval. No transaction was sent." : "Policy saved; this build's signing gate remains disabled.");
     return { account: review.wallet.account, configured: true, activated: true };
   } finally { administration.fill(0); }

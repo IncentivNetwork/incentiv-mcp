@@ -154,6 +154,46 @@ assert.equal((await forkChain().registryStatus(envelope2)).parent.toLowerCase(),
 await assert.rejects(forkChain().verifyRegistry(envelope2, { ...unlink, registryParent: parent }), { code: 'registry_unlink_unsupported' });
 console.log('PASS: MCP status shows the Portal-submitted link, and the agent cannot unlink it');
 
+// Try both execution orders with the same issued consent and reviewed registry nonce.
+const raceOwner = privateKeyToAccount(generatePrivateKey());
+const raceAgent = deriveSmartAccount(MAINNET, raceOwner.address);
+await deployAccount(raceOwner);
+await client.request({ method: 'anvil_setBalance', params: [raceAgent, toHex(10n ** 27n)] });
+const raceEnvelope = { account: raceAgent, owner: raceOwner.address, approvedCapabilityManifestId: MAINNET.manifest.manifestId };
+const raceConsent = (await forkChain().agentLinkConsent(raceEnvelope, parent, undefined)).consent;
+assert.ok(raceConsent);
+const raceSignature = await raceOwner.signMessage({ message: { raw: raceConsent.digest } });
+const sendRaceLink = () => sendOp({ sender: parent, owner: parentOwner, calls: [{
+  to: registry, value: 0n, data: encodeFunctionData({ abi: agentRegistryAbi, functionName: 'link',
+    args: [parent, raceAgent, 0n, '0x', raceConsent.deadline, raceSignature] }),
+}] });
+const revocation = { intentSchemaVersion: 1, kind: 'revoke_agent_consent', token: 'native', gasToken: 'native',
+  amount: '0', slippageBps: 0, feeTier: 3000, registryNonce: raceConsent.nonce.toString() };
+const sendRaceRevocation = () => submit(revocation, false, raceAgent, raceOwner);
+const raceSnapshot = await client.request({ method: 'evm_snapshot' });
+
+const revokeFirst = await sendRaceRevocation();
+assert.ok(hasRegistryEvent(MAINNET, revocation, raceAgent, revokeFirst.receipt.logs));
+const rejectedLink = await sendRaceLink();
+const linkIntent = { kind: 'link_agent', registryParent: parent };
+assert.equal((await decodeReceipt(rejectedLink, linkIntent)).success, false);
+assert.equal(await parentOf(raceAgent), zeroAddress);
+console.log('PASS: confirmed revocation invalidates an already issued agent consent');
+
+assert.equal(await client.request({ method: 'evm_revert', params: [raceSnapshot] }), true);
+const linkFirst = await sendRaceLink();
+assert.ok(hasRegistryEvent(MAINNET, linkIntent, raceAgent, linkFirst.receipt.logs));
+const afterLink = await client.getBlock();
+await assert.rejects(verifyRegistryIntent(client, MAINNET, raceEnvelope, revocation,
+  { block: afterLink.number, timestamp: Number(afterLink.timestamp), deployed: true }), { code: 'registry_link_changed' });
+// A revocation already transmitted can still execute after the link at a different registry nonce.
+const revokeAfterLink = await sendRaceRevocation();
+assert.equal(hasRegistryEvent(MAINNET, revocation, raceAgent, revokeAfterLink.receipt.logs), false);
+assert.ok(hasRegistryEvent(MAINNET, { ...revocation, registryNonce: (raceConsent.nonce + 1n).toString() }, raceAgent, revokeAfterLink.receipt.logs));
+assert.equal((await decodeReceipt(revokeAfterLink, revocation)).registryError, 'registry_event_missing');
+assert.equal(await parentOf(raceAgent), parent.toLowerCase());
+console.log('PASS: a link that wins the race stays permanent and a late revocation cannot confirm against the reviewed nonce');
+
 // Token-paid first operation: a USDC-paid link that also deploys the agent, through the real token paymaster.
 const usdc = MAINNET.manifest.canonicalTokens.USDC.address, paymasterAddress = MAINNET.manifest.contracts.unifiedTokenPaymaster.address;
 const agent3Owner = privateKeyToAccount(generatePrivateKey()), agent3 = deriveSmartAccount(MAINNET, agent3Owner.address);
