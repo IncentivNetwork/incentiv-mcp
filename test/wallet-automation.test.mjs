@@ -600,7 +600,7 @@ test("a request built on the nonce a reopened request holds is sent again under 
   assert.equal(f.submissions.length, 1);
 });
 
-test("a request that lost its exact approval keeps its request ID when another request took its nonce, since a retry builds it again", async t => {
+test("a request whose exact approval a policy change voided keeps its request ID when another request took its nonce, since a retry builds it again", async t => {
   const f = await fixture(t), approved = randomUUID(), reopened = randomUUID(), state = f.chain.state;
   const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
   let nonce = 1n, canonical = blockHash, settled = false;
@@ -621,11 +621,9 @@ test("a request that lost its exact approval keeps its request ID when another r
   await assert.rejects(f.service.send("transfer", approvedArgs), { code: "operation_pending" });
   assert.match((await f.service.operation(approved)).next_action, new RegExp(`^Request ${reopened} holds the nonce`));
 
-  // A policy change drops the exact approval and leaves the interrupted request with the nonce of its last build.
-  await f.store.session(async s => {
-    const journal = await Journal.open(s), record = journal.data.records.find(r => r.requestId === approved);
-    delete record.approval; await journal.save();
-  });
+  // Saving a new policy leaves the approval in the journal, but send no longer honours it and builds the request again.
+  await f.service.configure({ ...limits, maxSlippageBps: 40 }, password, false, digest((await f.service.review()).records));
+  assert.ok((await review()).approval);
   assert.equal((await review()).nonce, "1");
   assert.match((await f.service.operation(approved)).next_action, /retry with the same request ID once it settles/);
   nonce = 2n; settled = true;
