@@ -307,9 +307,19 @@ settlement is 128 blocks deep. A reorg can reopen the request and restore its
 reservations. A reopened request can sit above the account's nonce, when another
 copy of the account used the nonce below it; a new request then signs at that
 nonce, with the reopened request's reservation still counted, and the reopened
-request can be retried with its request ID once the new one settles. If a
-different canonical EntryPoint operation consumed the account's exact main nonce, the request becomes superseded and reports that
-operation's hash as `external_user_op_hash`. The most one of its signed candidates
+request can be retried with its request ID once the new one settles. Every
+reopened request is still live, so the request that fills the nonce must be one
+the user asked for, never a repeat of a recorded request under a new request ID.
+A request already built on the nonce the reopened one holds can never be sent at
+it, so its refusal asks for a new request ID. While the chain head is below the
+block any reopened main-lane request, or one of its signed replacements, was
+signed at, the read may simply be behind, so the gap is not used and the refusal
+names the earliest reopened request instead. If the reorg also left the account
+undeployed, the new request deploys it: a reopened operation that carries no
+factory cannot land before the account exists, so only one that does still
+blocks a second deployment. If a different canonical EntryPoint operation
+consumed the account's exact main nonce, the request becomes superseded and
+reports that operation's hash as `external_user_op_hash`. The most one of its signed candidates
 could have spent counts against the daily budget for 24 hours, because the wallet
 cannot account for what an outside signer authorized. While a settlement from the
 last hour is still being rechecked and an RPC cannot be read, reading or retrying
