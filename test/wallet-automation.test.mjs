@@ -670,6 +670,30 @@ test("a gap below reopened requests is not filled while the head is below where 
   assert.equal(BigInt(f.submissions.at(-1).nonce), 0n);
 });
 
+test("a gap below a request is not filled while the head is below where its replacement was signed", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state;
+  let nonce = 1n, block = 10n;
+  f.chain.state = async () => ({ ...await state(), nonce, block, deployed: true });
+  f.chain.externalReceipt = async () => undefined;
+  assert.equal((await f.service.send("transfer", args(id))).status, "submitted");
+  // The replacement is signed ten blocks later, so it is the latest proof that nonce 1 was still current.
+  block = 20n;
+  const [replacement] = (await f.service.reviewReplacement(id)).records;
+  assert.equal((await f.service.replace(id, password, digest(replacement))).status, "superseding");
+  await f.store.session(async s => {
+    const r = (await Journal.open(s)).data.records.find(r => r.requestId === id);
+    assert.equal(r.fromBlock, "10"); assert.equal(r.replacement.fromBlock, "20");
+  });
+
+  // A head at 15 shows nonce 0 unused, but it is below block 20, so the read may simply be behind.
+  nonce = 0n; block = 15n;
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "operation_pending", message: new RegExp(`Request ${id} owns the account nonce`) });
+  assert.equal(f.submissions.length, 2);
+  block = 20n;
+  assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
+  assert.equal(BigInt(f.submissions.at(-1).nonce), 0n);
+});
+
 test("a reorg can replay the deploying operation before later pending operations", async t => {
   const f = await fixture(t), earlier = randomUUID(), later = randomUUID(), state = f.chain.state;
   const originalBlock = `0x${"11".repeat(32)}`, tx = `0x${"22".repeat(32)}`;

@@ -2289,3 +2289,69 @@ test("a reopened link above an unused nonce tells revocation which request has t
   }
   assert.equal(f.submissions.length, 1);
 });
+
+test("prepare_agent_link asks for a Portal approval while a transfer a reorg reopened waits above an unused nonce", async t => {
+  const f = await fixture(t), reopened = randomUUID(), base = f.chain.state, blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = true, block = 12n;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...s.envelope.policy.limits, agentRegistry: { parents: [parent], allowUnlink: false } } }));
+  f.chain.state = async () => ({ ...await base(), nonce, block, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.registryStatus = async () => ({ parent: zero, agent_is_parent: false, agent_eligible: false, factory_allowed: true, deployed: false });
+  f.chain.receipt = async record => settled && record.requestId === reopened ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash: canonical } : undefined;
+  assert.equal((await f.service.send("transfer", transfer(reopened))).status, "submitted");
+  nonce = 2n;
+  assert.equal((await f.service.operation(reopened)).status, "confirmed");
+  // Another copy of the account used nonce 0 and a reorg removed both operations.
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
+  assert.equal((await f.service.operation(reopened)).status, "submission_unknown");
+
+  // link_agent itself can fill the unused nonce, so a Portal approval is worth asking for.
+  const prepared = await f.service.prepareAgentLink();
+  assert.ok(prepared.portal_url); assert.equal(prepared.link_blocked, undefined);
+  // A head below the block the reopened request was signed at may lag, and then the gap is not trusted.
+  block = 11n;
+  const lagging = await f.service.prepareAgentLink();
+  assert.equal(lagging.link_blocked, "operation_pending"); assert.equal(lagging.portal_url, undefined);
+  assert.match(lagging.next_action, new RegExp(`Request ${reopened} owns the account nonce`));
+});
+
+test("prepare_agent_link refuses before any registry read while a reopened link waits above an unused nonce", async t => {
+  const f = await registryFixture(t), id = randomUUID(), base = f.chain.state, blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = true;
+  f.chain.state = async () => ({ ...await base(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.registryStatus = async () => assert.fail("a waiting registry request needs no registry read");
+  f.chain.receipt = async record => settled && record.requestId === id ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash: canonical } : undefined;
+  assert.equal((await f.service.send("link_agent", { request_id: id, approval: f.approval })).status, "submitted");
+  nonce = 2n;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+
+  // A second link would leave the reopened one unsendable, so no Portal approval is asked for.
+  const refused = await f.service.prepareAgentLink();
+  assert.equal(refused.link_blocked, "operation_pending"); assert.equal(refused.portal_url, undefined);
+  assert.match(refused.next_action, new RegExp(`Registry request ${id} still holds a nonce`));
+  assert.match(refused.next_action, /Then call prepare_agent_link again/);
+});
+
+test("an unlink a reorg reopened above an unused nonce is cleared by a replacement, never retried", async t => {
+  const f = await registryFixture(t), id = randomUUID(), base = f.chain.state, blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = true;
+  f.chain.state = async () => ({ ...await base(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled && record.requestId === id ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash: canonical } : undefined;
+  assert.equal((await legacyUnlink(f, id)).status, "submitted");
+  nonce = 2n;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+
+  // This wallet never sends an unlink from an earlier build again, so only a same-nonce replacement frees its nonce.
+  await assert.rejects(f.service.send("link_agent", { request_id: randomUUID(), approval: f.approval }), error =>
+    error.code === "operation_pending" && error.message.includes(`clear request ${id} with wallet operation resolve ${id} --replace in your local terminal`)
+    && !/retry request/.test(error.message));
+});
