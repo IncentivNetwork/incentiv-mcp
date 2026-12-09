@@ -561,13 +561,13 @@ test("a nonce rollback during simulation keeps the exact approval for retry", as
 });
 
 test("a request built on the nonce a reopened request holds is sent again under a new request ID", async t => {
-  const f = await fixture(t), approved = randomUUID(), reopened = randomUUID(), state = f.chain.state;
+  const f = await fixture(t), approved = randomUUID(), reopened = randomUUID(), later = randomUUID(), state = f.chain.state;
   const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
-  let nonce = 1n, canonical = blockHash, settled = false;
+  let nonce = 1n, canonical = blockHash, settled = false, laterSettled = false;
   f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
   f.chain.canonicalBlockHash = async () => canonical;
   f.chain.externalReceipt = async () => undefined;
-  f.chain.receipt = async record => settled && record.requestId === reopened
+  f.chain.receipt = async record => (settled && record.requestId === reopened) || (laterSettled && record.requestId === later)
     ? { transactionHash, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash: canonical } : undefined;
   const approvedArgs = { ...args(approved), to: "0x0000000000000000000000000000000000000003" };
 
@@ -601,10 +601,45 @@ test("a request built on the nonce a reopened request holds is sent again under 
   assert.equal((await f.service.operation(reopened)).status, "confirmed");
   // Once that request settles its nonce is used, and the approved bytes still cannot be sent.
   assert.equal((await f.service.operation(approved)).next_action, takenAction.replace("holds", "used"));
+  // A later request holding the account nonce does not make this one worth retrying either.
+  assert.equal((await f.service.send("transfer", args(later))).status, "submitted");
+  await assert.rejects(f.service.send("transfer", approvedArgs), { code: "operation_pending", detail: takenAction.replace("holds", "used") });
+  assert.equal((await f.service.operation(approved)).next_action, takenAction.replace("holds", "used"));
+  nonce = 3n; laterSettled = true;
+  assert.equal((await f.service.operation(later)).status, "confirmed");
   await assert.rejects(f.service.send("transfer", approvedArgs), { code: "validation_failed" });
-  assert.equal(f.submissions.length, 1);
+  assert.equal(f.submissions.length, 2);
 });
 
+
+test("a request a balance read reopens on the nonce this one was built on is named as taking it", async t => {
+  const f = await fixture(t), approved = randomUUID(), reopened = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = false, hashReads = 0, reorg = false;
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  // The reorg shows only from the second block hash read of the send, the one its first balance read makes.
+  f.chain.canonicalBlockHash = async () => {
+    if (reorg && ++hashReads === 2) { canonical = `0x${"33".repeat(32)}`; settled = false; }
+    return canonical;
+  };
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled && record.requestId === reopened
+    ? { transactionHash, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash: canonical } : undefined;
+  const approvedArgs = { ...args(approved), to: "0x0000000000000000000000000000000000000003" };
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "approval_required");
+  await f.service.approve(approved, password, digest((await f.service.review(approved)).records[0]));
+  assert.equal((await f.service.send("transfer", args(reopened))).status, "submitted");
+  nonce = 2n; settled = true;
+  assert.equal((await f.service.operation(reopened)).status, "confirmed");
+  // The removed block puts the request back on nonce 1 after the precheck has passed, with nothing pending.
+  nonce = 1n; reorg = true;
+
+  const takenAction = `Request ${reopened} holds the nonce this request was built on, so this request can never be sent. Send this operation under a new request ID instead.`;
+  await assert.rejects(f.service.send("transfer", approvedArgs), { code: "operation_pending", detail: takenAction });
+  assert.equal((await f.service.operation(reopened)).status, "submission_unknown");
+  assert.equal((await f.service.operation(approved)).next_action, takenAction);
+  assert.equal(f.submissions.length, 1);
+});
 test("a request whose exact approval a policy change voided keeps its request ID when another request took its nonce, since a retry builds it again", async t => {
   const f = await fixture(t), approved = randomUUID(), reopened = randomUUID(), state = f.chain.state;
   const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
