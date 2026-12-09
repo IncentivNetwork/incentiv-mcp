@@ -505,7 +505,7 @@ export class WalletService {
       if (r?.status === "approval_required") {
         if (r.lastError === "policy_expired" || TEMPORARY_ERRORS.includes(r.lastError ?? "")) delete r.lastError;
         const policyDigest = digest(s.envelope.policy);
-        if (r.approval && (r.approval.policyDigest !== policyDigest || r.reviewPolicyDigest !== policyDigest || lacksDailyLimitScope(r))) delete r.approval;
+        if (r.approval && !approvalCoveredByPolicy(r, policyDigest)) delete r.approval;
         if (r.approval && r.approval.expiresAt <= Date.now()) { await journal.transition(r, "expired"); return result(r); }
         await journal.transition(r, "preparing");
       }
@@ -1689,7 +1689,7 @@ export class WalletService {
       const disabled = latched || !policy.enabled || await latchDisabled(s);
       // release_approved is retained as a legacy alias for the local signing gate.
       // It never attests to public release review or npm publication.
-      return { ...publicWallet(s.envelope), reason: !policy.configured ? "policy_not_configured" : disabled ? "wallet_disabled" : "operation_required_for_gas_estimate", deployed: state.deployed, balances, entrypoint_gas_deposit_wei: gasDeposit, pending_reservations: reserved, spendable_before_new_gas: spendable, gas_options: policy.configured ? Object.keys(policy.limits.tokens) : [], estimated_max_gas_payment: null, pending_operations: journal.data.records.filter(r => !terminal(r.status)).map(r => operationResult(r, journal)), candidate_signing_enabled: this.signingEnabled, release_approved: this.signingEnabled, next_action: !policy.configured ? "Run incentiv-mcp setup in your own terminal" : disabled ? "Run incentiv-mcp setup to review permissions, back up and re-enable" : "Provide a transfer or swap intent to check exact transfer-plus-gas readiness" };
+      return { ...publicWallet(s.envelope), reason: !policy.configured ? "policy_not_configured" : disabled ? "wallet_disabled" : "operation_required_for_gas_estimate", deployed: state.deployed, balances, entrypoint_gas_deposit_wei: gasDeposit, pending_reservations: reserved, spendable_before_new_gas: spendable, gas_options: policy.configured ? Object.keys(policy.limits.tokens) : [], estimated_max_gas_payment: null, pending_operations: journal.data.records.filter(r => !terminal(r.status)).map(r => operationResult(r, approvedNonceTaker(journal, r, digest(s.envelope.policy)))), candidate_signing_enabled: this.signingEnabled, release_approved: this.signingEnabled, next_action: !policy.configured ? "Run incentiv-mcp setup in your own terminal" : disabled ? "Run incentiv-mcp setup to review permissions, back up and re-enable" : "Provide a transfer or swap intent to check exact transfer-plus-gas readiness" };
     });
   }
   async operation(id: string) {
@@ -1706,7 +1706,7 @@ export class WalletService {
       if (main) return archivedMainResult(main);
       if (!operation) throw new WalletError("operation_not_found", "No journaled operation matches this ID or hash");
       // An x402 payment is shown as pay_x402_resource shows it, in USDC rather than atomic units.
-      return operationResult(operation, journal);
+      return operationResult(operation, approvedNonceTaker(journal, operation, digest(s.envelope.policy)));
     });
   }
   async review(id?: string, { forApproval = false } = {}) {
@@ -2127,6 +2127,10 @@ function hasUnapprovedViolations(record: OperationRecord, assessment: PolicyAsse
 function lacksDailyLimitScope(record: OperationRecord) {
   return record.reasons?.includes("daily_limit") && !record.reviewDailyLimitAssets?.length;
 }
+/** Whether the policy with `policyDigest` still covers `record`'s exact approval: send drops one it does not and builds the request again. */
+function approvalCoveredByPolicy(record: OperationRecord, policyDigest: string): boolean {
+  return !!record.approval && record.approval.policyDigest === policyDigest && record.reviewPolicyDigest === policyDigest && !lacksDailyLimitScope(record);
+}
 
 function assertApprovalReview(record: OperationRecord, policyDigest: Hex) {
   assertNeedsApproval(record);
@@ -2342,10 +2346,11 @@ function nonceTaker(journal: Journal, record: OperationRecord): OperationRecord 
 
 /**
  * For the status of a request with an exact approval, whose bytes no retry rebuilds: the main-lane request that holds,
- * or has already used, the nonce they were built on. Without an approval a retry builds again on the current nonce.
+ * or has already used, the nonce they were built on. Without an approval the current policy still covers, a retry
+ * builds again on the current nonce.
  */
-function approvedNonceTaker(journal: Journal, record: OperationRecord): OperationRecord | undefined {
-  if (!record.approval) return undefined;
+function approvedNonceTaker(journal: Journal, record: OperationRecord, policyDigest: string): OperationRecord | undefined {
+  if (!approvalCoveredByPolicy(record, policyDigest)) return undefined;
   const nonce = record.nonce === undefined || record.intent.kind === "x402_payment" ? undefined : BigInt(record.nonce);
   const same = (o: OperationRecord) => o !== record && o.intent.kind !== "x402_payment" && o.nonce !== undefined && BigInt(o.nonce) === nonce;
   return nonceTaker(journal, record) ?? journal.data.records.find(o => same(o) && ["confirmed", "reverted", "superseded"].includes(o.status));
@@ -2472,8 +2477,8 @@ function assertPolicyLive(limits: Limits, consequence: string) {
 const X402_UNKNOWN_ACTION = (id: string) => `Its amount stays reserved until the payment settles or is cancelled. Check get_agent_operation; to cancel it, the user runs incentiv-mcp wallet operation resolve ${id} --replace in their own terminal.`;
 
 /** An operation as the wallet tools show it: an x402 payment in USDC as pay_x402_resource shows it, anything else as recorded. */
-/** A record for the agent; with the journal, an exact approval's next action also names the request that took its nonce. */
-const operationResult = (r: OperationRecord, journal?: Journal) => r.intent.kind === "x402_payment" ? x402Result(r) : result(r, journal && approvedNonceTaker(journal, r));
+/** A record for the agent; `taken` is the request that took the nonce its exact approval was built on, as approvedNonceTaker finds it. */
+const operationResult = (r: OperationRecord, taken?: OperationRecord) => r.intent.kind === "x402_payment" ? x402Result(r) : result(r, taken);
 
 /** An x402 record for the agent: the request and payment, without the seller's raw JSON. */
 function x402Result(r: OperationRecord) {
