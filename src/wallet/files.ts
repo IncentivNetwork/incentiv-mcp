@@ -163,6 +163,7 @@ export async function renameWalletPath(source: string, destination: string, befo
   const initialBackoff = 20;
   for (let backoff = initialBackoff; ; backoff *= 2) {
     try {
+      // The ownership check reads the lock file, which a scanner can hold too, so its sharing errors are retried like the rename's.
       if (backoff > initialBackoff) await beforeRetry?.();
       await rename(source, destination);
       return;
