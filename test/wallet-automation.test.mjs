@@ -74,6 +74,20 @@ test("the final relay callback prevents a policy change during connection from b
   assert.deepEqual(record.reservation, { native: "1300" });
 });
 
+test("a policy that expires during approval's chain reads is refused as expired, not as an outdated review", async t => {
+  const f = await fixture(t), id = randomUUID();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const expiresAt = now + 60_000;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt } }));
+  const request = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+  const [record] = (await f.service.review(id)).records;
+  const balances = f.chain.balances;
+  f.chain.balances = async (...rest) => { now = expiresAt; return balances(...rest); };
+  await assert.rejects(f.service.approve(id, password, digest(record)), { code: "policy_expired" });
+});
+
 test("expired policies refuse new transfers and exact approvals", async t => {
   const f = await fixture(t), pending = randomUUID(), fresh = randomUUID();
   let now = Date.now();
@@ -311,6 +325,49 @@ test("in-policy swaps sign automatically and recheck the route before signing an
       assert.equal((await f.service.send("swap", request)).status, "confirmed");
       assert.equal(f.submissions.length, 1);
     }
+  });
+});
+
+test("an expired swap re-approval can be reviewed under the same request ID", async t => {
+  for (const expiredBeforeApproval of [true, false]) await t.test(expiredBeforeApproval ? "already expired" : "expires in simulation", async t => {
+    const f = await fixture(t), id = randomUUID(), ctx = new Ctx(MAINNET);
+    const input = { address: "native", decimals: 18, symbol: "CENT" };
+    const output = { address: MAINNET.manifest.canonicalTokens.USDC.address.toLowerCase(), decimals: 18, symbol: "USDC" };
+    f.chain.token = async ref => ref === "USDC" || ref === output.address ? output : input;
+    f.chain.verifySwap = async () => {};
+    f.chain.build = async (wallet, intent, state, deadline) => {
+      const built = unsigned(wallet, { to: recipient, amount: intent.amount }, state);
+      const calls = buildSwapCalls(ctx, input, output, planRoute(ctx, input, output), BigInt(intent.amount), BigInt(intent.minimumOut), wallet.account, true, BigInt(deadline));
+      built.op.callData = encodeExecuteBatch(calls);
+      built.userOpHash = computeUserOpHash(built.op, MAINNET.identity.entryPoint.address, MAINNET.identity.chainId);
+      return built;
+    };
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const request = { request_id: id, token_in: "CENT", token_out: "USDC", amount_in: "0.000000000000001", minimum_out: "0.000000000000000995" };
+    assert.equal((await f.service.send("swap", request)).status, "approval_required");
+    const [review] = (await f.service.review(id, { forApproval: true })).records;
+    await f.service.approve(id, password, digest(review));
+    const [approved] = (await f.service.review(id, { forApproval: true })).records;
+    assert.ok(now < approved.approval.expiresAt);
+
+    const simulate = f.chain.simulate;
+    if (expiredBeforeApproval) now = approved.deadline * 1000;
+    else f.chain.simulate = async () => { now = approved.deadline * 1000; };
+    await assert.rejects(f.service.approve(id, password, digest(approved)),
+      { code: "approval_required", message: /reviewed swap deadline.*same request ID/ });
+    f.chain.simulate = simulate;
+    const [stale] = (await f.service.review(id)).records;
+    assert.equal(stale.approval, undefined);
+    assert.equal(stale.status, "approval_required");
+
+    assert.equal((await f.service.send("swap", request)).status, "approval_required");
+    const [refreshed] = (await f.service.review(id, { forApproval: true })).records;
+    assert.equal(refreshed.requestId, id);
+    assert.equal(refreshed.intentHash, approved.intentHash);
+    assert.notEqual(refreshed.userOpHash, approved.userOpHash);
+    assert.ok(refreshed.deadline > approved.deadline);
+    assert.equal(f.submissions.length, 0);
   });
 });
 
