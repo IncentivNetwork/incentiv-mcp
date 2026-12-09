@@ -1,3 +1,4 @@
+import { MAX_RECORDED_X402_TERMS_CHARS } from "../x402/request.js";
 import { registryApprovalSchema } from "../agent-registry.js";
 import { createHmac, hkdfSync, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
@@ -17,7 +18,7 @@ const hash = z.string().regex(/^0x[0-9a-f]{64}$/);
  */
 export const x402IntentSchema = z.strictObject({
   url: z.string().max(2048), origin: z.string().max(256), method: z.enum(["GET", "POST"]), request: hash, maxAmount: uint,
-  accepted: z.string().max(8192), resource: z.string().max(8192).optional(),
+  accepted: z.string().max(MAX_RECORDED_X402_TERMS_CHARS), resource: z.string().max(MAX_RECORDED_X402_TERMS_CHARS).optional(),
   paymentId: hash, validUntil: z.number().int().positive(),
 });
 export const intentSchema = z.strictObject({
