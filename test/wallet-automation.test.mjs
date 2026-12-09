@@ -12,7 +12,7 @@ import { authenticateWallet, parseEnvelope, sealWallet, walletAad } from "../src
 import { limitsSchema, newAdministration } from "../src/wallet/policy.ts";
 import { Journal, digest } from "../src/wallet/journal.ts";
 import { WalletService } from "../src/wallet/service.ts";
-import { WalletError } from "../src/wallet/errors.ts";
+import { RpcDisagreementError, WalletError } from "../src/wallet/errors.ts";
 import { args, fixture, limits, password, recipient, unsigned } from "../scripts/wallet-pipeline-fixture.mjs";
 
 test("default local candidate signs within policy without implying publication approval", async t => {
@@ -652,6 +652,33 @@ test("a simulation refusal caused by a nonce rollback keeps the exact approval t
   assert.equal(f.submissions.length, 0);
 
   nonce = 1n;
+  f.chain.simulate = simulate;
+  assert.equal((await f.service.send("transfer", intent)).status, "submitted");
+  assert.equal((await review()).userOpHash, exact.userOpHash);
+});
+
+test("a simulation refusal whose nonce recheck the RPCs cannot agree on keeps the exact approval", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state;
+  const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  const review = async () => (await f.service.review(id)).records[0];
+  let nonce = 1n, disagree = false;
+  f.chain.state = async () => {
+    if (disagree) throw new RpcDisagreementError("Configured RPCs disagree");
+    return { ...await state(), nonce, deployed: true };
+  };
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  await f.service.approve(id, password, digest(await review()));
+  const exact = await review(), simulate = f.chain.simulate;
+  // The reorg behind the rollback also leaves the configured RPCs disagreeing, so the recheck cannot be read.
+  f.chain.simulate = async () => { nonce = 0n; disagree = true; throw new WalletError("simulation_failed", "AA25 invalid account nonce"); };
+
+  await assert.rejects(f.service.send("transfer", intent), { code: "rpc_unavailable" });
+  const postponed = await review();
+  assert.equal(postponed.status, "approval_required");
+  assert.deepEqual(postponed.approval, exact.approval);
+  assert.equal(f.submissions.length, 0);
+
+  nonce = 1n; disagree = false;
   f.chain.simulate = simulate;
   assert.equal((await f.service.send("transfer", intent)).status, "submitted");
   assert.equal((await review()).userOpHash, exact.userOpHash);

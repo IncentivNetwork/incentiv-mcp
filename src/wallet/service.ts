@@ -550,7 +550,8 @@ export class WalletService {
         await this.chain.simulate(validated).catch(async (error: unknown) => {
           // A rollback under the built nonce makes the bundler refuse it, so an exact approval stays usable once that nonce is current again.
           if (!r.approval || !(error instanceof WalletError) || error.code !== "simulation_failed") throw error;
-          const rolled = await this.chain.state(s.envelope).catch(() => undefined);
+          // RPCs disagree or fail most often during the very reorg that rolls a nonce back, so such a read keeps the request too.
+          const rolled = await this.chain.state(s.envelope).catch((read: unknown) => { if (rpcOutage(read) !== read) throw read; return undefined; });
           if (rolled && rolled.nonce < state.nonce) assertCurrentNonce(journal, r, rolled, "retry this request");
           throw error;
         });
