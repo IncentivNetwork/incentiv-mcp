@@ -575,10 +575,10 @@ export class WalletService {
           delete r.approval;
           return await review(r, assessment);
         }
-        if (r.approval && (r.approval.intentHash !== r.intentHash || r.approval.userOpHash !== validated.hash || r.approval.operationDigest !== digest(r.operation) || r.approval.expiresAt <= Date.now())) throw new WalletError("approval_required", "Approval no longer matches the exact operation");
-        // Cross-check nonce again immediately before the signature, after asynchronous simulation.
+        // Check whether the account changed before applying the approval's expiry to the old operation.
         const fresh = await this.chain.state(s.envelope);
         if (fresh.nonce !== state.nonce || fresh.deployed !== state.deployed) await refuseChangedAccount(r);
+        if (r.approval && (r.approval.intentHash !== r.intentHash || r.approval.userOpHash !== validated.hash || r.approval.operationDigest !== digest(r.operation) || r.approval.expiresAt <= Date.now())) throw new WalletError("approval_required", "Approval no longer matches the exact operation");
         if (fresh.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", "Gas fee no longer covers the current base fee");
         if (isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent, fresh);
         if (kind === "swap") await this.chain.verifySwap(s.envelope, intent, limits, fresh);
@@ -1634,7 +1634,7 @@ export class WalletService {
       const validated = validateOperation(this.ctx.config, s.envelope, r.intent, unsigned, { nonce: state.nonce, deployed: state.deployed, hash: r.userOpHash, deadline: r.deadline });
       if (isRegistryIntent(r.intent)) await this.chain.verifyRegistry(s.envelope, r.intent, state);
       if (r.intent.kind === "swap") await this.chain.verifySwap(s.envelope, r.intent, limits, state);
-      if (!retry && r.approval) await this.simulateUnsignedReview(s, validated, refuseChangedAccount);
+      if (!retry) await this.simulateUnsignedReview(s, validated, refuseChangedAccount);
       else await this.chain.simulate(validated);
       assertSpendPolicyLive(limits, r);
       // Simulation can outlast the snapshot used for the initial review checks.
