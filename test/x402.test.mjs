@@ -1165,6 +1165,35 @@ test("x402 builds at most 30 offers for one purchase", async t => {
     assert.equal((await f.service.payX402(purchase)).status, "submitted");
     assert.deepEqual(f.seen.payments.map(payment => payment.accepted.amount), [oversized[0].amount]);
   });
+
+  // Equivalent offers reuse one build or skip its rejected operation, so only new builds count.
+  for (const refusal of ["simulation", "gas policy"]) await t.test(`equivalent offers refused by ${refusal}`, async t => {
+    const f = await x402Fixture(t), mock = f.service.http, build = f.chain.build;
+    const shared = { ...requirements, amount: "10000", payTo: recipient };
+    const accepts = [...Array.from({ length: 35 }, (_, i) => ({ ...shared, extra: { ...shared.extra, label: String(i) } })), requirements];
+    f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+      status: 402, headers: {}, body: Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: URL_ }, accepts })), truncated: false,
+    });
+    const built = [];
+    f.chain.build = async (wallet, intent, state) => {
+      built.push(intent.to);
+      const prepared = await build(wallet, intent, state);
+      if (refusal === "gas policy" && intent.to === recipient) {
+        prepared.op.callGasLimit = 100_000n;
+        prepared.userOpHash = computeUserOpHash(prepared.op, entryPoint, MAINNET.identity.chainId);
+      }
+      return prepared;
+    };
+    f.chain.simulate = async validated => {
+      const transfer = decodeFunctionData({ abi: erc20Abi, data: validated.calls.at(-1).data });
+      if (refusal === "simulation" && transfer.args[0].toLowerCase() === recipient.toLowerCase()) {
+        throw new WalletError("simulation_failed", "Recipient failed transfer gate simulation");
+      }
+    };
+    assert.equal((await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() })).status, "submitted");
+    assert.deepEqual(built, [recipient, seller]);
+    assert.deepEqual(f.seen.payments.map(payment => payment.accepted.payTo), [seller]);
+  });
 });
 
 test("x402 does not simulate a shared operation again after it was rejected", async t => {
