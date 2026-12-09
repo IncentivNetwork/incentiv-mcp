@@ -1440,20 +1440,30 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
             await sleep(RECEIPT_RETRY_MS, undefined, { signal }).catch(() => undefined);
           }
         };
-        const pollReceipt = async (target: () => Hex | undefined) => {
-          // viem reads immediately, then waits for new block heights. Retry by time even if heights stall.
-          while (!signal.aborted) {
-            await sleep(RECEIPT_RETRY_MS, undefined, { signal }).catch(() => undefined);
-            const hash = target();
-            if (signal.aborted || !hash) continue;
-            const found = await client.getTransactionReceipt({ hash }).catch(() => undefined);
-            const settled = found && await accept(found, hash === sent ? undefined : hash);
-            if (settled) return settled;
-          }
-        };
-        // Each hash is polled on its own, so a stalled read of one does not delay the other.
+        /** Reads the original and the latest slot holder every second. A hash has at most one read in flight, so a stalled read delays no other hash. */
+        const pollReceipts = () => new Promise<Awaited<ReturnType<typeof accept>>>(resolve => {
+          const reading = new Set<Hex>();
+          const read = (hash: Hex) => {
+            if (reading.has(hash)) return;
+            reading.add(hash);
+            void client.getTransactionReceipt({ hash })
+              .then(found => accept(found, hash === sent ? undefined : hash))
+              .then(settled => { if (settled) resolve(settled); }, () => undefined)
+              .finally(() => reading.delete(hash));
+          };
+          void (async () => {
+            // viem reads immediately, then waits for new block heights. Retry by time even if heights stall.
+            while (!signal.aborted) {
+              await sleep(RECEIPT_RETRY_MS, undefined, { signal }).catch(() => undefined);
+              if (signal.aborted) break;
+              read(sent);
+              if (slotHolder) read(slotHolder);
+            }
+            resolve(undefined);
+          })();
+        });
         // The broadcast deadline aborts the other waits when one finds a valid receipt.
-        return Promise.race([waitForReplacement(), pollReceipt(() => sent), pollReceipt(() => slotHolder)]);
+        return Promise.race([waitForReplacement(), pollReceipts()]);
       }, BROADCAST_TIMEOUT_MS, requestSignal);
       if (!hash) {
         if (!attempted) return { ...ok(requestSignal?.aborted ? "Broadcast was cancelled before submission started." : "The broadcast deadline expired before submission started."), isError: true };

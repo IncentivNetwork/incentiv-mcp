@@ -929,6 +929,63 @@ test("broadcast_transaction retries the receipt of a nonce-slot replacement whil
   }
 });
 
+test("broadcast_transaction polls a newer replacement while a read of an older one stalls", { timeout: 10_000 }, async t => {
+  const { privateKeyToAccount } = await import("viem/accounts");
+  const sender = privateKeyToAccount(hash("41"));
+  const raw = await sender.signTransaction({
+    type: "eip1559", chainId: MAINNET.identity.chainId, nonce: 7, gas: 21_000n,
+    maxFeePerGas: 10n, maxPriorityFeePerGas: 1n, to: recipient,
+  });
+  const original = keccak256(raw), first = hash("22"), second = hash("23");
+  const client = await connect(t, new Ctx(MAINNET));
+  const setTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) =>
+    setTimeout(callback, ms === 45_000 ? 6_000 : ms, ...args));
+  const reads = { [first]: 0, [second]: 0 };
+  const checks = { [first]: 0, [second]: 0 };
+  const slotTransaction = holder => ({
+    hash: holder, nonce: "0x7", from: sender.address.toLowerCase(),
+    to: recipient, value: "0x0", input: "0x", blockNumber: "0xa",
+  });
+  t.mock.method(globalThis, "fetch", async (_url, { body, signal }) => {
+    const { method, params, id } = JSON.parse(body);
+    const reply = result => Response.json({ jsonrpc: "2.0", id, result });
+    switch (method) {
+      case "eth_sendRawTransaction": return reply(original);
+      case "eth_blockNumber": return reply("0xa");
+      // The slot moves to a second replacement once the first one has been read.
+      case "eth_getTransactionBySenderAndNonce": return reply(slotTransaction(reads[first] ? second : first));
+      case "eth_getTransactionByHash":
+        if (!(params[0] in checks)) return reply(null);
+        checks[params[0]]++;
+        return reply(slotTransaction(params[0]));
+      case "eth_getTransactionReceipt": {
+        const [target] = params;
+        if (!(target in reads)) return reply(null);
+        const count = ++reads[target];
+        // The first replacement fails once and then never answers. The second is indexed after its first read and answers slowly.
+        if (target === first) {
+          return count === 1
+            ? new Response("Unavailable", { status: 503 })
+            : new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+        }
+        if (count === 1) return reply(null);
+        await new Promise(resolve => setTimeout(resolve, 2_500));
+        return reply({ transactionHash: second, blockNumber: "0xa", blockHash: hash("33"), status: "0x1", logs: [] });
+      }
+      default: assert.fail(method);
+    }
+  });
+  const result = data(await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw } }));
+  assert.ok(reads[first] > 1);
+  assert.ok(reads[second] > 1);
+  // Later ticks skip a hash whose read is still in flight, so the slow answer is checked once.
+  assert.equal(checks[second], 1);
+  assert.equal(result.transaction_hash, original);
+  assert.equal(result.status, "replaced");
+  assert.equal(result.replacement_transaction_hash, second);
+});
+
 test("broadcast_transaction keeps a block-scan replacement after a failed read once the height moves on", async t => {
   const { privateKeyToAccount } = await import("viem/accounts");
   const sender = privateKeyToAccount(hash("41"));
