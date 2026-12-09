@@ -1,12 +1,12 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { readdir, rename } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { canonicalJson, parseConfig, type Config } from "../config.js";
 import { assertWalletNetwork, NetworkError, verifyWalletSession, type NetworkScope } from "../network.js";
 import { walletProfile } from "../wallet-profile.js";
 import { assertImplementationUpgrade } from "../account-upgrade.js";
 import { nativeCredentials, type CredentialStore } from "./credentials.js";
-import { exists, isMissing, prepareRoot, privateDirectory, readJson, readPrivate, replacePublic, syncDirectory, verifyTree, writeNew } from "./files.js";
+import { exists, isMissing, prepareRoot, privateDirectory, readJson, readPrivate, renameWalletPath, replacePublic, syncDirectory, verifyTree, writeNew } from "./files.js";
 import { creationLock } from "./lock.js";
 import { authenticateWallet, bindingSchema, generateOwnerKey, manifestApproval, parseEnvelope, publicWallet, sealWallet, unlockWallet, WalletError, type WalletBinding, type WalletEnvelope } from "./keystore.js";
 import { replacePrivate, removeOwned } from "./files.js";
@@ -274,7 +274,7 @@ export class WalletStore {
           await privateDirectory(join(directory, "operations")); await syncDirectory(directory);
           await lock.assertOwned();
           if (await exists(target)) throw new WalletError("wallet_recovery_required", "Refusing to overwrite an existing wallet");
-          await rename(staging, target); await syncDirectory(root);
+          await renameWalletPath(staging, target); await syncDirectory(root);
           await checkpoint("wallet_committed");
         }
         if (binding.storage === "credential-store") {

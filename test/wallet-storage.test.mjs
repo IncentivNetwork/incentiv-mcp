@@ -12,7 +12,7 @@ import { MAINNET, configurationId } from "../src/config.ts";
 import { assertWalletNetwork, NetworkError } from "../src/network.ts";
 import { credentialNames, WalletStore } from "../src/wallet/store.ts";
 import { WalletError } from "../src/wallet/keystore.ts";
-import { exists, privateDirectory, verifyTree, writeNew } from "../src/wallet/files.ts";
+import { exists, privateDirectory, replacePrivate, verifyTree, writeNew } from "../src/wallet/files.ts";
 import { creationLock } from "../src/wallet/lock.ts";
 
 async function fixture(t, file = false) {
@@ -244,6 +244,48 @@ test("creation lock retries Windows sharing errors during acquisition only on Wi
   } finally {
     openMock.mock.restore();
     statMock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("wallet commits retry Windows rename sharing errors with a bounded backoff", async t => {
+  const f = await fixture(t);
+  const wallet = join(f.root, "wallet");
+  const { rename } = fs;
+  const windows = process.platform === "win32";
+  const sharingErrors = ["EPERM", "EACCES", "EBUSY"];
+  const attempts = new Map();
+  let persistentError;
+  const renameMock = t.mock.method(fs, "rename", async (source, destination) => {
+    const count = (attempts.get(destination) ?? 0) + 1;
+    attempts.set(destination, count);
+    const code = persistentError ?? sharingErrors[count - 1];
+    if (code) throw Object.assign(new Error("Injected rename error"), { code });
+    return rename(source, destination);
+  });
+  syncBuiltinESMExports();
+  try {
+    if (windows) {
+      await f.store().createOrLoad();
+      assert.equal(attempts.get(wallet), 4);
+      assert.equal(attempts.get(join(wallet, "public.json")), 4);
+    } else {
+      await assert.rejects(f.store().createOrLoad(), { code: "wallet_recovery_required" });
+      assert.equal(attempts.get(wallet), 1);
+      assert.equal(await exists(wallet), false);
+    }
+
+    const path = join(f.root, "journal.json");
+    await writeNew(path, "original");
+    for (const code of ["ENOENT", "EBUSY"]) {
+      persistentError = code;
+      attempts.delete(path);
+      await assert.rejects(replacePrivate(path, "replacement"), { code });
+      assert.equal(attempts.get(path), windows && code === "EBUSY" ? 6 : 1);
+      assert.equal(await readFile(path, "utf8"), "original");
+    }
+  } finally {
+    renameMock.mock.restore();
     syncBuiltinESMExports();
   }
 });
