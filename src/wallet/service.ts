@@ -2484,8 +2484,10 @@ function assertPolicyLive(limits: Limits, consequence: string) {
 
 const X402_UNKNOWN_ACTION = (id: string) => `Its amount stays reserved until the payment settles or is cancelled. Check get_agent_operation; to cancel it, the user runs incentiv-mcp wallet operation resolve ${id} --replace in their own terminal.`;
 
-/** An operation as the wallet tools show it: an x402 payment in USDC as pay_x402_resource shows it, anything else as recorded. */
-/** A record for the agent; `taken` is the request that took the nonce its exact approval was built on, as approvedNonceTaker finds it. */
+/**
+ * An operation as the wallet tools show it: an x402 payment in USDC as pay_x402_resource shows it, anything else as
+ * recorded. `taken` is the request that took the nonce its exact approval was built on, as approvedNonceTaker finds it.
+ */
 const operationResult = (r: OperationRecord, taken?: OperationRecord) => r.intent.kind === "x402_payment" ? x402Result(r) : result(r, taken);
 
 /** An x402 record for the agent: the request and payment, without the seller's raw JSON. */
