@@ -588,8 +588,10 @@ test("a request built on the nonce a reopened request holds is sent again under 
     code: "operation_pending",
     message: new RegExp(`retry request ${reopened}, which takes the nonce this request was built on, so send this operation under a new request ID$`),
   });
-  // Polling alone would never resolve it: the unused nonce has to be used by another request first.
-  assert.match((await f.service.operation(approved)).next_action, /nothing settles until a request the user needs uses that nonce/);
+  // The status read gives the same answer as the refusal, rather than a retry of this request ID.
+  const takenAction = `Request ${reopened} holds the nonce this request was built on, so this request can never be sent. Send this operation under a new request ID instead.`;
+  assert.equal((await f.service.operation(approved)).next_action, takenAction);
+  assert.equal((await f.service.get()).pending_operations.find(op => op.request_id === approved).next_action, takenAction);
   nonce = 2n; settled = true;
   assert.equal((await f.service.operation(reopened)).status, "confirmed");
   await assert.rejects(f.service.send("transfer", approvedArgs), { code: "validation_failed" });
@@ -628,6 +630,7 @@ test("a reopened request later in the queue still takes the nonce this one was b
     code: "operation_pending",
     message: new RegExp(`retry request ${lower}; request ${same} then takes the nonce this request was built on, so send this operation under a new request ID$`),
   });
+  assert.match((await f.service.operation(approved)).next_action, new RegExp(`^Request ${same} holds the nonce this request was built on`));
   assert.equal(f.submissions.length, 2);
 });
 
@@ -650,6 +653,8 @@ test("a simulation refusal caused by a nonce rollback keeps the exact approval t
   assert.equal(postponed.status, "approval_required");
   assert.deepEqual(postponed.approval, exact.approval);
   assert.equal(f.submissions.length, 0);
+  // Nothing else waits on this nonce, so the status read keeps the retry of the same request ID.
+  assert.match((await f.service.operation(id)).next_action, /retry with the same request ID once it settles\. If an earlier account nonce is unused, nothing settles until a request the user needs uses that nonce/);
 
   nonce = 1n;
   f.chain.simulate = simulate;
