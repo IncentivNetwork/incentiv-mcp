@@ -670,12 +670,15 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
 });
 
 test("broadcast_transaction refuses malformed signed bytes without sending them", async t => {
-  const client = await connect(t, new Ctx(MAINNET));
   t.mock.method(globalThis, "fetch", async () => assert.fail("nothing may be sent"));
-  for (const signed of ["", "0x", "not hex", "0xzz", "0x123", "1234", " 0x1234"]) {
-    const response = await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: signed, chain: "base" } });
-    assert.equal(response.isError, true, signed);
-    assert.match(response.content[0].text, /Broadcast rejected: signed_transaction must be 0x-prefixed hex/, signed);
+  // The fixed refusal stays visible when Wormhole screening is on but unavailable.
+  for (const screening of [undefined, new WormholeScreening({ mode: "on", warn: () => {} })]) {
+    const client = await connect(t, new Ctx(MAINNET), screening);
+    for (const signed of ["", "0x", "not hex", "0xzz", "0x123", "1234", " 0x1234"]) {
+      const response = await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: signed, chain: "base" } });
+      assert.equal(response.isError, true, signed);
+      assert.match(response.content[0].text, /^Broadcast rejected: signed_transaction must be 0x-prefixed hex/, signed);
+    }
   }
 });
 

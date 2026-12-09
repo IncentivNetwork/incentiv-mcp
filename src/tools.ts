@@ -1348,8 +1348,9 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         return err(`Unknown chain "${args.chain}". Use "incentiv" or one of: ${Object.keys(REMOTE_CHAINS).join(", ")}.`);
       }
       // The node would refuse these bytes before decoding them, so refuse them without sending.
+      // The text is fixed and holds no input, so it needs no screening and stays visible without it.
       if (!isRawTransactionHex(args.signed_transaction)) {
-        return err("Broadcast rejected: signed_transaction must be 0x-prefixed hex of whole bytes.");
+        return { ...ok("Broadcast rejected: signed_transaction must be 0x-prefixed hex of whole bytes."), isError: true };
       }
       const signed = signedTransactionDetails(args.signed_transaction);
       const expected = signed?.hash;
