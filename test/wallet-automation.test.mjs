@@ -721,6 +721,33 @@ test("a rollback that also undoes the settlement on the rolled-back nonce names 
   }
 });
 
+test("a gap below a request signed before v0.4.0 is never filled, since it recorded no signing block", async t => {
+  const f = await fixture(t), legacy = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
+  let nonce = 1n, block = 12n, settled = false;
+  f.chain.state = async () => ({ ...await state(), nonce, block, deployed: true });
+  f.chain.canonicalBlockHash = async () => blockHash;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled && record.requestId === legacy
+    ? { transactionHash, success: true, actualGasCost: 100n, blockNumber: 11n, blockHash } : undefined;
+  assert.equal((await f.service.send("transfer", args(legacy))).status, "submitted");
+  // Releases before v0.4.0 journaled a signed main-lane request without the block it was signed at.
+  await f.store.session(async s => { const journal = await Journal.open(s); delete journal.data.records[0].fromBlock; await journal.save(); });
+  nonce = 2n; settled = true;
+  assert.equal((await f.service.operation(legacy)).status, "confirmed");
+
+  // An RPC behind the settlement shows block 9 and nonce 0 of the same chain, which reopens the request.
+  nonce = 0n; block = 9n; settled = false;
+  assert.equal((await f.service.operation(legacy)).status, "submission_unknown");
+  for (const head of [9n, 500n]) {
+    block = head;
+    await assert.rejects(f.service.send("transfer", args(randomUUID())), {
+      code: "operation_pending", message: new RegExp(`Request ${legacy} owns the account nonce`),
+    });
+  }
+  assert.deepEqual(f.submissions.map(op => BigInt(op.nonce)), [1n]);
+});
+
 test("filling an unused nonce below a reopened request deploys an account the reorg left undeployed, but waits for a lagging head or an unreadable RPC", async t => {
   const f = await fixture(t), reopened = randomUUID(), state = f.chain.state;
   const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
