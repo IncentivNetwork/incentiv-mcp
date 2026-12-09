@@ -125,10 +125,12 @@ export class WalletService {
     if (digest(validated.spend) !== digest(r.reservation)) throw new WalletError("wallet_recovery_required", "Operation reservation does not match the signed spend");
     const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state), used = journal.used();
     if (r.intent.kind === "revoke_agent_consent") {
-      // The spending read can reopen a settled operation. Never let revocation replace it at the same nonce.
-      const reopened = earliestMainNonce(journal, r);
-      if (reopened && (revocationDraft || BigInt(reopened.nonce!) <= validated.op.nonce)) {
-        throw mainNoncePending(reopened, "retry revocation");
+      // The spending read can reopen a settled operation.
+      if (revocationDraft) {
+        assertRevocationNonce(journal, state, "retry revocation");
+      } else {
+        const reopened = earliestMainNonce(journal, r);
+        if (reopened && BigInt(reopened.nonce!) <= validated.op.nonce) throw mainNoncePending(reopened, "retry revocation");
       }
     }
     assertDeploysOnce(state.deployed, journal, r);
@@ -628,11 +630,9 @@ export class WalletService {
   }
   /**
    * Refuses a new request while a pending main-lane request holds the account nonce, and returns the state it read.
-   * Without that state, the earliest pending request is named, as before any gap below it could be filled. `gap`
-   * says what a request waiting above an unused nonce means here: the caller may fill that nonce, or, for a caller
-   * that never can, it waits and the refusal says which request has to use it.
+   * If the state cannot be read, the earliest pending request is named.
    */
-  private async pendingMainNonce(s: WalletSession, journal: Journal, next: string, gap: "fill" | "wait" = "fill"): Promise<ChainState> {
+  private async pendingMainNonce(s: WalletSession, journal: Journal, next: string): Promise<ChainState> {
     const earliest = earliestMainNonce(journal);
     const current = await this.chain.state(s.envelope).catch((error: unknown) => {
       const failure = rpcOutage(error);
@@ -643,7 +643,6 @@ export class WalletService {
     });
     const holder = mainNonceHolder(journal, current);
     if (holder) throw mainNoncePending(holder, next);
-    if (gap === "wait" && earliest) throw waitsForGap(earliest, next);
     return current;
   }
   private registryPolicy(intent: Intent) {
@@ -786,8 +785,8 @@ export class WalletService {
     return this.store.session(async s => {
       await this.canSubmit(s);
       const journal = await Journal.open(s); await this.reconcile(journal, true);
-      // Revocation is signed on the account nonce from this terminal alone, so it never fills a gap below a waiting request.
-      const state = await this.pendingMainNonce(s, journal, "review revocation", "wait");
+      const state = await this.pendingMainNonce(s, journal, "review revocation");
+      assertNoPendingRegistry(journal, "review revocation");
       if (!state.deployed) throw new WalletError("validation_failed", "The agent account must be deployed before it can revoke consent");
       const nonce = (await this.chain.registryConsentNonce(s.envelope, state)).toString();
       const registry = registryCapability(this.ctx.config).proxy.address.toLowerCase();
@@ -807,7 +806,8 @@ export class WalletService {
     return this.store.session(async s => {
       await authorize(s.envelope.policy, passphrase);
       const journal = await Journal.open(s); await this.reconcile(journal, true);
-      const current = await this.pendingMainNonce(s, journal, "retry revocation", "wait");
+      const current = await this.pendingMainNonce(s, journal, "retry revocation");
+      assertNoPendingRegistry(journal, "retry revocation");
       const { record, registry } = review;
       const changed = () => new WalletError("approval_required", "Registry consent, account nonce or wallet policy changed. Nothing was signed. Review revocation again");
       const checkReview = async (state: ChainState) => {
@@ -825,6 +825,7 @@ export class WalletService {
       // Deployment or nonce state can change while the bundler simulates the reviewed bytes.
       const state = await this.chain.state(s.envelope);
       await checkReview(state);
+      assertRevocationNonce(journal, state, "retry revocation");
       await this.chain.assertCanonicalSnapshot(state).catch(rethrowSnapshotError);
       if (state.fees.baseFeePerGas > BigInt(record.operation.maxFeePerGas)) {
         throw new WalletError("validation_failed", "Gas fee no longer covers the current base fee. Nothing was signed. Review revocation again");
@@ -2158,12 +2159,10 @@ function nonceGap(earliest: OperationRecord | undefined, record: OperationRecord
   return new WalletError("operation_pending", `An earlier nonce is still unused, so this request cannot be sent yet. Another request can use that nonce, but only one the user needs, never a repeat of a recorded request under a new request ID; once it settles, ${then}`);
 }
 
-/**
- * Why a caller that cannot fill an unused account nonce itself waits for `waiting`, which holds a nonce above it. A
- * consent revocation is one: it is only ever signed and sent from the local terminal, on the account's own nonce.
- */
-function waitsForGap(waiting: OperationRecord, next: string) {
-  return new WalletError("operation_pending", `Request ${waiting.requestId} waits above the account's unused nonce and cannot settle until another request uses that nonce. Have the agent send a request the user needs on it, then ${resendStep(waiting)}, then ${next}`);
+function assertRevocationNonce(journal: Journal, state: ChainState, next: string): void {
+  const holder = mainNonceHolder(journal, state);
+  if (holder) throw mainNoncePending(holder, next);
+  assertNoPendingRegistry(journal, next);
 }
 
 /**

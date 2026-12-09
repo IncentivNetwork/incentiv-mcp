@@ -2266,28 +2266,67 @@ test("a consent revocation a reorg reopened above an unused nonce sends a new li
   assert.equal(f.submissions.length, 1);
 });
 
-test("a reopened link above an unused nonce tells revocation which request has to use it", async t => {
-  const f = await signedLinkFixture(t), id = randomUUID(), base = f.chain.state, blockHash = `0x${"11".repeat(32)}`;
-  let nonce = 1n, canonical = blockHash, settled = true;
+test("revocation uses an unused account nonce and keeps the reopened transfer's reservation", async t => {
+  const f = await signedLinkFixture(t), id = randomUUID(), base = f.chain.state, build = f.chain.build;
+  const blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = true, balance = "1000000";
   f.chain.state = async () => ({ ...await base(), nonce, block: 12n, deployed: true });
   f.chain.registryConsentNonce = async () => 4n;
   f.chain.canonicalBlockHash = async () => canonical;
   f.chain.externalReceipt = async () => undefined;
-  f.chain.receipt = async record => settled && record.requestId === id ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash: canonical } : undefined;
-  const review = await f.service.reviewAgentConsentRevocation();
-  assert.equal((await f.service.send("link_agent", { request_id: id, approval: f.approval })).status, "submitted");
+  f.chain.balances = async () => ({ native: balance });
+  f.chain.build = async (wallet, intent, state) => intent.kind === "transfer" ? unsigned(wallet, intent, state) : build(wallet, intent, state);
+  f.chain.receipt = async record => settled && record.requestId === id
+    ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash }
+    : undefined;
+
+  assert.equal((await f.service.send("transfer", transfer(id))).status, "submitted");
   nonce = 2n;
   assert.equal((await f.service.operation(id)).status, "confirmed");
   nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
   assert.equal((await f.service.operation(id)).status, "submission_unknown");
 
-  // Revocation is signed on the account nonce from the terminal alone, so it waits instead of filling the gap itself.
-  for (const action of [() => f.service.reviewAgentConsentRevocation(), () => f.service.revokeAgentConsent(review, password)]) {
-    await assert.rejects(action(), error => error.code === "operation_pending"
-      && new RegExp(`Request ${id} waits above the account's unused nonce`).test(error.message)
-      && error.message.includes(`retry request ${id}, then re`));
-  }
+  const review = await f.service.reviewAgentConsentRevocation();
+  assert.equal(review.record.nonce, "0");
+  balance = review.record.reservation.native;
+  await assert.rejects(f.service.reviewAgentConsentRevocation(), { code: "policy_denied", message: /balance cannot cover/ });
+  await assert.rejects(f.service.revokeAgentConsent(review, password), { code: "policy_denied", message: /balance cannot cover/ });
   assert.equal(f.submissions.length, 1);
+
+  balance = "1000000";
+  assert.equal((await f.service.revokeAgentConsent(review, password)).status, "submitted");
+  assert.equal(BigInt(f.submissions[1].nonce), 0n);
+  const [waiting, revocation] = await f.store.session(async session => (await Journal.open(session)).data.records);
+  assert.deepEqual([waiting.requestId, waiting.nonce, waiting.status], [id, "1", "submission_unknown"]);
+  assert.equal(revocation.intent.kind, "revoke_agent_consent");
+});
+
+test("a reopened registry request above an unused nonce blocks revocation", async t => {
+  for (const kind of ["link_agent", "unlink_agent"]) await t.test(kind, async t => {
+    const f = await signedLinkFixture(t), id = randomUUID(), base = f.chain.state, blockHash = `0x${"11".repeat(32)}`;
+    let nonce = 1n, canonical = blockHash, settled = true;
+    f.chain.state = async () => ({ ...await base(), nonce, block: 12n, deployed: true });
+    f.chain.registryConsentNonce = async () => 4n;
+    f.chain.canonicalBlockHash = async () => canonical;
+    f.chain.externalReceipt = async () => undefined;
+    f.chain.receipt = async record => settled && record.requestId === id
+      ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash }
+      : undefined;
+    const review = await f.service.reviewAgentConsentRevocation();
+    const request = kind === "link_agent"
+      ? await f.service.send("link_agent", { request_id: id, approval: f.approval })
+      : await legacyUnlink(f, id);
+    assert.equal(request.status, "submitted");
+    nonce = 2n;
+    assert.equal((await f.service.operation(id)).status, "confirmed");
+    nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
+    assert.equal((await f.service.operation(id)).status, "submission_unknown");
+
+    for (const action of [() => f.service.reviewAgentConsentRevocation(), () => f.service.revokeAgentConsent(review, password)]) {
+      await assert.rejects(action(), { code: "operation_pending", message: new RegExp(`Registry request ${id} still holds a nonce`) });
+    }
+    assert.equal(f.submissions.length, 1);
+  });
 });
 
 test("prepare_agent_link asks for a Portal approval while a transfer a reorg reopened waits above an unused nonce", async t => {
