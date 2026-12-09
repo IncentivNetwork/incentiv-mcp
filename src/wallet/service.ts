@@ -628,9 +628,11 @@ export class WalletService {
   }
   /**
    * Refuses a new request while a pending main-lane request holds the account nonce, and returns the state it read.
-   * Without that state, the earliest pending request is named, as before any gap below it could be filled.
+   * Without that state, the earliest pending request is named, as before any gap below it could be filled. `gap`
+   * says what a request waiting above an unused nonce means here: the caller may fill that nonce, or, for a caller
+   * that never can, it waits and the refusal says which request has to use it.
    */
-  private async pendingMainNonce(s: WalletSession, journal: Journal, next: string): Promise<ChainState> {
+  private async pendingMainNonce(s: WalletSession, journal: Journal, next: string, gap: "fill" | "wait" = "fill"): Promise<ChainState> {
     const earliest = earliestMainNonce(journal);
     const current = await this.chain.state(s.envelope).catch((error: unknown) => {
       const failure = rpcOutage(error);
@@ -641,6 +643,7 @@ export class WalletService {
     });
     const holder = mainNonceHolder(journal, current);
     if (holder) throw mainNoncePending(holder, next);
+    if (gap === "wait" && earliest) throw waitsForGap(earliest, next);
     return current;
   }
   private registryPolicy(intent: Intent) {
@@ -782,9 +785,8 @@ export class WalletService {
     return this.store.session(async s => {
       await this.canSubmit(s);
       const journal = await Journal.open(s); await this.reconcile(journal, true);
-      const holder = earliestMainNonce(journal);
-      if (holder) throw mainNoncePending(holder, "review revocation");
-      const state = await this.chain.state(s.envelope);
+      // Revocation is signed on the account nonce from this terminal alone, so it never fills a gap below a waiting request.
+      const state = await this.pendingMainNonce(s, journal, "review revocation", "wait");
       if (!state.deployed) throw new WalletError("validation_failed", "The agent account must be deployed before it can revoke consent");
       const nonce = (await this.chain.registryConsentNonce(s.envelope, state)).toString();
       const registry = registryCapability(this.ctx.config).proxy.address.toLowerCase();
@@ -804,8 +806,7 @@ export class WalletService {
     return this.store.session(async s => {
       await authorize(s.envelope.policy, passphrase);
       const journal = await Journal.open(s); await this.reconcile(journal, true);
-      const holder = earliestMainNonce(journal);
-      if (holder) throw mainNoncePending(holder, "retry revocation");
+      const current = await this.pendingMainNonce(s, journal, "retry revocation", "wait");
       const { record, registry } = review;
       const changed = () => new WalletError("approval_required", "Registry consent, account nonce or wallet policy changed. Nothing was signed. Review revocation again");
       const checkReview = async (state: ChainState) => {
@@ -817,7 +818,7 @@ export class WalletService {
       if (record.intent.kind !== "revoke_agent_consent" || !record.operation || !record.userOpHash ||
         review.policyDigest !== digest(s.envelope.policy) || review.expiresAt <= Date.now() ||
         registry !== registryCapability(this.ctx.config).proxy.address.toLowerCase()) throw changed();
-      await checkReview(await this.chain.state(s.envelope));
+      await checkReview(current);
       await journal.reserveNewOperation();
       await this.revalidate(s, journal, record);
       // Deployment or nonce state can change while the bundler simulates the reviewed bytes.
@@ -2149,6 +2150,14 @@ function nonceGap(earliest: OperationRecord, record: OperationRecord, next: stri
 }
 
 /**
+ * Why a caller that cannot fill an unused account nonce itself waits for `waiting`, which holds a nonce above it. A
+ * consent revocation is one: it is only ever signed and sent from the local terminal, on the account's own nonce.
+ */
+function waitsForGap(waiting: OperationRecord, next: string) {
+  return new WalletError("operation_pending", `Request ${waiting.requestId} waits above the account's unused nonce and cannot settle until another request uses that nonce. Have the agent send a request the user needs on it, then ${resendStep(waiting)}, then ${next}`);
+}
+
+/**
  * A new registry request waits while another holds a nonce: once one lands, the other can no longer be sent, and its
  * nonce would then be freed only by a replacement. A reorg can leave one waiting above an unused nonce, which a
  * non-registry request has to fill.
@@ -2158,10 +2167,15 @@ function assertNoPendingRegistry(journal: Journal, next = "retry this request") 
   if (pending) throw new WalletError("operation_pending", `Registry request ${pending.requestId} still holds a nonce, and a second registry request would leave it unsendable. If it waits above an unused nonce, fill that nonce with another request, such as a transfer, and once that settles ${resendStep(pending)}; otherwise check it with get_agent_operation until it settles. Then ${next}`);
 }
 
-/** How a request waiting for its nonce is sent once it is current: an unlink an earlier build recorded is never sent again, only replaced. */
+/**
+ * How a request waiting for its nonce is sent once it is current. An unlink an earlier build recorded is never sent
+ * again, only replaced, and only the local terminal sends a consent revocation, as `mainNoncePending` also reports.
+ */
 const resendStep = (record: OperationRecord) => record.intent.kind === "unlink_agent"
   ? `clear request ${record.requestId} with wallet operation resolve ${record.requestId} --replace in your local terminal`
-  : `retry request ${record.requestId}`;
+  : record.intent.kind === "revoke_agent_consent"
+    ? `send request ${record.requestId} again with wallet operation resolve ${record.requestId} in your local terminal`
+    : `retry request ${record.requestId}`;
 
 function assertCurrentNonce(journal: Journal, record: OperationRecord, state: ChainState, next: string): void {
   const nonce = BigInt(record.nonce!);

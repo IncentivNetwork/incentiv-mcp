@@ -2238,3 +2238,54 @@ test("a link reopened by the balance recheck blocks another link before it is bu
   assert.equal((await f.service.operation(first)).status, "submission_unknown");
   assert.equal((await f.service.operation(second)).status, "approval_required");
 });
+
+test("a consent revocation a reorg reopened above an unused nonce sends a new link to the local terminal", async t => {
+  const f = await signedLinkFixture(t), base = f.chain.state, blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = true;
+  f.chain.state = async () => ({ ...await base(), nonce, block: 12n, deployed: true });
+  f.chain.registryConsentNonce = async () => 4n;
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async () => settled ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash: canonical } : undefined;
+  const review = await f.service.reviewAgentConsentRevocation();
+  const id = review.record.requestId;
+  assert.equal((await f.service.revokeAgentConsent(review, password)).status, "submitted");
+  nonce = 2n;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  // Another copy of the account used nonce 0 and a reorg removed both operations, leaving the revocation above it.
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+
+  // A revocation is never retried through this wallet, so the refusal names the terminal command instead.
+  const link = randomUUID();
+  await assert.rejects(f.service.send("link_agent", { request_id: link, approval: f.approval }), error =>
+    error.code === "operation_pending" && error.message.includes(`send request ${id} again with wallet operation resolve ${id} in your local terminal`)
+    && !/retry request/.test(error.message));
+  // The refusal comes before anything is journaled, so a rejected link consumes no capacity.
+  await f.store.session(async s => assert.ok(!(await Journal.open(s)).data.records.some(r => r.requestId === link)));
+  assert.equal(f.submissions.length, 1);
+});
+
+test("a reopened link above an unused nonce tells revocation which request has to use it", async t => {
+  const f = await signedLinkFixture(t), id = randomUUID(), base = f.chain.state, blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = true;
+  f.chain.state = async () => ({ ...await base(), nonce, block: 12n, deployed: true });
+  f.chain.registryConsentNonce = async () => 4n;
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled && record.requestId === id ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash: canonical } : undefined;
+  const review = await f.service.reviewAgentConsentRevocation();
+  assert.equal((await f.service.send("link_agent", { request_id: id, approval: f.approval })).status, "submitted");
+  nonce = 2n;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+
+  // Revocation is signed on the account nonce from the terminal alone, so it waits instead of filling the gap itself.
+  for (const action of [() => f.service.reviewAgentConsentRevocation(), () => f.service.revokeAgentConsent(review, password)]) {
+    await assert.rejects(action(), error => error.code === "operation_pending"
+      && new RegExp(`Request ${id} waits above the account's unused nonce`).test(error.message)
+      && error.message.includes(`retry request ${id}, then re`));
+  }
+  assert.equal(f.submissions.length, 1);
+});
