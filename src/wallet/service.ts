@@ -671,7 +671,8 @@ export class WalletService {
         // Local refusals come before any registry read, so they hold whatever the RPC does.
         assertRegistryApproved(this.ctx.config, s.envelope);
         if (!limits.agentRegistry?.parents.length) throw new WalletError("registry_parent_not_allowed", "Local wallet policy allows no Portal account to connect this agent. Add one with incentiv-mcp setup in your local terminal, then call prepare_agent_link again");
-        // link_agent refuses a new request while another operation holds the nonce, and a Portal approval lasts minutes.
+        // A Portal approval lasts minutes, so it is asked for only once link_agent could send: no operation holding
+        // the account nonce, and no registry request waiting for one.
         const journal = await Journal.open(s); await this.reconcile(journal);
         if (earliestMainNonce(journal)) await this.pendingMainNonce(s, journal, "call prepare_agent_link again");
         assertNoPendingRegistry(journal, "call prepare_agent_link again");
