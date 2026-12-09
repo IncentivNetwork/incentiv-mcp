@@ -1697,7 +1697,7 @@ export class WalletService {
       const disabled = latched || !policy.enabled || await latchDisabled(s);
       // release_approved is retained as a legacy alias for the local signing gate.
       // It never attests to public release review or npm publication.
-      return { ...publicWallet(s.envelope), reason: !policy.configured ? "policy_not_configured" : disabled ? "wallet_disabled" : "operation_required_for_gas_estimate", deployed: state.deployed, balances, entrypoint_gas_deposit_wei: gasDeposit, pending_reservations: reserved, spendable_before_new_gas: spendable, gas_options: policy.configured ? Object.keys(policy.limits.tokens) : [], estimated_max_gas_payment: null, pending_operations: journal.data.records.filter(r => !terminal(r.status)).map(r => operationResult(r, approvedNonceTaker(journal, r, digest(s.envelope.policy)))), candidate_signing_enabled: this.signingEnabled, release_approved: this.signingEnabled, next_action: !policy.configured ? "Run incentiv-mcp setup in your own terminal" : disabled ? "Run incentiv-mcp setup to review permissions, back up and re-enable" : "Provide a transfer or swap intent to check exact transfer-plus-gas readiness" };
+      return { ...publicWallet(s.envelope), reason: !policy.configured ? "policy_not_configured" : disabled ? "wallet_disabled" : "operation_required_for_gas_estimate", deployed: state.deployed, balances, entrypoint_gas_deposit_wei: gasDeposit, pending_reservations: reserved, spendable_before_new_gas: spendable, gas_options: policy.configured ? Object.keys(policy.limits.tokens) : [], estimated_max_gas_payment: null, pending_operations: journal.data.records.filter(r => !terminal(r.status)).map(statusResult(s, journal)), candidate_signing_enabled: this.signingEnabled, release_approved: this.signingEnabled, next_action: !policy.configured ? "Run incentiv-mcp setup in your own terminal" : disabled ? "Run incentiv-mcp setup to review permissions, back up and re-enable" : "Provide a transfer or swap intent to check exact transfer-plus-gas readiness" };
     });
   }
   async operation(id: string) {
@@ -1714,7 +1714,7 @@ export class WalletService {
       if (main) return archivedMainResult(main);
       if (!operation) throw new WalletError("operation_not_found", "No journaled operation matches this ID or hash");
       // An x402 payment is shown as pay_x402_resource shows it, in USDC rather than atomic units.
-      return operationResult(operation, approvedNonceTaker(journal, operation, digest(s.envelope.policy)));
+      return statusResult(s, journal)(operation);
     });
   }
   async review(id?: string, { forApproval = false } = {}) {
@@ -2472,9 +2472,12 @@ function neverSent(error: unknown) {
 
 class SpendPolicyExpiredError extends WalletError {}
 
+/** Whether the local policy has expired, which stops original wallet spends until the user renews it. */
+const spendPolicyExpired = (limits: Limits | undefined, now = Date.now()) => limits?.expiresAt !== undefined && now >= limits.expiresAt;
+
 /** Expiry stops original wallet spends. Terminal same-nonce cancellation remains available. */
 function assertSpendPolicyLive(limits: Limits, record?: OperationRecord, now = Date.now()) {
-  if (limits.expiresAt === undefined || now < limits.expiresAt) return;
+  if (!spendPolicyExpired(limits, now)) return;
   const recovery = record && ownsNonce(record.status)
     ? ` A signed operation still holds its nonce. Check its status or review a replacement with wallet operation resolve ${record.requestId} --replace.`
     : "";
@@ -2490,9 +2493,15 @@ const X402_UNKNOWN_ACTION = (id: string) => `Its amount stays reserved until the
 
 /**
  * An operation as the wallet tools show it: an x402 payment in USDC as pay_x402_resource shows it, anything else as
- * recorded. `taken` is the request that took the nonce its exact approval was built on, as approvedNonceTaker finds it.
+ * recorded. `taken` is the request that took the nonce its exact approval was built on, as approvedNonceTaker finds it,
+ * and `expired` whether the local policy has expired now.
  */
-const operationResult = (r: OperationRecord, taken?: OperationRecord) => r.intent.kind === "x402_payment" ? x402Result(r) : result(r, taken);
+const operationResult = (r: OperationRecord, taken?: OperationRecord, expired = false) => r.intent.kind === "x402_payment" ? x402Result(r) : result(r, taken, expired);
+/** How the status reads show a record: with the request that took its approved nonce and the policy's expiry, as send sees them. */
+const statusResult = (s: WalletSession, journal: Journal) => {
+  const policy = s.envelope.policy, expired = spendPolicyExpired(policy.configured ? policy.limits : undefined);
+  return (r: OperationRecord) => operationResult(r, approvedNonceTaker(journal, r, digest(policy)), expired);
+};
 
 /** An x402 record for the agent: the request and payment, without the seller's raw JSON. */
 function x402Result(r: OperationRecord) {
@@ -2522,7 +2531,7 @@ function archivedMainResult(record: ArchivedMainOperation) {
   };
 }
 
-function result(r: OperationRecord, taken?: OperationRecord) {
+function result(r: OperationRecord, taken?: OperationRecord, expired = false) {
   const [signedReplacement] = signedReplacements(r);
   const nativeGas = r.intent.gasToken === "native" && (r.status === "confirmed" || r.status === "reverted") && r.consumed?.native !== undefined
     ? (BigInt(r.consumed.native) - (r.status === "confirmed" && r.intent.token === "native" ? BigInt(r.intent.amount) : 0n)).toString() : r.status === "superseded" && !r.externalUserOpHash ? r.consumed?.native : undefined;
@@ -2532,7 +2541,8 @@ function result(r: OperationRecord, taken?: OperationRecord) {
   const intent = { ...publicIntent, ...(sellerFree ? { x402: sellerFree } : {}), ...(registryApproval ? { registryApproval: { ...registryApproval, parent_signature: "[redacted]" } } : {}) };
   const eventMissing = r.status === "confirmed" && r.lastError === "registry_event_missing";
   const registryError = eventMissing || (r.status === "reverted" && isRegistryIntent(r.intent) && r.lastError?.startsWith("registry_")) ? r.lastError : undefined;
-  const policyExpired = r.status === "approval_required" && r.lastError === "policy_expired";
+  // send refuses an expired policy before it touches the record, so the policy itself is read as well as the last error.
+  const policyExpired = r.status === "approval_required" && (r.lastError === "policy_expired" || expired);
   const interrupted = r.status === "approval_required" && TEMPORARY_ERRORS.includes(r.lastError ?? "");
   // Another request holds or used the nonce this one's approved bytes were built on, so retrying this request ID can never
   // send it, whatever error the last attempt recorded: the refusal that says so comes before the record is touched.

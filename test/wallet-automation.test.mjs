@@ -647,6 +647,43 @@ test("a request an RPC failure interrupted still reports the request that took i
   assert.equal(f.submissions.length, 1);
 });
 
+test("an expired policy asks for renewal, not a new request ID, even when another request took the approved nonce", async t => {
+  const f = await fixture(t), approved = randomUUID(), reopened = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
+  let now = Date.now(), nonce = 1n, canonical = blockHash, settled = false;
+  t.mock.method(Date, "now", () => now);
+  const expiresAt = now + 3_600_000;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt } }));
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled && record.requestId === reopened
+    ? { transactionHash, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash: canonical } : undefined;
+  const approvedArgs = { ...args(approved), to: "0x0000000000000000000000000000000000000003" };
+  const review = async () => (await f.service.review(approved)).records[0];
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "approval_required");
+  await f.service.approve(approved, password, digest(await review()));
+  assert.equal((await f.service.send("transfer", args(reopened))).status, "submitted");
+  nonce = 2n; settled = true;
+  assert.equal((await f.service.operation(reopened)).status, "confirmed");
+  nonce = 1n; canonical = `0x${"33".repeat(32)}`; settled = false;
+  assert.equal((await f.service.operation(reopened)).status, "submission_unknown");
+
+  // send refuses an expired policy before anything else and records nothing, so the status reads the policy itself.
+  now = expiresAt;
+  await assert.rejects(f.service.send("transfer", approvedArgs), { code: "policy_expired" });
+  const renewAction = "Have the user renew the local wallet policy with incentiv-mcp setup, then retry with the same request ID.";
+  assert.equal((await f.service.operation(approved)).next_action, renewAction);
+  assert.equal((await f.service.get()).pending_operations.find(op => op.request_id === approved).next_action, renewAction);
+
+  // The renewed policy voids the old approval, so once the reopened request settles the same ID builds again.
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt: now + 3_600_000 } }));
+  nonce = 2n; settled = true;
+  assert.equal((await f.service.operation(reopened)).status, "confirmed");
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "approval_required");
+  assert.equal((await review()).nonce, "2");
+});
+
 test("a request a balance read reopens on the nonce this one was built on is named as taking it", async t => {
   const f = await fixture(t), approved = randomUUID(), reopened = randomUUID(), state = f.chain.state;
   const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
