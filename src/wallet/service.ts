@@ -119,6 +119,8 @@ export class WalletService {
     await this.canSubmit(s, r);
     const limits = await this.enabled(s), state = postSimulationRevocationState ?? await this.chain.state(s.envelope);
     const revocationDraft = r.intent.kind === "revoke_agent_consent" && r.status === "preparing";
+    // Simulation is skipped only for a revocation draft whose reviewed bytes were just simulated by this same call path.
+    if (postSimulationRevocationState && !revocationDraft) throw new Error("A post-simulation state applies only to a consent revocation draft");
     if (!r.operation || !r.userOpHash) throw new WalletError("wallet_recovery_required", revocationDraft ? "Revocation review is missing its prepared operation. Review revocation again" : "Signed operation is missing");
     assertCurrentNonce(journal, r, state, "retry this request");
     const validated = validateOperation(this.ctx.config, s.envelope, r.intent, { ...r.operation, signature: "0x" }, { nonce: state.nonce, deployed: state.deployed, hash: r.userOpHash, deadline: r.deadline });
