@@ -589,37 +589,54 @@ export function userOpFromJson(j: Record<string, unknown>): UserOp {
 }
 
 /** Submit a signed user operation to the bundler. */
-export async function broadcastUserOp(ctx: Ctx, op: UserOp): Promise<Hex> {
+export async function broadcastUserOp(ctx: Ctx, op: UserOp, signal?: AbortSignal): Promise<Hex> {
   if (!op.signature || op.signature === "0x") {
     throw new Error("user_operation has no signature — sign the userOpHash client-side first.");
   }
-  const result = await bundlerRpc(ctx, "eth_sendUserOperation", [opToWire(op), ctx.config.identity.entryPoint.address]);
+  signal?.throwIfAborted();
+  const result = await bundlerRpc(ctx, "eth_sendUserOperation", [opToWire(op), ctx.config.identity.entryPoint.address], signal);
   return result as Hex;
 }
 
 /** Keep the public broadcast tool's total budget below the MCP SDK's 60-second request timeout. */
-export const USER_OP_BROADCAST_TIMEOUT_MS = 45_000;
+export const BROADCAST_TIMEOUT_MS = 45_000;
 
-/** Use provider data only to locate a bundle. Its outcome comes from the canonical EntryPoint event. */
-export async function waitForUserOp(ctx: Ctx, op: UserOp, userOpHash: Hex, timeoutMs = USER_OP_BROADCAST_TIMEOUT_MS) {
-  if (timeoutMs <= 0) return;
+/** Stop waiting and abort outstanding RPCs at the broadcast deadline or when the caller cancels. */
+export async function withBroadcastDeadline<T>(
+  run: (signal: AbortSignal) => Promise<T>,
+  timeoutMs = BROADCAST_TIMEOUT_MS,
+  requestSignal?: AbortSignal,
+) {
+  if (timeoutMs <= 0 || requestSignal?.aborted) return;
   const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<undefined>(resolve => {
-    timer = setTimeout(() => { controller.abort(); resolve(undefined); }, timeoutMs);
+  let stop!: () => void;
+  const stopped = new Promise<undefined>(resolve => {
+    stop = () => { resolve(undefined); controller.abort(); };
   });
+  const timer = setTimeout(stop, timeoutMs);
+  requestSignal?.addEventListener("abort", stop, { once: true });
   try {
-    return await Promise.race([pollUserOp(ctx, op, userOpHash, controller.signal), deadline]);
+    return await Promise.race([run(controller.signal), stopped]);
   } finally {
     clearTimeout(timer);
+    requestSignal?.removeEventListener("abort", stop);
     controller.abort();
   }
 }
 
+export function broadcastRpcClient(url: string, signal: AbortSignal) {
+  return createPublicClient({
+    transport: http(url, { fetchOptions: { redirect: "error", signal }, timeout: 20_000, retryCount: 0 }),
+  });
+}
+
+/** Use provider data only to locate a bundle. Its outcome comes from the canonical EntryPoint event. */
+export function waitForUserOp(ctx: Ctx, op: UserOp, userOpHash: Hex, timeoutMs = BROADCAST_TIMEOUT_MS, requestSignal?: AbortSignal) {
+  return withBroadcastDeadline(signal => pollUserOp(ctx, op, userOpHash, signal), timeoutMs, requestSignal);
+}
+
 async function pollUserOp(ctx: Ctx, op: UserOp, userOpHash: Hex, signal: AbortSignal) {
-  const clients = [ctx.client, ...ctx.config.endpoints.rpcUrls.slice(1).map(url =>
-    createPublicClient({ transport: http(url, { fetchOptions: { redirect: "error" }, timeout: 20_000, retryCount: 0 }) }),
-  )];
+  const clients = ctx.config.endpoints.rpcUrls.map(url => broadcastRpcClient(url, signal));
   const entryPoint = ctx.config.identity.entryPoint.address;
   const checked = new Map<Hex, ReturnType<typeof verifiedUserOperationReceipt>>();
   const verify = async (hint: unknown) => {
