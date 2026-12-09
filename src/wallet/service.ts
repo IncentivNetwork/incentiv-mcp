@@ -128,7 +128,8 @@ export class WalletService {
       && a.intentHash === digest(r.intent) && a.userOpHash === r.userOpHash
       && a.operationDigest === digest({ ...r.operation, signature: "0x" }) && a.expiresAt > Date.now();
   }
-  private async revalidate(s: WalletSession, journal: Journal, r: OperationRecord): Promise<void> {
+  /** `retry` marks a signed request sent again, not a draft or a first submission: only then are later reservations left out (see covers). */
+  private async revalidate(s: WalletSession, journal: Journal, r: OperationRecord, retry = false): Promise<void> {
     await this.canSubmit(s, r);
     const limits = await this.enabled(s), state = await this.chain.state(s.envelope);
     const revocationDraft = r.intent.kind === "revoke_agent_consent" && r.status === "preparing";
@@ -162,7 +163,7 @@ export class WalletService {
       if (r.approval && !approved) throw new WalletError("approval_required", `Exact-operation approval expired or policy changed; reservation preserved${replace}`);
     };
     permitted();
-    if (!covers(balances, journal, validated.spend, r, true)) throw new WalletError("policy_denied", revocationDraft
+    if (!covers(balances, journal, validated.spend, r, retry)) throw new WalletError("policy_denied", revocationDraft
       ? "Native CENT balance cannot cover maximum revocation gas. Nothing was signed"
       : "Balance cannot cover input plus maximum gas beside other pending operations");
     if (state.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", revocationDraft
@@ -408,7 +409,7 @@ export class WalletService {
   private refuseUnlink(r: OperationRecord): void {
     if (r.intent.kind === "unlink_agent") throw new WalletError("registry_unlink_unsupported", `Agent connections are permanent; this wallet does not unlink agents. Signed request ${r.requestId} cannot be sent but still holds the account nonce, so first clear it with wallet operation resolve ${r.requestId} --replace in your local terminal`);
   }
-  private async submit(s: WalletSession, journal: Journal, r: OperationRecord): Promise<void> {
+  private async submit(s: WalletSession, journal: Journal, r: OperationRecord, retry = false): Promise<void> {
     if (r.intent.kind === "x402_payment") throw new WalletError("validation_failed", "This wallet never relays an x402 payment itself");
     this.refuseUnlink(r);
     await this.canSubmit(s, r);
@@ -423,7 +424,7 @@ export class WalletService {
       throw error;
     }
     // An RPC or bundler outage while rechecking says nothing about the signed bytes, so the same request ID stays usable.
-    const recheck = () => this.revalidate(s, journal, r).catch((error: unknown) => { throw rpcOutage(error); });
+    const recheck = () => this.revalidate(s, journal, r, retry).catch((error: unknown) => { throw rpcOutage(error); });
     await recheck();
     // Reconcile happened under the same cross-process lock before this retry.
     const prior = r.status as "signed" | "submission_unknown";
@@ -474,7 +475,7 @@ export class WalletService {
       if (r && ownsNonce(r.status)) {
         if (prepareOnly) return result(r);
         if (r.status === "superseding") await this.submitReplacement(s, journal, r);
-        else if (r.status === "signed" || r.status === "submission_unknown") await this.submit(s, journal, r);
+        else if (r.status === "signed" || r.status === "submission_unknown") await this.submit(s, journal, r, true);
         if (args.wait_for_confirmation === true) await confirmationRead(() => this.reconcile(journal));
         return result(r);
       }
@@ -1826,7 +1827,7 @@ export class WalletService {
       if (!r) throw new WalletError("operation_not_found", "Unknown request ID");
       if (r.status === "superseding") await this.submitReplacement(s, journal, r);
       // Only the seller submits an x402 payment; this wallet never relays it, and cancels it only by replacement.
-      else if (r.intent.kind !== "x402_payment" && (r.status === "signed" || r.status === "submission_unknown")) await this.submit(s, journal, r);
+      else if (r.intent.kind !== "x402_payment" && (r.status === "signed" || r.status === "submission_unknown")) await this.submit(s, journal, r, true);
       return operationResult(r);
     });
   }
@@ -2243,12 +2244,11 @@ function reservedSpend(journal: Journal, skip: (o: OperationRecord) => boolean =
  * A retry or replacement of a main-lane request, `beforeLater`, leaves out main-lane requests at later nonces: they
  * cannot land before it settles, and each is checked against the balance left then when this wallet retries it
  * (bytes already relayed may land without that check: the chain limits them to the balance, though one that reverts
- * still pays its gas). The daily budget and the wallet status's pending reservations still count them. x402 payments,
- * on their own lanes, are always counted.
+ * still pays its gas). The daily budget and the wallet status's pending reservations still count them, and so does a
+ * new request through its first submission. x402 payments, on their own lanes, are always counted.
  */
 function covers(balances: Spend, journal: Journal, spend: Spend, except?: OperationRecord, beforeLater = false): boolean {
-  const main = (o: OperationRecord) => o.intent.kind !== "x402_payment";
-  const later = (o: OperationRecord) => beforeLater && !!except && main(except) && main(o) && BigInt(o.nonce!) > BigInt(except.nonce!);
+  const later = (o: OperationRecord) => beforeLater && !!except && holdsMainNonce(except) && holdsMainNonce(o) && BigInt(o.nonce!) > BigInt(except.nonce!);
   const reserved = reservedSpend(journal, o => o === except || later(o));
   return Object.entries(spend).every(([token, amount]) => BigInt(balances[token] ?? "0") - BigInt(reserved[token] ?? "0") >= BigInt(amount));
 }

@@ -473,6 +473,39 @@ test("a new request fills an unused nonce below a request a reorg reopened, whic
   assert.deepEqual(f.submissions.at(-1), f.submissions[0]);
 });
 
+test("a new request's first submission still counts a reopened request's reservation, and only its retry leaves it out", async t => {
+  const f = await fixture(t), reopened = randomUUID(), fresh = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, balance = 1_000_000n, settled = false;
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.balances = async (_wallet, tokens) => Object.fromEntries(tokens.map(token => [token.toLowerCase(), token === "native" ? balance.toString() : "0"]));
+  f.chain.receipt = async () => settled ? { transactionHash, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash: canonical } : undefined;
+
+  // A reorg reopens the request at nonce 1 and frees nonce 0, which another copy of the account had used.
+  assert.equal((await f.service.send("transfer", args(reopened))).status, "submitted");
+  nonce = 2n; settled = true;
+  assert.equal((await f.service.operation(reopened)).status, "confirmed");
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
+  assert.equal((await f.service.operation(reopened)).status, "submission_unknown");
+
+  // The balance covers both requests while the new one is signed, and only one of them by the time it is first sent.
+  balance = 2600n;
+  const submissions = f.submissions.length, sign = f.service.signRaw.bind(f.service);
+  f.service.signRaw = async (...a) => { const signature = await sign(...a); balance = 1300n; return signature; };
+  await assert.rejects(f.service.send("transfer", args(fresh)), { code: "policy_denied", message: /Balance cannot cover/ });
+  assert.equal((await f.service.review(fresh)).records[0].status, "signed");
+  assert.equal(f.submissions.length, submissions);
+
+  // Signed, it holds the account nonce, so nothing else can go first: its retry needs only its own spend.
+  balance = 1299n;
+  await assert.rejects(f.service.send("transfer", args(fresh)), { code: "policy_denied", message: /Balance cannot cover/ });
+  balance = 1300n;
+  assert.equal((await f.service.send("transfer", args(fresh))).status, "submitted");
+  assert.equal(f.submissions.length, submissions + 1);
+});
+
 test("a nonce gap preserves an exact approval for a request above the gap", async t => {
   const f = await fixture(t), reopened = randomUUID(), approved = randomUUID(), state = f.chain.state;
   const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
