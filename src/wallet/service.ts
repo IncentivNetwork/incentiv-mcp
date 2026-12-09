@@ -1,7 +1,7 @@
 import { AGENT_LINK_MIN_SECONDS, MAX_BLOCK_AGE_SECONDS, assertRegistryApproved, isRegistryIntent, registryCapability, linkBlocker } from "../agent-registry.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { formatUnits, getAddress } from "viem";
+import { BaseError, formatUnits, getAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { type Hex } from "viem";
 import { z } from "zod";
@@ -198,7 +198,7 @@ export class WalletService {
     const settled = journal.data.records.filter(r => !r.settlementFinal
       && (r.intent.kind === "x402_payment"
         ? !mainOnly && (r.settledBlock !== undefined || (r.consumedAt ?? 0) > recent)
-        : r.settledBlock !== undefined && r.settledBlockHash !== undefined)
+        : settlementTracked(r))
       && r.nonce !== undefined && (r.status === "confirmed" || r.status === "reverted" || r.status === "superseded"));
     if (!settled.length && !spend) return {};
     const wallet = journal.session.envelope;
@@ -235,7 +235,7 @@ export class WalletService {
       // Use the same height for balances and nonce reads. Discard the whole read if its block changed,
       // before changing any reservation or marking a settlement final.
       const balances = await (spend ? this.chain.balances(wallet, spend.tokens, block) : Promise.resolve({}))
-        .catch((error: unknown) => { throw rpcOutage(error); })
+        .catch(snapshotFault)
         .finally(() => read(this.chain.assertCanonicalSnapshot(snapshot)));
       let finalized = false;
       for (const { r, reopen, final } of checks) {
@@ -479,10 +479,19 @@ export class WalletService {
         return result(r);
       }
       assertSpendPolicyLive(limits, r);
-      const holder = earliestMainNonce(journal);
-      if (holder) throw mainNoncePending(holder, "retry this request");
-      // Only x402 payments, on their own lanes, can be pending here. Read the chain only when one is.
-      if (journal.data.records.some(o => ownsNonce(o.status))) assertDeploysOnce((await this.chain.state(s.envelope).catch((error: unknown) => { throw rpcOutage(error); })).deployed, journal);
+      // A retry never rebuilds an exact approval, so once another request holds or used its nonce, a refusal that would
+      // wait for a holder says instead that it can never be sent under this ID, as its status does. The journal is read
+      // at the refusal, since a balance read can reopen a settlement on that nonce in between.
+      const takenBy = () => r && approvedNonceTaker(journal, r, digest(s.envelope.policy));
+      const waitFor = (holder: OperationRecord) => { const taken = takenBy(); return taken ? nonceTakenError(taken) : mainNoncePending(holder, "retry this request"); };
+      // Read the chain only when a request is pending: a main-lane one may wait above the account nonce, which this request then fills.
+      if (journal.data.records.some(o => ownsNonce(o.status))) {
+        const current = await this.pendingMainNonce(s, journal, "retry this request").catch((error: unknown) => {
+          const taken = takenBy();
+          throw taken && error instanceof WalletError && error.code === "operation_pending" ? nonceTakenError(taken) : error;
+        });
+        assertDeploysOnce(current.deployed, journal);
+      }
       // Rejected new registry requests must not consume journal capacity. An existing record is checked below, where a failure closes it.
       const existing = !!r;
       // An unsigned review still needs room for signed bytes and eventual settlement.
@@ -497,11 +506,14 @@ export class WalletService {
         const archivedAttempts = journal.data.mainArchive?.filter(r => r.registryApprovalHash === approval).length ?? 0;
         if (attempts.length + archivedAttempts >= MAX_LINK_ATTEMPTS) throw new WalletError("policy_denied", "This Portal approval has been tried too many times; obtain a fresh approval");
       }
-      if (!existing && isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent);
+      if (!existing && isRegistryIntent(intent)) {
+        assertNoPendingRegistry(journal);
+        await this.chain.verifyRegistry(s.envelope, intent);
+      }
       if (r?.status === "approval_required") {
         if (r.lastError === "policy_expired" || TEMPORARY_ERRORS.includes(r.lastError ?? "")) delete r.lastError;
         const policyDigest = digest(s.envelope.policy);
-        if (r.approval && (r.approval.policyDigest !== policyDigest || r.reviewPolicyDigest !== policyDigest || lacksDailyLimitScope(r))) delete r.approval;
+        if (r.approval && !approvalCoveredByPolicy(r, policyDigest)) delete r.approval;
         if (r.approval && r.approval.expiresAt <= Date.now()) { await journal.transition(r, "expired"); return result(r); }
         await journal.transition(r, "preparing");
       }
@@ -524,11 +536,16 @@ export class WalletService {
         await journal.transition(record, "approval_required"); return result(record);
       };
       try {
-        if (existing && isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent);
-        const state = await this.chain.state(s.envelope);
+        // A registry request awaiting review builds a new operation too, so it waits like a new one; the refusal returns it to review.
+        if (existing && isRegistryIntent(intent)) {
+          assertNoPendingRegistry(journal);
+          await this.chain.verifyRegistry(s.envelope, intent);
+        }
+        const state = await this.chain.state(s.envelope).catch(snapshotFault);
         const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state);
-        const previous = earliestMainNonce(journal);
-        if (previous) throw mainNoncePending(previous, "retry this request");
+        const previous = mainNonceHolder(journal, state);
+        if (previous) throw waitFor(previous);
+        if (isRegistryIntent(intent)) assertNoPendingRegistry(journal);
         assertDeploysOnce(state.deployed, journal);
         const used = journal.used();
         // First policy evaluation precedes building; violations may build an unsigned review candidate.
@@ -536,6 +553,10 @@ export class WalletService {
         const initial = policyViolations(limits, { ...this.registryPolicy(intent), token: intent.token, tokenOut: intent.tokenOut, amount: intent.amount, to: intent.to, swap: kind === "swap", slippage: intent.slippageBps, spend: initialSpend, used, balances, gasCost: 0n, fee: 0n, gasUnits: 0n, gasToken: intent.gasToken, gasCharge: 0n, calls: [] });
         if (kind === "swap") await this.chain.verifySwap(s.envelope, intent, limits, state);
         if (r.approval && !this.approved(s, r)) delete r.approval;
+        // An exact approval above the unused nonce can still be used once the gap is filled.
+        if (r.approval && r.nonce !== undefined && BigInt(r.nonce) > state.nonce) {
+          assertCurrentNonce(journal, r, state, "retry this request");
+        }
         if (!r.approval) {
           if (kind === "link_agent") r.deadline = Number(intent.registryApproval!.parent_deadline);
           if (kind === "swap") r.deadline = Math.min(Math.floor(Date.now() / 1000), state.timestamp) + SWAP_DEADLINE_SECONDS;
@@ -547,7 +568,21 @@ export class WalletService {
         assessment.reasons = [...new Set([...initial, ...assessment.reasons])];
         if (!covers(balances, journal, validated.spend, r)) throw new WalletError("policy_denied", "Insufficient input balance plus maximum gas payment beside other pending operations");
         r.reservation = validated.spend;
-        await this.chain.simulate(validated);
+        // The rollback may also have undone the settlement that now holds the rolled-back nonce, so settlements are
+        // reconciled at the same snapshot before the wait is described.
+        const rolledBack = async (rolled: ChainState) => {
+          await this.spendingBalances(journal, this.balanceTokens(limits), rolled);
+          assertCurrentNonce(journal, r, rolled, "retry this request");
+        };
+        await this.chain.simulate(validated).catch(async (error: unknown) => {
+          // A rollback under the built nonce makes the bundler refuse it, so an exact approval stays usable once that nonce is current again.
+          if (!r.approval || !(error instanceof WalletError) || error.code !== "simulation_failed") throw error;
+          // RPCs disagree, fail or lose the block they were asked about most often during the very reorg that rolls a nonce
+          // back, so such a read keeps the request too, as on the other snapshot reads.
+          const rolled = await this.chain.state(s.envelope).catch((read: unknown) => { if (snapshotFailure(read)) snapshotFault(read); return undefined; });
+          if (rolled && rolled.nonce < state.nonce) await rolledBack(rolled);
+          throw error;
+        });
         assertSpendPolicyLive(limits, r);
         if (hasUnapprovedViolations(r, assessment)) {
           delete r.approval;
@@ -555,14 +590,17 @@ export class WalletService {
         }
         if (r.approval && (r.approval.intentHash !== r.intentHash || r.approval.userOpHash !== validated.hash || r.approval.operationDigest !== digest(r.operation) || r.approval.expiresAt <= Date.now())) throw new WalletError("approval_required", "Approval no longer matches the exact operation");
         // Cross-check nonce again immediately before the signature, after asynchronous simulation.
-        const fresh = await this.chain.state(s.envelope);
+        const fresh = await this.chain.state(s.envelope).catch(snapshotFault);
+        // A rollback during simulation leaves the same exact approval usable once its nonce is current again.
+        if (r.approval && fresh.nonce < state.nonce) await rolledBack(fresh);
         if (fresh.nonce !== state.nonce || fresh.deployed !== state.deployed) throw new WalletError("validation_failed", "Account state changed during build; use a new request ID after review");
         if (fresh.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", "Gas fee no longer covers the current base fee");
         if (isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent, fresh);
         if (kind === "swap") await this.chain.verifySwap(s.envelope, intent, limits, fresh);
         const freshBalances = await this.spendingBalances(journal, this.balanceTokens(limits), fresh);
-        const reopened = earliestMainNonce(journal);
-        if (reopened) throw mainNoncePending(reopened, "retry this request");
+        const reopened = mainNonceHolder(journal, fresh);
+        if (reopened) throw waitFor(reopened);
+        if (isRegistryIntent(intent)) assertNoPendingRegistry(journal);
         assertDeploysOnce(fresh.deployed, journal);
         assertSpendPolicyLive(limits, r);
         const finalAssessment = assessPolicy(limits, { ...this.registryPolicy(intent), token: intent.token, tokenOut: intent.tokenOut, amount: intent.amount, to: intent.to, swap: kind === "swap", slippage: intent.slippageBps, spend: validated.spend, used: journal.used(), balances: freshBalances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
@@ -623,6 +661,26 @@ export class WalletService {
     }
     return response;
   }
+  /**
+   * Refuses a new request while a pending main-lane request holds the account nonce, and returns the state it read.
+   * Without that state, the earliest pending request is named, as before any gap below it could be filled. `gap`
+   * says what a request waiting above an unused nonce means here: the caller may fill that nonce, or, for a caller
+   * that never can, it waits and the refusal says which request has to use it.
+   */
+  private async pendingMainNonce(s: WalletSession, journal: Journal, next: string, gap: "fill" | "wait" = "fill"): Promise<ChainState> {
+    const earliest = earliestMainNonce(journal);
+    const current = await this.chain.state(s.envelope).catch((error: unknown) => {
+      const failure = rpcOutage(error);
+      if (earliest && (rpcFault(error) || (failure instanceof WalletError && failure.code === "rpc_unavailable"))) {
+        throw mainNoncePending(earliest, next);
+      }
+      throw failure;
+    });
+    const holder = mainNonceHolder(journal, current);
+    if (holder) throw mainNoncePending(holder, next);
+    if (gap === "wait" && earliest) throw waitsForGap(earliest, next);
+    return current;
+  }
   private registryPolicy(intent: Intent) {
     return intent.kind === "link_agent" || intent.kind === "unlink_agent" ? { registryKind: intent.kind, registryParent: intent.registryParent } : {};
   }
@@ -648,10 +706,11 @@ export class WalletService {
         // Local refusals come before any registry read, so they hold whatever the RPC does.
         assertRegistryApproved(this.ctx.config, s.envelope);
         if (!limits.agentRegistry?.parents.length) throw new WalletError("registry_parent_not_allowed", "Local wallet policy allows no Portal account to connect this agent. Add one with incentiv-mcp setup in your local terminal, then call prepare_agent_link again");
-        // link_agent refuses a new request while another operation holds the nonce, and a Portal approval lasts minutes.
+        // A Portal approval lasts minutes, so it is asked for only once link_agent could send: no operation holding
+        // the account nonce, and no registry request waiting for one.
         const journal = await Journal.open(s); await this.reconcile(journal);
-        const holder = earliestMainNonce(journal);
-        if (holder) throw mainNoncePending(holder, "call prepare_agent_link again");
+        if (earliestMainNonce(journal)) await this.pendingMainNonce(s, journal, "call prepare_agent_link again");
+        assertNoPendingRegistry(journal, "call prepare_agent_link again");
         const status = await this.chain.registryStatus(s.envelope);
         const blocked = linkBlocker(status, status.deployed);
         if (blocked) return linkRefusal(status, blocked);
@@ -762,9 +821,8 @@ export class WalletService {
     return this.store.session(async s => {
       await this.canSubmit(s);
       const journal = await Journal.open(s); await this.reconcile(journal, true);
-      const holder = earliestMainNonce(journal);
-      if (holder) throw mainNoncePending(holder, "review revocation");
-      const state = await this.chain.state(s.envelope);
+      // Revocation is signed on the account nonce from this terminal alone, so it never fills a gap below a waiting request.
+      const state = await this.pendingMainNonce(s, journal, "review revocation", "wait");
       if (!state.deployed) throw new WalletError("validation_failed", "The agent account must be deployed before it can revoke consent");
       const nonce = (await this.chain.registryConsentNonce(s.envelope, state)).toString();
       const registry = registryCapability(this.ctx.config).proxy.address.toLowerCase();
@@ -784,8 +842,7 @@ export class WalletService {
     return this.store.session(async s => {
       await authorize(s.envelope.policy, passphrase);
       const journal = await Journal.open(s); await this.reconcile(journal, true);
-      const holder = earliestMainNonce(journal);
-      if (holder) throw mainNoncePending(holder, "retry revocation");
+      const current = await this.pendingMainNonce(s, journal, "retry revocation", "wait");
       const { record, registry } = review;
       const changed = () => new WalletError("approval_required", "Registry consent, account nonce or wallet policy changed. Nothing was signed. Review revocation again");
       const checkReview = async (state: ChainState) => {
@@ -797,7 +854,7 @@ export class WalletService {
       if (record.intent.kind !== "revoke_agent_consent" || !record.operation || !record.userOpHash ||
         review.policyDigest !== digest(s.envelope.policy) || review.expiresAt <= Date.now() ||
         registry !== registryCapability(this.ctx.config).proxy.address.toLowerCase()) throw changed();
-      await checkReview(await this.chain.state(s.envelope));
+      await checkReview(current);
       await journal.reserveNewOperation();
       await this.revalidate(s, journal, record);
       // Deployment or nonce state can change while the bundler simulates the reviewed bytes.
@@ -1640,7 +1697,7 @@ export class WalletService {
       const disabled = latched || !policy.enabled || await latchDisabled(s);
       // release_approved is retained as a legacy alias for the local signing gate.
       // It never attests to public release review or npm publication.
-      return { ...publicWallet(s.envelope), reason: !policy.configured ? "policy_not_configured" : disabled ? "wallet_disabled" : "operation_required_for_gas_estimate", deployed: state.deployed, balances, entrypoint_gas_deposit_wei: gasDeposit, pending_reservations: reserved, spendable_before_new_gas: spendable, gas_options: policy.configured ? Object.keys(policy.limits.tokens) : [], estimated_max_gas_payment: null, pending_operations: journal.data.records.filter(r => !terminal(r.status)).map(operationResult), candidate_signing_enabled: this.signingEnabled, release_approved: this.signingEnabled, next_action: !policy.configured ? "Run incentiv-mcp setup in your own terminal" : disabled ? "Run incentiv-mcp setup to review permissions, back up and re-enable" : "Provide a transfer or swap intent to check exact transfer-plus-gas readiness" };
+      return { ...publicWallet(s.envelope), reason: !policy.configured ? "policy_not_configured" : disabled ? "wallet_disabled" : "operation_required_for_gas_estimate", deployed: state.deployed, balances, entrypoint_gas_deposit_wei: gasDeposit, pending_reservations: reserved, spendable_before_new_gas: spendable, gas_options: policy.configured ? Object.keys(policy.limits.tokens) : [], estimated_max_gas_payment: null, pending_operations: journal.data.records.filter(r => !terminal(r.status)).map(statusResult(s, journal)), candidate_signing_enabled: this.signingEnabled, release_approved: this.signingEnabled, next_action: !policy.configured ? "Run incentiv-mcp setup in your own terminal" : disabled ? "Run incentiv-mcp setup to review permissions, back up and re-enable" : "Provide a transfer or swap intent to check exact transfer-plus-gas readiness" };
     });
   }
   async operation(id: string) {
@@ -1657,7 +1714,7 @@ export class WalletService {
       if (main) return archivedMainResult(main);
       if (!operation) throw new WalletError("operation_not_found", "No journaled operation matches this ID or hash");
       // An x402 payment is shown as pay_x402_resource shows it, in USDC rather than atomic units.
-      return operationResult(operation);
+      return statusResult(s, journal)(operation);
     });
   }
   async review(id?: string, { forApproval = false } = {}) {
@@ -2001,6 +2058,19 @@ function rethrowSnapshotError(error: unknown): never {
   if (!rpcFault(error)) throw error;
   throw new WalletError("rpc_unavailable", "Chain state changed or RPC is unavailable during the wallet check; retry this request");
 }
+/** Whether an RPC answered that the block or other resource a read named does not exist (EIP-1474 -32001), as once a reorg removes it. */
+const missingResource = (error: unknown) => error instanceof BaseError && !!error.walk(cause => (cause as { code?: unknown }).code === -32001);
+/** Whether a snapshot read failed for a reason that says nothing about the request: an outage, or a block a reorg removed. */
+const snapshotFailure = (error: unknown) => rpcOutage(error) !== error || missingResource(error);
+/**
+ * A snapshot read's failure: an outage as rpcOutage reports it and a removed block as rpc_unavailable too, so a request
+ * being prepared keeps its approval. Any other error, such as a local bug, is rethrown and still closes the request.
+ */
+function snapshotFault(error: unknown): never {
+  if (!snapshotFailure(error)) throw error;
+  const outage = rpcOutage(error);
+  throw outage !== error ? outage : new WalletError("rpc_unavailable", "Chain state changed or RPC is unavailable during the wallet check; retry this request");
+}
 /** Runs tasks with at most `limit` in flight. On a failure it starts no more, waits for those running, then throws. */
 async function pooled(tasks: (() => Promise<void>)[], limit: number): Promise<void> {
   let next = 0, failure: { error: unknown } | undefined;
@@ -2064,6 +2134,10 @@ function hasUnapprovedViolations(record: OperationRecord, assessment: PolicyAsse
 
 function lacksDailyLimitScope(record: OperationRecord) {
   return record.reasons?.includes("daily_limit") && !record.reviewDailyLimitAssets?.length;
+}
+/** Whether the policy with `policyDigest` still covers `record`'s exact approval: send drops one it does not and builds the request again. */
+function approvalCoveredByPolicy(record: OperationRecord, policyDigest: string): boolean {
+  return !!record.approval && record.approval.policyDigest === policyDigest && record.reviewPolicyDigest === policyDigest && !lacksDailyLimitScope(record);
 }
 
 function assertApprovalReview(record: OperationRecord, policyDigest: Hex) {
@@ -2195,9 +2269,9 @@ function assertDeploysOnce(deployed: boolean, journal: Journal, current?: Operat
   if (deployed) return;
   const pending = journal.data.records.find(record => {
     if (record === current || !ownsNonce(record.status)) return false;
-    // During a retry, later operations may still be pending after a reorg undoes deployment.
+    // Later operations may still be pending after a reorg undoes deployment, and they cannot land before it.
     // Only a signed candidate carrying a factory can compete with the operation deploying it.
-    return !current || !!record.operation?.factory ||
+    return !!record.operation?.factory ||
       signedReplacements(record).some(candidate => !!candidate.operation.factory);
   });
   if (pending) throw new WalletError("operation_pending", `This account is not deployed yet and pending request ${pending.requestId} deploys it; retry once get_agent_operation shows it settled`);
@@ -2226,11 +2300,120 @@ function earliestMainNonce(journal: Journal, except?: OperationRecord): Operatio
   return earliest;
 }
 
+/**
+ * The pending main-lane request a new request must wait for, given the account's main nonce. A reorg can reopen a
+ * request above that nonce, when another copy of the account used the nonce below it; this wallet cannot send the
+ * reopened request until that nonce is used, so a new request may fill it. Every pending reservation still counts.
+ */
+function mainNonceHolder(journal: Journal, state: Pick<ChainState, "nonce" | "block">): OperationRecord | undefined {
+  const earliest = earliestMainNonce(journal);
+  if (!earliest) return undefined;
+  return BigInt(earliest.nonce!) <= state.nonce || anyLagging(journal, state) ? earliest : undefined;
+}
+
+/** Whether a head is below where any pending main-lane request was signed, so it may lag: a gap below them is then not trusted. */
+function anyLagging(journal: Journal, state: Pick<ChainState, "block">): boolean {
+  return journal.data.records.some(record => holdsMainNonce(record) && lagging(record, state));
+}
+
+/**
+ * Whether a head is below the latest block at which `record` or one of its signed replacements was signed. Each was
+ * signed with its nonce current, so such a head may be a lagging read that has not seen the nonce below it used. A
+ * request signed before v0.4.0 recorded no such block, so any head may be behind it.
+ */
+function lagging(record: OperationRecord, state: Pick<ChainState, "block">): boolean {
+  const signedAt = [record.fromBlock, ...signedReplacements(record).map(candidate => candidate.fromBlock)].filter((block): block is string => block !== undefined).map(BigInt);
+  return !signedAt.length || signedAt.some(block => state.block < block);
+}
+
+/**
+ * Why a request above an unused account nonce waits: another request has to use that nonce, then the waiting ones go
+ * in nonce order. Only an operation the user asked for may fill it, since every waiting request is still live and a
+ * repeat of one under a new request ID would pay twice. A request built on the nonce another waiting request holds
+ * can never be sent, so it is sent again under a new request ID instead, wherever that request sits in the queue.
+ */
+function nonceGap(journal: Journal, earliest: OperationRecord | undefined, record: OperationRecord, next: string) {
+  const waiting = earliest && earliest !== record && BigInt(earliest.nonce!) <= BigInt(record.nonce!) ? earliest : undefined;
+  const taken = nonceTaker(journal, record);
+  const takes = "takes the nonce this request was built on, so send this operation under a new request ID";
+  const then = !waiting ? (taken ? `request ${taken.requestId} ${takes}` : next)
+    : taken === waiting
+      ? `${resendStep(waiting)}, which ${takes}`
+      : taken
+        ? `${resendStep(waiting)}; request ${taken.requestId} then ${takes}`
+        : `${resendStep(waiting)}, then ${next}`;
+  return new WalletError("operation_pending", `An earlier nonce is still unused, so this request cannot be sent yet. Another request can use that nonce, but only one the user needs, never a repeat of a recorded request under a new request ID; once it settles, ${then}`);
+}
+
+/** The waiting main-lane request that holds the nonce `record` was built on, so `record` can never be sent at it. */
+function nonceTaker(journal: Journal, record: OperationRecord): OperationRecord | undefined {
+  if (record.nonce === undefined || record.intent.kind === "x402_payment") return undefined;
+  const nonce = BigInt(record.nonce);
+  return journal.data.records.find(o => o !== record && holdsMainNonce(o) && BigInt(o.nonce!) === nonce);
+}
+
+/**
+ * Whether a main-lane settlement records the block it landed in, so a reorg that removes that block reopens it. One
+ * recorded without it, as before v0.4.0 or from a receipt without a block hash, is never checked against the chain.
+ */
+const settlementTracked = (r: OperationRecord) => r.settledBlock !== undefined && r.settledBlockHash !== undefined;
+
+/**
+ * For the status of a request with an exact approval, whose bytes no retry rebuilds: the main-lane request that holds,
+ * or has already used, the nonce they were built on. Without an approval the current policy still covers, a retry
+ * builds again on the current nonce. Only a tracked settlement shows the nonce used, since a reorg may have freed it
+ * under one that is not.
+ */
+function approvedNonceTaker(journal: Journal, record: OperationRecord, policyDigest: string): OperationRecord | undefined {
+  if (!approvalCoveredByPolicy(record, policyDigest)) return undefined;
+  const nonce = record.nonce === undefined || record.intent.kind === "x402_payment" ? undefined : BigInt(record.nonce);
+  const same = (o: OperationRecord) => o !== record && o.intent.kind !== "x402_payment" && o.nonce !== undefined && BigInt(o.nonce) === nonce;
+  return nonceTaker(journal, record) ?? journal.data.records.find(o => same(o) && ["confirmed", "reverted", "superseded"].includes(o.status) && settlementTracked(o));
+}
+
+/** Why a request whose exact approval was built on the nonce `taken` holds or used can never be sent under its own ID. */
+const nonceTakenAction = (taken: OperationRecord) => `Request ${taken.requestId} ${holdsMainNonce(taken) ? "holds" : "used"} the nonce this request was built on, so this request can never be sent. Send this operation under a new request ID instead.`;
+const nonceTakenError = (taken: OperationRecord) => new WalletError("operation_pending", nonceTakenAction(taken));
+
+/**
+ * Why a caller that cannot fill an unused account nonce itself waits for `waiting`, which holds a nonce above it. A
+ * consent revocation is one: it is only ever signed and sent from the local terminal, on the account's own nonce.
+ */
+function waitsForGap(waiting: OperationRecord, next: string) {
+  return new WalletError("operation_pending", `Request ${waiting.requestId} waits above the account's unused nonce and cannot settle until another request uses that nonce. Have the agent send a request the user needs on it, then ${resendStep(waiting)}, then ${next}`);
+}
+
+/**
+ * A new registry request waits while another holds a nonce: once one lands, the other can no longer be sent, and its
+ * nonce would then be freed only by a replacement. A reorg can leave one waiting above an unused nonce, which a
+ * non-registry request has to fill.
+ */
+function assertNoPendingRegistry(journal: Journal, next = "retry this request") {
+  const pending = journal.data.records.find(o => isRegistryIntent(o.intent) && holdsMainNonce(o));
+  if (pending) throw new WalletError("operation_pending", `Registry request ${pending.requestId} still holds a nonce, and a second registry request would leave it unsendable. If it waits above an unused nonce, fill that nonce with another request the user needs, such as a transfer, never a repeat of a recorded request under a new request ID, and once that settles ${resendStep(pending)}; otherwise check it with get_agent_operation until it settles. Then ${next}`);
+}
+
+/**
+ * How a request waiting for its nonce is sent once it is current. An unlink an earlier build recorded is never sent
+ * again, only replaced, and only the local terminal sends a consent revocation, as `mainNoncePending` also reports.
+ */
+const resendStep = (record: OperationRecord) => record.intent.kind === "unlink_agent"
+  ? `clear request ${record.requestId} with wallet operation resolve ${record.requestId} --replace in your local terminal`
+  : record.intent.kind === "revoke_agent_consent"
+    ? `send request ${record.requestId} again with wallet operation resolve ${record.requestId} in your local terminal`
+    : `retry request ${record.requestId}`;
+
 function assertCurrentNonce(journal: Journal, record: OperationRecord, state: ChainState, next: string): void {
   const nonce = BigInt(record.nonce!);
   if (state.nonce === nonce) return;
   if (state.nonce > nonce) throw new WalletError("operation_pending", "The operation nonce has already moved; reconcile before retrying");
-  const earlier = record.intent.kind === "x402_payment" ? undefined : earliestMainNonce(journal);
+  // A payment's own lane is never filled by another request, so only a main-lane record reports a gap below it.
+  const main = record.intent.kind !== "x402_payment";
+  const earlier = main ? earliestMainNonce(journal) : undefined;
+  // Every pending main-lane request also waits above the account nonce, unless the head only lags (as in
+  // mainNonceHolder). No pending request holds the unused nonce either, so nothing settles until one uses it.
+  const gap = main && !anyLagging(journal, state) && (!earlier || BigInt(earlier.nonce!) > state.nonce);
+  if (gap) throw nonceGap(journal, earlier, record, next);
   if (earlier && BigInt(earlier.nonce!) < nonce) throw mainNoncePending(earlier, next);
   throw new WalletError("operation_pending", "An earlier nonce is still unused; wait for it to settle before retrying");
 }
@@ -2296,9 +2479,12 @@ function neverSent(error: unknown) {
 
 class SpendPolicyExpiredError extends WalletError {}
 
+/** Whether the local policy has expired, which stops original wallet spends until the user renews it. */
+const spendPolicyExpired = (limits: Limits | undefined, now = Date.now()) => limits?.expiresAt !== undefined && now >= limits.expiresAt;
+
 /** Expiry stops original wallet spends. Terminal same-nonce cancellation remains available. */
 function assertSpendPolicyLive(limits: Limits, record?: OperationRecord, now = Date.now()) {
-  if (limits.expiresAt === undefined || now < limits.expiresAt) return;
+  if (!spendPolicyExpired(limits, now)) return;
   const recovery = record && ownsNonce(record.status)
     ? ` A signed operation still holds its nonce. Check its status or review a replacement with wallet operation resolve ${record.requestId} --replace.`
     : "";
@@ -2312,8 +2498,17 @@ function assertPolicyLive(limits: Limits, consequence: string) {
 
 const X402_UNKNOWN_ACTION = (id: string) => `Its amount stays reserved until the payment settles or is cancelled. Check get_agent_operation; to cancel it, the user runs incentiv-mcp wallet operation resolve ${id} --replace in their own terminal.`;
 
-/** An operation as the wallet tools show it: an x402 payment in USDC as pay_x402_resource shows it, anything else as recorded. */
-const operationResult = (r: OperationRecord) => r.intent.kind === "x402_payment" ? x402Result(r) : result(r);
+/**
+ * An operation as the wallet tools show it: an x402 payment in USDC as pay_x402_resource shows it, anything else as
+ * recorded. `taken` is the request that took the nonce its exact approval was built on, as approvedNonceTaker finds it,
+ * and `expired` whether the local policy has expired now.
+ */
+const operationResult = (r: OperationRecord, taken?: OperationRecord, expired = false) => r.intent.kind === "x402_payment" ? x402Result(r) : result(r, taken, expired);
+/** How the status reads show a record: with the request that took its approved nonce and the policy's expiry, as send sees them. */
+const statusResult = (s: WalletSession, journal: Journal) => {
+  const policy = s.envelope.policy, expired = spendPolicyExpired(policy.configured ? policy.limits : undefined);
+  return (r: OperationRecord) => operationResult(r, approvedNonceTaker(journal, r, digest(policy)), expired);
+};
 
 /** An x402 record for the agent: the request and payment, without the seller's raw JSON. */
 function x402Result(r: OperationRecord) {
@@ -2343,7 +2538,7 @@ function archivedMainResult(record: ArchivedMainOperation) {
   };
 }
 
-function result(r: OperationRecord) {
+function result(r: OperationRecord, taken?: OperationRecord, expired = false) {
   const [signedReplacement] = signedReplacements(r);
   const nativeGas = r.intent.gasToken === "native" && (r.status === "confirmed" || r.status === "reverted") && r.consumed?.native !== undefined
     ? (BigInt(r.consumed.native) - (r.status === "confirmed" && r.intent.token === "native" ? BigInt(r.intent.amount) : 0n)).toString() : r.status === "superseded" && !r.externalUserOpHash ? r.consumed?.native : undefined;
@@ -2353,12 +2548,16 @@ function result(r: OperationRecord) {
   const intent = { ...publicIntent, ...(sellerFree ? { x402: sellerFree } : {}), ...(registryApproval ? { registryApproval: { ...registryApproval, parent_signature: "[redacted]" } } : {}) };
   const eventMissing = r.status === "confirmed" && r.lastError === "registry_event_missing";
   const registryError = eventMissing || (r.status === "reverted" && isRegistryIntent(r.intent) && r.lastError?.startsWith("registry_")) ? r.lastError : undefined;
-  const policyExpired = r.status === "approval_required" && r.lastError === "policy_expired";
+  // send refuses an expired policy before it touches the record, so the policy itself is read as well as the last error.
+  const policyExpired = r.status === "approval_required" && (r.lastError === "policy_expired" || expired);
   const interrupted = r.status === "approval_required" && TEMPORARY_ERRORS.includes(r.lastError ?? "");
+  // Another request holds or used the nonce this one's approved bytes were built on, so retrying this request ID can never
+  // send it, whatever error the last attempt recorded: the refusal that says so comes before the record is touched.
+  const nonceTaken = r.status === "approval_required" ? taken : undefined;
   const lapsed = unsignedReviewLapsed(r, Date.now());
   return { request_id: r.requestId, ...(r.externalUserOpHash ? { external_user_op_hash: r.externalUserOpHash } : {}), intent, registry_error: registryError, ...(policyExpired ? { next_action: `Have the user renew the local wallet policy with incentiv-mcp setup, then retry with the same request ID${r.intent.kind === "link_agent" ? " while the Portal approval is still valid" : ""}.` }
-    : lapsed ? { next_action: LAPSED_REVIEW_ACTION } : eventMissing ? { next_action: REGISTRY_EVENT_MISSING_ACTION } : registryError ? { next_action: registryNextAction(r.intent.kind, registryError) } : interrupted ? { next_action: `${r.lastError === "registry_factory_not_allowed" ? "The Agent Registry does not currently allow this account's factory. Retry with the same request ID once it does, while the Portal approval is still valid" : r.lastError === "registry_parent_not_eligible" ? "The Agent Registry does not currently accept this Portal account as a parent. Retry with the same request ID once it does, while the Portal approval is still valid"
+    : lapsed ? { next_action: LAPSED_REVIEW_ACTION } : eventMissing ? { next_action: REGISTRY_EVENT_MISSING_ACTION } : registryError ? { next_action: registryNextAction(r.intent.kind, registryError) } : nonceTaken ? { next_action: nonceTakenAction(nonceTaken) } : interrupted ? { next_action: `${r.lastError === "registry_factory_not_allowed" ? "The Agent Registry does not currently allow this account's factory. Retry with the same request ID once it does, while the Portal approval is still valid" : r.lastError === "registry_parent_not_eligible" ? "The Agent Registry does not currently accept this Portal account as a parent. Retry with the same request ID once it does, while the Portal approval is still valid"
       : r.lastError === "registry_limit_reached" ? "This Portal account has reached its agent limit. Retry with the same request ID if the limit changes, while the Portal approval is still valid"
-      : r.lastError === "operation_pending" ? "Check the pending operation with get_agent_operation and retry with the same request ID once it settles"
+      : r.lastError === "operation_pending" ? "Check the pending operation with get_agent_operation and retry with the same request ID once it settles. If an earlier account nonce is unused, nothing settles until a request the user needs uses that nonce"
       : r.lastError === "registry_approval_outlasts_policy" ? "The Portal approval lasts past the local wallet policy's expiry. Once the user renews the policy with incentiv-mcp setup, retry with the same request ID while the Portal approval is still valid" : "A temporary RPC failure interrupted this request. Retry with the same request ID"}${r.reasons?.length ? "." : "; terminal approval is not needed."}` } : {}), status: r.status, user_op_hash: r.userOpHash, replacement_user_op_hash: signedReplacement?.userOpHash, ...(r.settledReplacementHash ? { settled_replacement_user_op_hash: r.settledReplacementHash } : {}), replacement_review_user_op_hash: ownsNonce(r.status) && !r.replacement?.signed ? r.replacement?.userOpHash : undefined, prior_replacement_user_op_hash: r.priorReplacement?.userOpHash, prior_native_replacement_hashes: r.priorNativeReplacements?.map(candidate => candidate.userOpHash), transaction_hash: r.transactionHash, actual_native_gas_cost_wei: nativeGas, reasons: r.status === "approval_required" ? r.reasons : undefined, attempts: r.attempts, last_error: ["confirmed", "reverted", "superseded"].includes(r.status) ? undefined : r.lastError };
 }
