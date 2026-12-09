@@ -1529,8 +1529,13 @@ test("after a reorg reopens two main-lane requests, the earlier one can use the 
     const used = await f.store.session(async s => (await Journal.open(s)).used());
     assert.deepEqual(used, { native: "2600" });
 
+    // The earlier nonce is used, but until its receipt is found its reservation still counts beside the later request.
+    nonce = 1n;
+    await assert.rejects(f.service.send("transfer", args(later)), { code: "policy_denied", message: /Balance cannot cover/ });
+    assert.equal((await f.service.operation(earlier)).status, path === "retry" ? "submission_unknown" : "superseding");
+
     // Once the earlier nonce settles, the later request is refused until the balance covers it.
-    nonce = 1n; settled.add(await hash(earlier));
+    settled.add(await hash(earlier));
     assert.equal((await f.service.operation(earlier)).status, "confirmed");
     balance = 700n;
     await assert.rejects(f.service.send("transfer", args(later)), { code: "policy_denied", message: /Balance cannot cover/ });
