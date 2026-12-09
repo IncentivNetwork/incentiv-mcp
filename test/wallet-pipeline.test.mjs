@@ -9,7 +9,7 @@ import { backupWallet, restoreWallet, migrateWallet } from "../src/wallet/backup
 import { WalletStore } from "../src/wallet/store.ts";
 import { MAINNET } from "../src/config.ts";
 import { unlockWallet } from "../src/wallet/keystore.ts";
-import { RpcDisagreementError } from "../src/wallet/errors.ts";
+import { RpcDisagreementError, WalletError } from "../src/wallet/errors.ts";
 import { encodeFunctionData, erc20Abi, HttpRequestError } from "viem";
 import { computeUserOpHash, encodeExecuteBatch } from "../src/userop.ts";
 
@@ -235,7 +235,13 @@ test("a refused re-approval clears the expired unsigned approval before a same-I
 });
 
 test("a changed account invalidates an unsigned exact approval and allows a fresh same-ID review", async t => {
-  for (const change of ["nonce before re-approval", "deployment during simulation"]) await t.test(change, async t => {
+  for (const change of [
+    "nonce before direct retry",
+    "deployment before direct retry",
+    "nonce before re-approval",
+    "deployment during successful re-approval simulation",
+    "nonce during failed re-approval simulation",
+  ]) await t.test(change, async t => {
     const f = await fixture(t), id = randomUUID();
     const request = { ...args(id), amount: "0.00000000000002" };
     const state = f.chain.state;
@@ -248,14 +254,25 @@ test("a changed account invalidates an unsigned exact approval and allows a fres
     assert.ok(approved.approval);
 
     const simulate = f.chain.simulate;
-    if (change === "nonce before re-approval") nonce = 1n;
-    else f.chain.simulate = async () => { deployed = false; };
-    await assert.rejects(f.service.approve(id, password, digest(approved)),
-      { code: "approval_required", message: /Account state changed.*same request ID/ });
+    if (change === "deployment before direct retry") deployed = false;
+    if (change === "nonce before direct retry" || change === "nonce before re-approval") nonce = 1n;
+    if (change === "deployment during successful re-approval simulation") {
+      f.chain.simulate = async () => { deployed = false; };
+    }
+    if (change === "nonce during failed re-approval simulation") {
+      f.chain.simulate = async () => {
+        nonce = 1n;
+        throw new WalletError("simulation_failed", "Reviewed nonce changed");
+      };
+    }
+    if (change.includes("re-approval")) {
+      await assert.rejects(f.service.approve(id, password, digest(approved)),
+        { code: "approval_required", message: /Account state changed.*same request ID/ });
+      const [stale] = (await f.service.review(id)).records;
+      assert.equal(stale.approval, undefined);
+      assert.equal(stale.status, "approval_required");
+    }
     f.chain.simulate = simulate;
-    const [stale] = (await f.service.review(id)).records;
-    assert.equal(stale.approval, undefined);
-    assert.equal(stale.status, "approval_required");
 
     assert.equal((await f.service.send("transfer", request)).status, "approval_required");
     const [refreshed] = (await f.service.review(id, { forApproval: true })).records;
@@ -263,7 +280,12 @@ test("a changed account invalidates an unsigned exact approval and allows a fres
     assert.notEqual(refreshed.userOpHash, approved.userOpHash);
     assert.equal(refreshed.nonce, nonce.toString());
     assert.equal(Boolean(refreshed.operation.factory), !deployed);
+    assert.equal(refreshed.approval, undefined);
+    assert.equal(refreshed.operation.signature, "0x");
     assert.equal(f.submissions.length, 0);
+    await f.service.approve(id, password, digest(refreshed));
+    assert.equal((await f.service.send("transfer", request)).status, "submitted");
+    assert.equal(f.submissions.length, 1);
   });
 });
 

@@ -523,7 +523,8 @@ export class WalletService {
         const initial = policyViolations(limits, { ...this.registryPolicy(intent), token: intent.token, tokenOut: intent.tokenOut, amount: intent.amount, to: intent.to, swap: kind === "swap", slippage: intent.slippageBps, spend: initialSpend, used, balances, gasCost: 0n, fee: 0n, gasUnits: 0n, gasToken: intent.gasToken, gasCharge: 0n, calls: [] });
         if (kind === "swap") await this.chain.verifySwap(s.envelope, intent, limits, state);
         if (r.approval && !this.approved(s, r)) delete r.approval;
-        if (!r.approval) {
+        if (!r.approval || !matchesAccountState(r.operation, state)) {
+          delete r.approval;
           if (kind === "link_agent") r.deadline = Number(intent.registryApproval!.parent_deadline);
           if (kind === "swap") r.deadline = Math.min(Math.floor(Date.now() / 1000), state.timestamp) + SWAP_DEADLINE_SECONDS;
           const built = await this.chain.build(s.envelope, intent, state, r.deadline);
@@ -1593,11 +1594,18 @@ export class WalletService {
       const state = await this.chain.state(s.envelope);
       if (usableUntil <= Math.max(Date.now(), state.timestamp * 1000)) await refuseExpiredReview();
       const unsigned = { ...r.operation, signature: "0x" };
-      if ((r.nonce !== undefined && r.nonce !== state.nonce.toString()) || Boolean(r.operation.factory) === state.deployed) await refuseChangedAccount();
+      if (!matchesAccountState(r.operation, state)) await refuseChangedAccount();
       const validated = validateOperation(this.ctx.config, s.envelope, r.intent, unsigned, { nonce: state.nonce, deployed: state.deployed, hash: r.userOpHash, deadline: r.deadline });
       if (isRegistryIntent(r.intent)) await this.chain.verifyRegistry(s.envelope, r.intent, state);
       if (r.intent.kind === "swap") await this.chain.verifySwap(s.envelope, r.intent, limits, state);
-      await this.chain.simulate(validated);
+      await this.chain.simulate(validated).catch(async (error: unknown) => {
+        if (!retry && r.approval && error instanceof WalletError && error.code === "simulation_failed") {
+          // The bundler may reject reviewed bytes before the normal post-simulation state check.
+          const fresh = await this.chain.state(s.envelope).catch(() => undefined);
+          if (fresh && !matchesAccountState(unsigned, fresh)) await refuseChangedAccount();
+        }
+        throw error;
+      });
       assertSpendPolicyLive(limits, r);
       // Simulation can outlast the snapshot used for the initial review checks.
       const fresh = await this.chain.state(s.envelope);
@@ -1921,6 +1929,10 @@ export function assertNeedsApproval(r: OperationRecord) {
 function hasUnreviewedExceptions(record: OperationRecord, assessment: PolicyAssessment) {
   return assessment.reasons.some(reason => !record.reasons?.includes(reason))
     || assessment.dailyLimitAssets.some(asset => !record.reviewDailyLimitAssets?.includes(asset));
+}
+
+function matchesAccountState(operation: OperationRecord["operation"], state: Pick<ChainState, "nonce" | "deployed">): boolean {
+  return !!operation && BigInt(operation.nonce) === state.nonce && Boolean(operation.factory) !== state.deployed;
 }
 
 /** Terminal approval covers only the displayed exceptions. Exposure cannot be approved per operation. */
