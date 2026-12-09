@@ -892,7 +892,7 @@ for (const change of ["fees fall", "balance rises"]) {
   });
 }
 
-test("x402 rechecks cheaper offers when an earlier payment settles between batches", async t => {
+test("x402 rechecks cheaper offers when a reservation is released between batches", async t => {
   const f = await x402Fixture(t), mock = f.service.http, build = f.chain.build;
   const state = f.chain.state.bind(f.chain);
   f.chain.state = async (...args) => ({ ...await state(...args), deployed: true });
@@ -919,7 +919,8 @@ test("x402 rechecks cheaper offers when an earlier payment settles between batch
     builds.push({ amount: params[1].amount, walletSession });
     if (builds.length === cheap.length) {
       // The receipt arrives while the wallet lock is released, so the next batch confirms the earlier payment.
-      f.setReceipt({ success: true, actualGasCost: 1n, transactionHash: `0x${"ab".repeat(32)}` });
+      // It settles for its full gas reservation, so spending usage stays the same and only its reservation is released.
+      f.setReceipt({ success: true, actualGasCost: gas, transactionHash: `0x${"ab".repeat(32)}` });
       settled = true;
     }
     return build(...params);
@@ -927,7 +928,56 @@ test("x402 rechecks cheaper offers when an earlier payment settles between batch
   const sign = t.mock.method(f.service, "signRaw");
   const result = await f.service.payX402({ url: URL_, gas_token: "native", max_amount: "0.05", request_id: randomUUID() });
   assert.equal(result.status, "submitted");
-  assert.equal((await f.records()).find(r => r.requestId === earlier.requestId).status, "confirmed");
+  const confirmed = (await f.records()).find(r => r.requestId === earlier.requestId);
+  assert.equal(confirmed.status, "confirmed");
+  assert.deepEqual(confirmed.consumed, earlier.reservation);
+  assert.deepEqual(builds.map(row => row.amount), [...cheap.map(offer => offer.amount), cheap[0].amount]);
+  assert.equal(new Set(builds.slice(0, 6).map(row => row.walletSession)).size, 1);
+  assert.notEqual(builds[6].walletSession, builds[5].walletSession);
+  assert.equal(sign.mock.callCount(), 1);
+  assert.deepEqual(f.seen.payments.slice(1).map(payment => payment.accepted.amount), [cheap[0].amount]);
+});
+
+test("x402 rechecks cheaper offers when spending leaves the daily window between batches", async t => {
+  const f = await x402Fixture(t), mock = f.service.http, build = f.chain.build;
+  const now = Date.now;
+  let offset = 0;
+  t.mock.method(Date, "now", () => now() + offset);
+  const state = f.chain.state.bind(f.chain);
+  f.chain.state = async (...args) => ({ ...await state(...args), deployed: true });
+  // A settled earlier payment counts toward the USDC daily limit for 24 hours, its gas included.
+  const earlierId = randomUUID();
+  assert.equal((await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: earlierId })).status, "submitted");
+  await f.settle({ success: true, actualGasCost: 1n, transactionHash: `0x${"ab".repeat(32)}` });
+  assert.equal((await f.service.operation(earlierId)).status, "confirmed");
+  const spent = BigInt((await f.used())[usdc]), gas = spent - BigInt(requirements.amount);
+  // While it counts, a cheap price fits the limit but its gas does not.
+  await f.store.session(async s => {
+    const current = s.envelope.policy.limits;
+    const daily = String(spent + 10_000n + gas - 1n);
+    await s.savePolicy({ ...s.envelope.policy, limits: { ...current, tokens: { ...current.tokens, [usdc]: { ...current.tokens[usdc], perTransaction: daily, daily } } } });
+  });
+  const [{ consumedAt }] = await f.records();
+  offset = consumedAt + 86_400_000 - 120_000 - now();
+
+  const cheap = Array.from({ length: 6 }, (_, i) => ({ ...requirements, amount: String(10_000 + i) }));
+  const challenge = { x402Version: 2, resource: { url: URL_, description: "Weather" }, accepts: [...cheap, requirements] };
+  f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify(challenge)), truncated: false,
+  });
+  const session = f.store.session.bind(f.store);
+  let walletSession = 0;
+  f.store.session = work => session(s => { walletSession++; return work(s); });
+  const builds = [];
+  f.chain.build = async (...params) => {
+    builds.push({ amount: params[1].amount, walletSession });
+    // The earlier payment leaves the daily window while the wallet lock is released. Nothing else changes.
+    if (builds.length === cheap.length) offset += 240_000;
+    return build(...params);
+  };
+  const sign = t.mock.method(f.service, "signRaw");
+  const result = await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() });
+  assert.equal(result.status, "submitted");
   assert.deepEqual(builds.map(row => row.amount), [...cheap.map(offer => offer.amount), cheap[0].amount]);
   assert.equal(new Set(builds.slice(0, 6).map(row => row.walletSession)).size, 1);
   assert.notEqual(builds[6].walletSession, builds[5].walletSession);
