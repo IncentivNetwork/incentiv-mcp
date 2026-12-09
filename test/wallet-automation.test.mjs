@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
-import { encodeAbiParameters, encodeEventTopics, keccak256, parseAbiItem, zeroAddress } from "viem";
+import { ResourceNotFoundRpcError, encodeAbiParameters, encodeEventTopics, keccak256, parseAbiItem, zeroAddress } from "viem";
 import { MAINNET } from "../src/config.ts";
 import { Ctx } from "../src/context.ts";
 import { operationEvent } from "../src/userop-receipt.ts";
@@ -662,31 +662,43 @@ test("a simulation refusal caused by a nonce rollback keeps the exact approval t
   assert.equal((await review()).userOpHash, exact.userOpHash);
 });
 
-test("a simulation refusal whose nonce recheck the RPCs cannot agree on keeps the exact approval", async t => {
-  const f = await fixture(t), id = randomUUID(), state = f.chain.state;
-  const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
-  const review = async () => (await f.service.review(id)).records[0];
-  let nonce = 1n, disagree = false;
-  f.chain.state = async () => {
-    if (disagree) throw new RpcDisagreementError("Configured RPCs disagree");
-    return { ...await state(), nonce, deployed: true };
+test("a simulation refusal whose nonce recheck the RPCs cannot answer keeps the exact approval", async t => {
+  // A reorg is when configured RPCs disagree, or lose the block a read names (-32001), on the account state or on the
+  // balances read at that snapshot.
+  const failures = {
+    state: () => new RpcDisagreementError("Configured RPCs disagree"),
+    "state block": () => new ResourceNotFoundRpcError(new Error("Resource not found")),
+    "balances block": () => new ResourceNotFoundRpcError(new Error("Resource not found")),
   };
-  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
-  await f.service.approve(id, password, digest(await review()));
-  const exact = await review(), simulate = f.chain.simulate;
-  // The reorg behind the rollback also leaves the configured RPCs disagreeing, so the recheck cannot be read.
-  f.chain.simulate = async () => { nonce = 0n; disagree = true; throw new WalletError("simulation_failed", "AA25 invalid account nonce"); };
+  for (const [read, failure] of Object.entries(failures)) {
+    const f = await fixture(t), id = randomUUID(), state = f.chain.state, balances = f.chain.balances.bind(f.chain);
+    const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+    const review = async () => (await f.service.review(id)).records[0];
+    let nonce = 1n, failing = false;
+    f.chain.state = async () => {
+      if (failing && read.startsWith("state")) throw failure();
+      return { ...await state(), nonce, deployed: true };
+    };
+    f.chain.balances = async (...input) => {
+      if (failing && read === "balances block") throw failure();
+      return balances(...input);
+    };
+    assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+    await f.service.approve(id, password, digest(await review()));
+    const exact = await review(), simulate = f.chain.simulate;
+    f.chain.simulate = async () => { nonce = 0n; failing = true; throw new WalletError("simulation_failed", "AA25 invalid account nonce"); };
 
-  await assert.rejects(f.service.send("transfer", intent), { code: "rpc_unavailable" });
-  const postponed = await review();
-  assert.equal(postponed.status, "approval_required");
-  assert.deepEqual(postponed.approval, exact.approval);
-  assert.equal(f.submissions.length, 0);
+    await assert.rejects(f.service.send("transfer", intent), { code: "rpc_unavailable" }, read);
+    const postponed = await review();
+    assert.equal(postponed.status, "approval_required", read);
+    assert.deepEqual(postponed.approval, exact.approval, read);
+    assert.equal(f.submissions.length, 0, read);
 
-  nonce = 1n; disagree = false;
-  f.chain.simulate = simulate;
-  assert.equal((await f.service.send("transfer", intent)).status, "submitted");
-  assert.equal((await review()).userOpHash, exact.userOpHash);
+    nonce = 1n; failing = false;
+    f.chain.simulate = simulate;
+    assert.equal((await f.service.send("transfer", intent)).status, "submitted", read);
+    assert.equal((await review()).userOpHash, exact.userOpHash, read);
+  }
 });
 
 test("a rollback that also undoes the settlement on the rolled-back nonce names that request, not an unused nonce", async t => {

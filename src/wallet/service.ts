@@ -548,16 +548,17 @@ export class WalletService {
         if (!covers(balances, journal, validated.spend, r)) throw new WalletError("policy_denied", "Insufficient input balance plus maximum gas payment beside other pending operations");
         r.reservation = validated.spend;
         // The rollback may also have undone the settlement that now holds the rolled-back nonce, so settlements are
-        // reconciled at the same snapshot before the wait is described.
+        // reconciled at the same snapshot before the wait is described. Any RPC fault there keeps the request, as below.
         const rolledBack = async (rolled: ChainState) => {
-          await this.spendingBalances(journal, this.balanceTokens(limits), rolled);
+          await this.spendingBalances(journal, this.balanceTokens(limits), rolled).catch(rethrowSnapshotError);
           assertCurrentNonce(journal, r, rolled, "retry this request");
         };
         await this.chain.simulate(validated).catch(async (error: unknown) => {
           // A rollback under the built nonce makes the bundler refuse it, so an exact approval stays usable once that nonce is current again.
           if (!r.approval || !(error instanceof WalletError) || error.code !== "simulation_failed") throw error;
-          // RPCs disagree or fail most often during the very reorg that rolls a nonce back, so such a read keeps the request too.
-          const rolled = await this.chain.state(s.envelope).catch((read: unknown) => { if (rpcOutage(read) !== read) throw read; return undefined; });
+          // RPCs disagree, fail or lose the block they were asked about most often during the very reorg that rolls a nonce
+          // back, so any RPC fault on this read keeps the request too, as on the wallet's other snapshot reads.
+          const rolled = await this.chain.state(s.envelope).catch((read: unknown) => { if (rpcFault(read)) rethrowSnapshotError(read); return undefined; });
           if (rolled && rolled.nonce < state.nonce) await rolledBack(rolled);
           throw error;
         });
