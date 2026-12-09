@@ -684,6 +684,38 @@ test("an expired policy asks for renewal, not a new request ID, even when anothe
   assert.equal((await review()).nonce, "2");
 });
 
+test("a settlement recorded without its block is no proof that the approved nonce was used", async t => {
+  const f = await fixture(t), approved = randomUUID(), legacy = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = false;
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled && record.requestId === legacy
+    ? { transactionHash, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash: canonical } : undefined;
+  const approvedArgs = { ...args(approved), to: "0x0000000000000000000000000000000000000003" };
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "approval_required");
+  await f.service.approve(approved, password, digest((await f.service.review(approved)).records[0]));
+  const approvedHash = (await f.service.review(approved)).records[0].userOpHash;
+  assert.equal((await f.service.send("transfer", args(legacy))).status, "submitted");
+  nonce = 2n; settled = true;
+  assert.equal((await f.service.operation(legacy)).status, "confirmed");
+  // Releases before v0.4.0 recorded no settlement block, so no reorg check can reopen this settlement.
+  await f.store.session(async s => {
+    const journal = await Journal.open(s), record = journal.data.records.find(r => r.requestId === legacy);
+    delete record.settledBlock; delete record.settledBlockHash; await journal.save();
+  });
+
+  // A reorg removes the settlement and frees nonce 1, which the status cannot tell from the journal alone.
+  nonce = 1n; canonical = `0x${"33".repeat(32)}`; settled = false;
+  assert.equal((await f.service.operation(legacy)).status, "confirmed");
+  assert.equal((await f.service.operation(approved)).next_action, undefined);
+  assert.equal((await f.service.get()).pending_operations.find(op => op.request_id === approved).next_action, undefined);
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "submitted");
+  assert.equal(f.submissions.at(-1).nonce, "0x1");
+  assert.equal((await f.service.operation(approved)).user_op_hash, approvedHash);
+});
+
 test("a request a balance read reopens on the nonce this one was built on is named as taking it", async t => {
   const f = await fixture(t), approved = randomUUID(), reopened = randomUUID(), state = f.chain.state;
   const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;

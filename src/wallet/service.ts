@@ -198,7 +198,7 @@ export class WalletService {
     const settled = journal.data.records.filter(r => !r.settlementFinal
       && (r.intent.kind === "x402_payment"
         ? !mainOnly && (r.settledBlock !== undefined || (r.consumedAt ?? 0) > recent)
-        : r.settledBlock !== undefined && r.settledBlockHash !== undefined)
+        : settlementTracked(r))
       && r.nonce !== undefined && (r.status === "confirmed" || r.status === "reverted" || r.status === "superseded"));
     if (!settled.length && !spend) return {};
     const wallet = journal.session.envelope;
@@ -2353,15 +2353,22 @@ function nonceTaker(journal: Journal, record: OperationRecord): OperationRecord 
 }
 
 /**
+ * Whether a main-lane settlement records the block it landed in, so a reorg that removes that block reopens it. One
+ * recorded without it, as before v0.4.0 or from a receipt without a block hash, is never checked against the chain.
+ */
+const settlementTracked = (r: OperationRecord) => r.settledBlock !== undefined && r.settledBlockHash !== undefined;
+
+/**
  * For the status of a request with an exact approval, whose bytes no retry rebuilds: the main-lane request that holds,
  * or has already used, the nonce they were built on. Without an approval the current policy still covers, a retry
- * builds again on the current nonce.
+ * builds again on the current nonce. Only a tracked settlement shows the nonce used, since a reorg may have freed it
+ * under one that is not.
  */
 function approvedNonceTaker(journal: Journal, record: OperationRecord, policyDigest: string): OperationRecord | undefined {
   if (!approvalCoveredByPolicy(record, policyDigest)) return undefined;
   const nonce = record.nonce === undefined || record.intent.kind === "x402_payment" ? undefined : BigInt(record.nonce);
   const same = (o: OperationRecord) => o !== record && o.intent.kind !== "x402_payment" && o.nonce !== undefined && BigInt(o.nonce) === nonce;
-  return nonceTaker(journal, record) ?? journal.data.records.find(o => same(o) && ["confirmed", "reverted", "superseded"].includes(o.status));
+  return nonceTaker(journal, record) ?? journal.data.records.find(o => same(o) && ["confirmed", "reverted", "superseded"].includes(o.status) && settlementTracked(o));
 }
 
 /** Why a request whose exact approval was built on the nonce `taken` holds or used can never be sent under its own ID. */
