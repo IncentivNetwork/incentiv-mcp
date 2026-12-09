@@ -1424,7 +1424,8 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           const settled = settle(receipt, sent, replacedBy);
           if (!settled?.replacement || !replacement) return settled;
           const replacedHash = settled.replacement.transactionHash.toLowerCase();
-          const raw = await client.request({ method: "eth_getTransactionByHash", params: [replacedHash as Hex] }).catch(() => null);
+          // viem and the receipt poll can settle the same receipt together, so they share one read.
+          const raw = await client.request({ method: "eth_getTransactionByHash", params: [replacedHash as Hex] }, { dedupe: true }).catch(() => null);
           return raw && typeof raw.hash === "string" && raw.hash.toLowerCase() === replacedHash
             && typeof raw.from === "string" && raw.from.toLowerCase() === replacement.from.toLowerCase()
             && typeof raw.nonce === "string" && raw.nonce.toLowerCase() === numberToHex(replacement.nonce)
