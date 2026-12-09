@@ -1495,7 +1495,7 @@ test("a main-lane request pending under an earlier manifest opens only if this b
 });
 
 test("after a reorg reopens two main-lane requests, the earlier one can use the balance the later one reserves", async t => {
-  for (const path of ["retry", "replacement"]) await t.test(path, async t => {
+  for (const path of ["retry", "terminal retry", "replacement"]) await t.test(path, async t => {
     const f = await fixture(t), earlier = randomUUID(), later = randomUUID(), state = f.chain.state;
     const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
     let nonce = 0n, canonical = blockHash, balance = 1_000_000n;
@@ -1520,6 +1520,7 @@ test("after a reorg reopens two main-lane requests, the earlier one can use the 
     const submissions = f.submissions.length;
 
     if (path === "retry") assert.equal((await f.service.send("transfer", args(earlier))).status, "submitted");
+    else if (path === "terminal retry") assert.equal((await f.service.resolve(earlier, password)).status, "submitted");
     else {
       const [review] = (await f.service.reviewReplacement(earlier)).records;
       assert.equal((await f.service.replace(earlier, password, digest(review))).status, "superseding");
@@ -1532,7 +1533,7 @@ test("after a reorg reopens two main-lane requests, the earlier one can use the 
     // The earlier nonce is used, but until its receipt is found its reservation still counts beside the later request.
     nonce = 1n;
     await assert.rejects(f.service.send("transfer", args(later)), { code: "policy_denied", message: /Balance cannot cover/ });
-    assert.equal((await f.service.operation(earlier)).status, path === "retry" ? "submission_unknown" : "superseding");
+    assert.equal((await f.service.operation(earlier)).status, path === "replacement" ? "superseding" : "submission_unknown");
 
     // Once the earlier nonce settles, the later request is refused until the balance covers it.
     settled.add(await hash(earlier));
