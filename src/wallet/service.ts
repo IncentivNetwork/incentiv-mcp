@@ -2534,8 +2534,9 @@ function result(r: OperationRecord, taken?: OperationRecord) {
   const registryError = eventMissing || (r.status === "reverted" && isRegistryIntent(r.intent) && r.lastError?.startsWith("registry_")) ? r.lastError : undefined;
   const policyExpired = r.status === "approval_required" && r.lastError === "policy_expired";
   const interrupted = r.status === "approval_required" && TEMPORARY_ERRORS.includes(r.lastError ?? "");
-  // Another request holds or used the nonce this one's approved bytes were built on, so retrying this request ID can never send it.
-  const nonceTaken = interrupted && r.lastError === "operation_pending" ? taken : undefined;
+  // Another request holds or used the nonce this one's approved bytes were built on, so retrying this request ID can never
+  // send it, whatever error the last attempt recorded: the refusal that says so comes before the record is touched.
+  const nonceTaken = r.status === "approval_required" ? taken : undefined;
   const lapsed = unsignedReviewLapsed(r, Date.now());
   return { request_id: r.requestId, ...(r.externalUserOpHash ? { external_user_op_hash: r.externalUserOpHash } : {}), intent, registry_error: registryError, ...(policyExpired ? { next_action: `Have the user renew the local wallet policy with incentiv-mcp setup, then retry with the same request ID${r.intent.kind === "link_agent" ? " while the Portal approval is still valid" : ""}.` }
     : lapsed ? { next_action: LAPSED_REVIEW_ACTION } : eventMissing ? { next_action: REGISTRY_EVENT_MISSING_ACTION } : registryError ? { next_action: registryNextAction(r.intent.kind, registryError) } : nonceTaken ? { next_action: nonceTakenAction(nonceTaken) } : interrupted ? { next_action: `${r.lastError === "registry_factory_not_allowed" ? "The Agent Registry does not currently allow this account's factory. Retry with the same request ID once it does, while the Portal approval is still valid" : r.lastError === "registry_parent_not_eligible" ? "The Agent Registry does not currently accept this Portal account as a parent. Retry with the same request ID once it does, while the Portal approval is still valid"
