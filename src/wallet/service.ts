@@ -512,7 +512,14 @@ export class WalletService {
         if (r.lastError === "policy_expired" || TEMPORARY_ERRORS.includes(r.lastError ?? "")) delete r.lastError;
         const policyDigest = digest(s.envelope.policy);
         if (r.approval && (r.approval.policyDigest !== policyDigest || r.reviewPolicyDigest !== policyDigest || lacksDailyLimitScope(r))) delete r.approval;
-        if (r.approval && r.approval.expiresAt <= Date.now()) { await journal.transition(r, "expired"); return result(r); }
+        if (r.approval && r.approval.expiresAt <= Date.now()) {
+          const state = await this.chain.state(s.envelope).catch((error: unknown) => { throw rpcOutage(error); });
+          if (matchesAccountState(r.operation, state)) {
+            await journal.transition(r, "expired");
+            return result(r);
+          }
+          clearUnsignedReview(r);
+        }
         await journal.transition(r, "preparing");
       }
       // Transfers and swaps are journaled only once they await review or are signed: refusals take no capacity.
@@ -596,6 +603,9 @@ export class WalletService {
         if (prepareOnly || (!this.signingEnabled && !this.liveTestApproved(s, r))) {
           return await review(r, { reasons: ["release_test_approval_required"], dailyLimitAssets: [] });
         }
+        // Balance and registry reads can outlast the account snapshot used above.
+        const signingState = retryingReview ? await this.chain.state(s.envelope) : fresh;
+        if (signingState.nonce !== fresh.nonce || signingState.deployed !== fresh.deployed) await refuseChangedAccount(r);
         await this.canSubmit(s, r);
         if (r.approval && r.approval.expiresAt <= Date.now()) throw new WalletError("approval_required", "Exact-operation approval expired before signing");
         if (r.deadline && r.deadline <= Math.floor(Date.now() / 1000) + MIN_SWAP_REMAINING_SECONDS) throw new WalletError("validation_failed", "Operation deadline is too close");
@@ -603,7 +613,7 @@ export class WalletService {
         await this.canSubmit(s, r);
         r.operation!.signature = signature;
         // The receipt search starts here if the bundler cannot report this operation.
-        r.fromBlock = fresh.block.toString();
+        r.fromBlock = signingState.block.toString();
         await journal.transition(r, "signed"); // fsync completes before any submission.
       } catch (error) {
         // An RPC outage says nothing about the request, so its ID and any local approval stay usable.

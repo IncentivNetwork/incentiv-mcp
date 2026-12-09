@@ -353,6 +353,54 @@ test("a nonce change during first approval or approval expiry leaves the same re
   });
 });
 
+test("an approved retry checks the account after expiry or a late balance read", async t => {
+  for (const stage of ["expired approval with unchanged nonce", "expired approval with changed nonce", "nonce changed during final balance read"]) await t.test(stage, async t => {
+    const f = await fixture(t), id = randomUUID();
+    const request = { ...args(id), amount: "0.00000000000002" };
+    const state = f.chain.state, balances = f.chain.balances, sign = f.service.signRaw.bind(f.service);
+    let nonce = 0n, now = Date.now(), balanceReads = 0, signatures = 0;
+    t.mock.method(Date, "now", () => now);
+    f.chain.state = async () => ({ ...await state(), nonce, deployed: true });
+    f.service.signRaw = (...args) => { signatures++; return sign(...args); };
+
+    assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+    const [review] = (await f.service.review(id, { forApproval: true })).records;
+    await f.service.approve(id, password, digest(review));
+    const [approved] = (await f.service.review(id, { forApproval: true })).records;
+
+    if (stage === "nonce changed during final balance read") {
+      f.chain.balances = async (...args) => {
+        const value = await balances(...args);
+        if (++balanceReads === 2) nonce = 1n;
+        return value;
+      };
+      await assert.rejects(f.service.send("transfer", request), {
+        code: "approval_required", message: /Account state changed.*same request ID/,
+      });
+    } else {
+      now = approved.approval.expiresAt;
+      if (stage === "expired approval with unchanged nonce") {
+        assert.equal((await f.service.send("transfer", request)).status, "expired");
+        assert.equal(signatures, 0);
+        return;
+      }
+      nonce = 1n;
+      assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+    }
+
+    assert.equal(signatures, 0);
+    assert.equal(f.submissions.length, 0);
+    f.chain.balances = balances;
+    assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+    const [fresh] = (await f.service.review(id, { forApproval: true })).records;
+    assert.equal(fresh.nonce, "1");
+    assert.equal(fresh.approval, undefined);
+    await f.service.approve(id, password, digest(fresh));
+    assert.equal((await f.service.send("transfer", request)).status, "submitted");
+    assert.equal(signatures, 1);
+  });
+});
+
 test("an unavailable account recheck after simulation failure keeps the approved request retryable", async t => {
   const f = await fixture(t), id = randomUUID();
   const request = { ...args(id), amount: "0.00000000000002" };
