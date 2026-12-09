@@ -452,7 +452,7 @@ test("a new request fills an unused nonce below a request a reorg reopened, whic
   assert.equal((await f.service.operation(reopened)).status, "confirmed");
   nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled.delete(reopened);
   assert.equal((await f.service.operation(reopened)).status, "submission_unknown");
-  await assert.rejects(f.service.send("transfer", args(reopened)), { code: "operation_pending", message: /A new request can use that nonce/ });
+  await assert.rejects(f.service.send("transfer", args(reopened)), { code: "operation_pending", message: /Another request can use that nonce, but only one the user needs, never a repeat of a recorded request under a new request ID/ });
 
   // The reopened request's reservation still counts beside the new one.
   balance = 2000n;
@@ -494,7 +494,7 @@ test("a nonce gap preserves an exact approval for a request above the gap", asyn
 
   nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
   await assert.rejects(f.service.send("transfer", approvedArgs), {
-    code: "operation_pending", message: new RegExp(`A new request can use that nonce; once it settles, retry request ${reopened}`),
+    code: "operation_pending", message: new RegExp(`never a repeat of a recorded request under a new request ID; once it settles, retry request ${reopened}, then retry this request$`),
   });
   const postponed = await review();
   assert.equal(postponed.status, "approval_required");
@@ -528,7 +528,7 @@ test("a nonce gap tells an approved request to retry before a reopened request a
   nonce = 0n; settled = false; canonical = `0x${"33".repeat(32)}`;
 
   await assert.rejects(f.service.send("transfer", approvedArgs), {
-    code: "operation_pending", message: /A new request can use that nonce; once it settles, retry this request$/,
+    code: "operation_pending", message: /never a repeat of a recorded request under a new request ID; once it settles, retry this request$/,
   });
   nonce = 1n;
   assert.equal((await f.service.send("transfer", approvedArgs)).status, "submitted");
@@ -547,7 +547,7 @@ test("a nonce rollback during simulation keeps the exact approval for retry", as
   f.chain.simulate = async validated => { await simulate(validated); nonce = 0n; };
 
   await assert.rejects(f.service.send("transfer", intent), {
-    code: "operation_pending", message: /An earlier nonce is still unused/,
+    code: "operation_pending", message: /never a repeat of a recorded request under a new request ID; once it settles, retry this request$/,
   });
   const postponed = await review();
   assert.equal(postponed.status, "approval_required");
@@ -558,6 +558,40 @@ test("a nonce rollback during simulation keeps the exact approval for retry", as
   f.chain.simulate = simulate;
   assert.equal((await f.service.send("transfer", intent)).status, "submitted");
   assert.equal((await review()).userOpHash, exact.userOpHash);
+});
+
+test("a request built on the nonce a reopened request holds is sent again under a new request ID", async t => {
+  const f = await fixture(t), approved = randomUUID(), reopened = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`, transactionHash = `0x${"22".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = false;
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled && record.requestId === reopened
+    ? { transactionHash, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash: canonical } : undefined;
+  const approvedArgs = { ...args(approved), to: "0x0000000000000000000000000000000000000003" };
+
+  // A request awaiting review holds no nonce, so the next request is built on the very same one.
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "approval_required");
+  const [review] = (await f.service.review(approved)).records;
+  await f.service.approve(approved, password, digest(review));
+  assert.equal((await f.service.send("transfer", args(reopened))).status, "submitted");
+  assert.equal(BigInt(f.submissions.at(-1).nonce), 1n);
+  nonce = 2n; settled = true;
+  assert.equal((await f.service.operation(reopened)).status, "confirmed");
+  // Another copy of the account used nonce 0 and a reorg removed both operations.
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
+  assert.equal((await f.service.operation(reopened)).status, "submission_unknown");
+
+  // Sending the reopened request spends the nonce this one was built on, so a retry of it could never follow.
+  await assert.rejects(f.service.send("transfer", approvedArgs), {
+    code: "operation_pending",
+    message: new RegExp(`retry request ${reopened}, which takes the nonce this request was built on, so send this operation under a new request ID$`),
+  });
+  nonce = 2n; settled = true;
+  assert.equal((await f.service.operation(reopened)).status, "confirmed");
+  await assert.rejects(f.service.send("transfer", approvedArgs), { code: "validation_failed" });
+  assert.equal(f.submissions.length, 1);
 });
 
 test("filling an unused nonce below a reopened request deploys an account the reorg left undeployed, but waits for a lagging head or an unreadable RPC", async t => {
@@ -608,7 +642,7 @@ test("with two requests waiting above an unused nonce, the later one's retry nam
     assert.equal((await f.service.operation(id)).status, "confirmed");
   }
   nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled.clear();
-  await assert.rejects(f.service.send("transfer", args(later)), { code: "operation_pending", message: new RegExp(`A new request can use that nonce; once it settles, retry request ${earlier}`) });
+  await assert.rejects(f.service.send("transfer", args(later)), { code: "operation_pending", message: new RegExp(`never a repeat of a recorded request under a new request ID; once it settles, retry request ${earlier}, then retry this request$`) });
 });
 
 test("a gap below reopened requests is not filled while the head is below where any of them was signed", async t => {
