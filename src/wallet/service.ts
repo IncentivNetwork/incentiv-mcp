@@ -1,7 +1,7 @@
 import { AGENT_LINK_MIN_SECONDS, MAX_BLOCK_AGE_SECONDS, assertRegistryApproved, isRegistryIntent, registryCapability, linkBlocker } from "../agent-registry.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { formatUnits, getAddress } from "viem";
+import { BaseError, formatUnits, getAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { type Hex } from "viem";
 import { z } from "zod";
@@ -235,7 +235,7 @@ export class WalletService {
       // Use the same height for balances and nonce reads. Discard the whole read if its block changed,
       // before changing any reservation or marking a settlement final.
       const balances = await (spend ? this.chain.balances(wallet, spend.tokens, block) : Promise.resolve({}))
-        .catch((error: unknown) => { throw rpcOutage(error); })
+        .catch(snapshotFault)
         .finally(() => read(this.chain.assertCanonicalSnapshot(snapshot)));
       let finalized = false;
       for (const { r, reopen, final } of checks) {
@@ -533,7 +533,7 @@ export class WalletService {
           assertNoPendingRegistry(journal);
           await this.chain.verifyRegistry(s.envelope, intent);
         }
-        const state = await this.chain.state(s.envelope);
+        const state = await this.chain.state(s.envelope).catch(snapshotFault);
         const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state);
         const previous = mainNonceHolder(journal, state);
         if (previous) throw mainNoncePending(previous, "retry this request");
@@ -561,17 +561,17 @@ export class WalletService {
         if (!covers(balances, journal, validated.spend, r)) throw new WalletError("policy_denied", "Insufficient input balance plus maximum gas payment beside other pending operations");
         r.reservation = validated.spend;
         // The rollback may also have undone the settlement that now holds the rolled-back nonce, so settlements are
-        // reconciled at the same snapshot before the wait is described. Any RPC fault there keeps the request, as below.
+        // reconciled at the same snapshot before the wait is described.
         const rolledBack = async (rolled: ChainState) => {
-          await this.spendingBalances(journal, this.balanceTokens(limits), rolled).catch(rethrowSnapshotError);
+          await this.spendingBalances(journal, this.balanceTokens(limits), rolled);
           assertCurrentNonce(journal, r, rolled, "retry this request");
         };
         await this.chain.simulate(validated).catch(async (error: unknown) => {
           // A rollback under the built nonce makes the bundler refuse it, so an exact approval stays usable once that nonce is current again.
           if (!r.approval || !(error instanceof WalletError) || error.code !== "simulation_failed") throw error;
           // RPCs disagree, fail or lose the block they were asked about most often during the very reorg that rolls a nonce
-          // back, so any RPC fault on this read keeps the request too, as on the wallet's other snapshot reads.
-          const rolled = await this.chain.state(s.envelope).catch((read: unknown) => { if (rpcFault(read)) rethrowSnapshotError(read); return undefined; });
+          // back, so such a read keeps the request too, as on the other snapshot reads.
+          const rolled = await this.chain.state(s.envelope).catch((read: unknown) => { if (snapshotFailure(read)) snapshotFault(read); return undefined; });
           if (rolled && rolled.nonce < state.nonce) await rolledBack(rolled);
           throw error;
         });
@@ -582,7 +582,7 @@ export class WalletService {
         }
         if (r.approval && (r.approval.intentHash !== r.intentHash || r.approval.userOpHash !== validated.hash || r.approval.operationDigest !== digest(r.operation) || r.approval.expiresAt <= Date.now())) throw new WalletError("approval_required", "Approval no longer matches the exact operation");
         // Cross-check nonce again immediately before the signature, after asynchronous simulation.
-        const fresh = await this.chain.state(s.envelope);
+        const fresh = await this.chain.state(s.envelope).catch(snapshotFault);
         // A rollback during simulation leaves the same exact approval usable once its nonce is current again.
         if (r.approval && fresh.nonce < state.nonce) await rolledBack(fresh);
         if (fresh.nonce !== state.nonce || fresh.deployed !== state.deployed) throw new WalletError("validation_failed", "Account state changed during build; use a new request ID after review");
@@ -2049,6 +2049,19 @@ function rethrowSendCheckError(error: unknown): never {
 function rethrowSnapshotError(error: unknown): never {
   if (!rpcFault(error)) throw error;
   throw new WalletError("rpc_unavailable", "Chain state changed or RPC is unavailable during the wallet check; retry this request");
+}
+/** Whether an RPC answered that the block or other resource a read named does not exist (EIP-1474 -32001), as once a reorg removes it. */
+const missingResource = (error: unknown) => error instanceof BaseError && !!error.walk(cause => (cause as { code?: unknown }).code === -32001);
+/** Whether a snapshot read failed for a reason that says nothing about the request: an outage, or a block a reorg removed. */
+const snapshotFailure = (error: unknown) => rpcOutage(error) !== error || missingResource(error);
+/**
+ * A snapshot read's failure: an outage as rpcOutage reports it and a removed block as rpc_unavailable too, so a request
+ * being prepared keeps its approval. Any other error, such as a local bug, is rethrown and still closes the request.
+ */
+function snapshotFault(error: unknown): never {
+  if (!snapshotFailure(error)) throw error;
+  const outage = rpcOutage(error);
+  throw outage !== error ? outage : new WalletError("rpc_unavailable", "Chain state changed or RPC is unavailable during the wallet check; retry this request");
 }
 /** Runs tasks with at most `limit` in flight. On a failure it starts no more, waits for those running, then throws. */
 async function pooled(tasks: (() => Promise<void>)[], limit: number): Promise<void> {
