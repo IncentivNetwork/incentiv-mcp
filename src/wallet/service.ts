@@ -2149,11 +2149,12 @@ function anyLagging(journal: Journal, state: Pick<ChainState, "block">): boolean
 
 /**
  * Whether a head is below the latest block at which `record` or one of its signed replacements was signed. Each was
- * signed with its nonce current, so such a head may be a lagging read that has not seen the nonce below it used.
+ * signed with its nonce current, so such a head may be a lagging read that has not seen the nonce below it used. A
+ * request signed before v0.4.0 recorded no such block, so any head may be behind it.
  */
 function lagging(record: OperationRecord, state: Pick<ChainState, "block">): boolean {
   const signedAt = [record.fromBlock, ...signedReplacements(record).map(candidate => candidate.fromBlock)].filter((block): block is string => block !== undefined).map(BigInt);
-  return signedAt.some(block => state.block < block);
+  return !signedAt.length || signedAt.some(block => state.block < block);
 }
 
 /**
