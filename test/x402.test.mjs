@@ -1060,6 +1060,41 @@ test("x402 finishes searching when every distinct offer fails simulation", async
   assert.deepEqual((await f.records()).map(record => record.status), ["failed"]);
 });
 
+test("x402 reports the cheapest offer's refusal when later offers fail in another batch", async t => {
+  const f = await x402Fixture(t), mock = f.service.http, build = f.chain.build;
+  const accepts = Array.from({ length: 7 }, (_, i) => ({ ...requirements, amount: String(10_000 + i), payTo: `0x${(i + 16).toString(16).padStart(40, "0")}` }));
+  f.service.http = req => req.headers?.["payment-signature"] ? mock(req) : Promise.resolve({
+    status: 402, headers: {}, body: Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: URL_ }, accepts })), truncated: false,
+  });
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    jsonrpc: "2.0", id: 1, error: { code: -32521, message: "Execution reverted for this recipient" },
+  }, { status: 500 }));
+  const session = f.store.session.bind(f.store);
+  let walletSession = 0, simulated = 0;
+  f.store.session = work => session(s => { walletSession++; return work(s); });
+  // The first and last offers exceed the gas policy, the second fails its gas estimate, and the rest fail simulation.
+  const builds = [];
+  f.chain.build = async (wallet, intent, state) => {
+    builds.push({ amount: intent.amount, walletSession });
+    const prepared = await build(wallet, intent, state);
+    if (intent.amount === accepts[1].amount) await estimateUserOpGas(f.service.ctx, prepared.op);
+    if (intent.amount === accepts[0].amount || intent.amount === accepts[6].amount) {
+      prepared.op.callGasLimit = 100_000n;
+      prepared.userOpHash = computeUserOpHash(prepared.op, entryPoint, MAINNET.identity.chainId);
+    }
+    return prepared;
+  };
+  f.chain.simulate = async () => { simulated++; throw new WalletError("simulation_failed", "Recipient failed transfer gate simulation"); };
+
+  await assert.rejects(f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() }),
+    { code: "policy_denied", message: /gas_limit/ });
+  assert.deepEqual(builds.map(row => row.amount), accepts.map(offer => offer.amount));
+  assert.notEqual(builds[6].walletSession, builds[5].walletSession);
+  assert.equal(simulated, 4);
+  const records = await f.records();
+  assert.deepEqual(records.map(record => [record.status, record.intent.amount, record.reasons]), [["failed", accepts[0].amount, ["gas_limit"]]]);
+});
+
 test("x402 builds at most 30 offers for one purchase", async t => {
   for (const restart of [false, true]) await t.test(restart ? "offers checked again after a restart" : "offers that fail simulation", async t => {
     const f = await x402Fixture(t), mock = f.service.http, build = f.chain.build, balances = f.chain.balances;
