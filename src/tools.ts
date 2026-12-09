@@ -49,7 +49,7 @@ import {
   type Call,
 } from "./userop.js";
 import { buildSwapCalls, planRoute, quoteRoute, DEFAULT_FEE_TIER } from "./swap.js";
-import { buildUnsignedTx, broadcastRawTx, signedTransactionDetails } from "./eoa.js";
+import { buildUnsignedTx, broadcastRawTx, isRawTransactionHex, signedTransactionDetails } from "./eoa.js";
 import {
   assertBridgeChainNames,
   getBridgeConfig,
@@ -1346,6 +1346,10 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const remote = Object.hasOwn(REMOTE_CHAINS, chainName) ? REMOTE_CHAINS[chainName] : undefined;
       if (chainName !== "incentiv" && !remote) {
         return err(`Unknown chain "${args.chain}". Use "incentiv" or one of: ${Object.keys(REMOTE_CHAINS).join(", ")}.`);
+      }
+      // The node would refuse these bytes before decoding them, so refuse them without sending.
+      if (!isRawTransactionHex(args.signed_transaction)) {
+        return err("Broadcast rejected: signed_transaction must be 0x-prefixed hex of whole bytes.");
       }
       const signed = signedTransactionDetails(args.signed_transaction);
       const expected = signed?.hash;

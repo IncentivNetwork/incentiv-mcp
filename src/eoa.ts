@@ -104,9 +104,14 @@ export async function broadcastRawTx(url: string, rawSigned: Hex, deadline: Abor
   } catch { /* An unreadable acknowledgement says nothing about the send. */ }
 }
 
+/** A signed transaction is sent as whole bytes in 0x-prefixed hex; anything else cannot reach the chain. */
+export function isRawTransactionHex(raw: string) {
+  return /^0x(?:[0-9a-fA-F]{2})+$/.test(raw);
+}
+
 /** Parse and hash the signed envelope, excluding blob sidecars carried only in the RPC submission wrapper. */
 export function signedTransactionDetails(raw: string) {
-  if (!/^0x(?:[0-9a-fA-F]{2})+$/.test(raw)) return;
+  if (!isRawTransactionHex(raw)) return;
   try {
     let envelope = raw as TransactionSerialized;
     if (raw.startsWith("0x03")) {
