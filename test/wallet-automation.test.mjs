@@ -588,6 +588,8 @@ test("a request built on the nonce a reopened request holds is sent again under 
     code: "operation_pending",
     message: new RegExp(`retry request ${reopened}, which takes the nonce this request was built on, so send this operation under a new request ID$`),
   });
+  // Polling alone would never resolve it: the unused nonce has to be used by another request first.
+  assert.match((await f.service.operation(approved)).next_action, /nothing settles until a request the user needs uses that nonce/);
   nonce = 2n; settled = true;
   assert.equal((await f.service.operation(reopened)).status, "confirmed");
   await assert.rejects(f.service.send("transfer", approvedArgs), { code: "validation_failed" });
