@@ -166,7 +166,8 @@ export class Ctx {
     // The catalog cache may omit tokens beyond its limit, and a prior address lookup can populate it.
     // Confirm a noncanonical symbol with a fresh targeted search before using it in an operation.
     const searchLimit = 50;
-    const unverifiable = () => new Error(
+    const unverifiable = () => new TokenSymbolError(
+      "unverifiable",
       `Could not verify a unique address for token symbol "${ref}". Confirm the token's 0x address with the user and pass it directly.`,
     );
     const search = await this.indexer.listAssets({
@@ -191,8 +192,11 @@ export class Ctx {
       if (token.address !== NATIVE && token.symbol.toUpperCase() === symbol) addresses.add(getAddress(token.address));
     }
     if (addresses.size > 1) {
-      throw new Error(
-        `Token symbol "${ref}" is ambiguous on Incentiv: ${[...addresses].sort().join(", ")}. Confirm the address with the user, then pass it directly.`,
+      const candidates = [...addresses].sort();
+      throw new TokenSymbolError(
+        "ambiguous",
+        `Token symbol "${ref}" is ambiguous on Incentiv: ${candidates.join(", ")}. Confirm the address with the user, then pass it directly.`,
+        candidates,
       );
     }
     if (search.items.length > searchLimit) throw unverifiable();
@@ -224,6 +228,18 @@ export class Ctx {
   }
   explorerAddress(addr: string): string {
     return `${this.config.endpoints.explorerUrl}/address/${addr}`;
+  }
+}
+
+/** A symbol that exists on Incentiv but cannot be resolved to one verified address. */
+export class TokenSymbolError extends Error {
+  constructor(
+    readonly reason: "ambiguous" | "unverifiable",
+    message: string,
+    readonly candidates: Address[] = [],
+  ) {
+    super(message);
+    this.name = "TokenSymbolError";
   }
 }
 

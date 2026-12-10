@@ -22,7 +22,7 @@ import {
 } from "viem";
 import { waitForTransactionReceipt } from "viem/actions";
 import type { Ctx, TokenInfo } from "./context.js";
-import { NATIVE } from "./context.js";
+import { NATIVE, TokenSymbolError } from "./context.js";
 import { isTransportFailure } from "./agent-registry.js";
 import {
   bulkBalanceReaderAbi,
@@ -921,7 +921,19 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       }
 
       // Otherwise a token symbol.
-      const token = await ctx.resolveToken(q).catch(() => undefined);
+      let symbolError: TokenSymbolError | undefined;
+      const token = await ctx.resolveToken(q).catch(e => {
+        if (e instanceof TokenSymbolError) symbolError = e;
+        return undefined;
+      });
+      // The symbol exists but has no single verified address: say so rather than report it missing.
+      if (symbolError) {
+        return ok({
+          kind: symbolError.reason === "ambiguous" ? "ambiguous_token" : "unverified_token",
+          candidates: symbolError.candidates.length ? symbolError.candidates : undefined,
+          note: symbolError.message,
+        });
+      }
       if (token) return ok({ kind: "token", token: token.address === NATIVE ? token : screenToken(token) });
       return ok({ kind: "none", results: [], note: "Nothing on Incentiv matches this query (checked user operations, transactions, blocks, tokens)." });
     }),

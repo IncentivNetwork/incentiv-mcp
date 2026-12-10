@@ -576,14 +576,22 @@ test("a duplicate ticker is refused with its candidates, even when one has far m
   const message = JSON.stringify(response.content);
   assert.match(message, /ambiguous/);
   assert.doesNotMatch(message, /Untrusted explorer label/);
+  // search must not report a duplicate ticker as nonexistent.
+  const found = data(await (await connect(t, ctx)).callTool({ name: "search", arguments: { query: "DUP" } }));
+  assert.equal(found.kind, "ambiguous_token");
+  assert.deepEqual(found.candidates, [popular, copycat]);
+  assert.match(found.note, /confirm the address with the user/i);
 });
 
-test("a cached noncanonical symbol requires a successful, untruncated targeted lookup", async () => {
+test("a cached noncanonical symbol requires a successful, untruncated targeted lookup", async t => {
   const { ctx } = context();
   const realListAssets = ctx.indexer.listAssets;
   await ctx.knownTokens();
   ctx.indexer.listAssets = async () => { throw new Error("explorer offline"); };
   await assert.rejects(ctx.resolveToken("WHOLE"), /Could not verify a unique address/);
+  const found = data(await (await connect(t, ctx)).callTool({ name: "search", arguments: { query: "WHOLE" } }));
+  assert.equal(found.kind, "unverified_token");
+  assert.match(found.note, /Could not verify a unique address/);
   assert.equal((await ctx.resolveToken(indivisible)).address, indivisible);
   assert.equal((await ctx.resolveToken("USDC")).address, usdc);
   assert.equal((await ctx.resolveToken("WCENT")).address, getAddress(MAINNET.manifest.contracts.wcent.address));
