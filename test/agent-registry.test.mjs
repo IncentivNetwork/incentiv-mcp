@@ -737,6 +737,36 @@ test("a revert reported as -32603 is not a transport failure", async () => {
   }
 });
 
+test("a link stays unsigned when the final chain snapshot reaches the Portal deadline margin", async t => {
+  const now = Date.now(), timestamp = Math.floor(now / 1000);
+  t.mock.method(Date, "now", () => now);
+  const f = await registryFixture(t), id = randomUUID();
+  const deadline = timestamp + 15;
+  const request = { request_id: id, approval: { ...f.approval, parent_deadline: String(deadline) } };
+  const state = f.chain.state, balances = f.chain.balances, sign = f.service.signRaw.bind(f.service);
+  let reads = 0, signatures = 0;
+  f.chain.state = async () => {
+    const current = await state();
+    return reads < 2 ? { ...current, timestamp } : { ...current, block: current.block + 1n, blockHash: `0x${"01".repeat(32)}`, timestamp: timestamp + 5 };
+  };
+  f.chain.balances = async (...args) => { const result = await balances(...args); reads++; return result; };
+  f.chain.verifyRegistry = async (wallet, intent, current) => {
+    current ??= await f.chain.state(wallet);
+    if (Number(intent.registryApproval.parent_deadline) <= current.timestamp + 10) {
+      throw new WalletError("registry_approval_expired", "Portal approval expired or is too close to expiry");
+    }
+  };
+  f.service.signRaw = (...args) => { signatures++; return sign(...args); };
+
+  await assert.rejects(f.service.send("link_agent", request),
+    { code: "registry_approval_expired", message: /fresh Portal approval/ });
+  assert.equal(signatures, 0);
+  assert.equal(f.submissions.length, 0);
+  const [record] = (await f.service.review(id)).records;
+  assert.equal(record.status, "failed");
+  assert.equal(record.operation.signature, "0x");
+});
+
 test("a link retried near its deadline gets recovery guidance instead of a tampering error", async t => {
   const f = await registryFixture(t), id = randomUUID(), now = Date.now(), relay = f.chain.relay;
   f.chain.verifyRegistry = async () => {};

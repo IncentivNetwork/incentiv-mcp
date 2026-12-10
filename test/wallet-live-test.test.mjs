@@ -126,3 +126,20 @@ test("live test fails closed when policy is tightened between approval and signi
   assert.equal(f.submissions.length, 0);
   assert.equal((await f.service.review(id)).records[0].approval, undefined);
 });
+
+test("a funded approval that expires at the release gate after its nonce was used is not left preparing", async t => {
+  const f = await fixture(t, { releaseApproved: false }), id = randomUUID(), now = Date.now;
+  await f.service.send("transfer", args(id)); await approve(f, id);
+  // Another request of this wallet was signed on this nonce and has since left the live journal.
+  await edit(f, records => { records[0].nonceTakenBy = randomUUID(); });
+  const canSubmit = f.service.canSubmit.bind(f.service);
+  // The approval lapses while the release gate reads the wallet state.
+  f.service.canSubmit = async (...input) => { Date.now = () => now() + 3_600_000; return canSubmit(...input); };
+  t.after(() => { Date.now = now; });
+  await assert.rejects(f.service.send("transfer", args(id)), { message: /new request ID/ });
+  Date.now = now;
+  const record = (await f.service.review(id)).records[0];
+  assert.notEqual(record.status, "preparing");
+  assert.equal(record.status, "failed");
+  assert.equal(f.submissions.length, 0);
+});

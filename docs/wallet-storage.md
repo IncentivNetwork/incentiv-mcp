@@ -359,6 +359,10 @@ Saving an unsigned approval review can write `reviewPolicyDigest` or
 journal or restoring a backup containing either field requires a build that
 supports those fields. Older builds with strict schemas refuse the journal or
 backup.
+Signing a request on the nonce of an approved request awaiting review or retry
+writes `nonceTakenBy` on that approved request, as does approving a request
+whose nonce another request was already signed on. Builds that predate the
+field refuse the journal or backup in the same way.
 The same applies once the journal records issued agent consent metadata or
 a consent revocation. Version 0.4.0 and earlier refuse such a journal with
 `Journal authentication or schema validation failed` and such a backup with

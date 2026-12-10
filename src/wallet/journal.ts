@@ -60,6 +60,8 @@ const recordSchema = z.strictObject({
   sequence: z.number().int().nonnegative(), attempts: z.number().int().nonnegative(),
   manifestId: hash.optional(),
   operation: z.record(z.string(), z.string()).optional(), userOpHash: hash.optional(), nonce: uint.optional(),
+  /** Another of this wallet's requests was signed on this unsigned request's nonce, so a stale approval is never rebuilt. */
+  nonceTakenBy: z.string().uuid().optional(),
   deadline: z.number().int().positive().optional(),
   // x402 only: the seller's Bazaar listing extensions as the signed payment repeats them, kept exactly so every send
   // carries the same payload. Chosen once the operation is built, so they never cost a payment that fits without them.
@@ -346,6 +348,14 @@ export class Journal {
       this.data.records.push(record);
     }
     record.status = status; record.updatedAt = Date.now(); record.sequence = ++this.data.sequence;
+    // Kept on the waiting approval, since the signed one may later be archived without its nonce or settle untracked. A retry
+    // interrupted while preparing still holds its approved bytes. A review never approved may rebuild, so it gets no marker.
+    if (status === "signed" && record.intent.kind !== "x402_payment" && record.nonce !== undefined) {
+      for (const other of this.data.records) {
+        const waiting = other.status === "approval_required" || (other.status === "preparing" && other.operation !== undefined);
+        if (other !== record && waiting && other.approval && other.nonce === record.nonce) other.nonceTakenBy = record.requestId;
+      }
+    }
     await this.save();
   }
   async create(requestId: string, intent: Intent): Promise<OperationRecord> {

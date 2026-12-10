@@ -7,7 +7,7 @@ import { ResourceNotFoundRpcError, encodeAbiParameters, encodeEventTopics, kecca
 import { MAINNET } from "../src/config.ts";
 import { Ctx } from "../src/context.ts";
 import { operationEvent } from "../src/userop-receipt.ts";
-import { computeUserOpHash, encodeExecuteBatch } from "../src/userop.ts";
+import { BundlerEstimateRejectedError, computeUserOpHash, encodeExecuteBatch } from "../src/userop.ts";
 import { buildSwapCalls, planRoute } from "../src/swap.ts";
 import { WalletChain } from "../src/wallet/chain.ts";
 import { authenticateWallet, parseEnvelope, sealWallet, walletAad } from "../src/wallet/keystore.ts";
@@ -330,8 +330,8 @@ test("in-policy swaps sign automatically and recheck the route before signing an
   });
 });
 
-test("an expired swap re-approval can be reviewed under the same request ID", async t => {
-  for (const expiredBeforeApproval of [true, false]) await t.test(expiredBeforeApproval ? "already expired" : "expires in simulation", async t => {
+test("an unsigned swap near its deadline can be reviewed under the same request ID", async t => {
+  for (const stage of ["before re-approval", "during re-approval simulation", "at the final send snapshot", "after a send simulation rejection"]) await t.test(stage, async t => {
     const f = await fixture(t), id = randomUUID(), ctx = new Ctx(MAINNET);
     const input = { address: "native", decimals: 18, symbol: "CENT" };
     const output = { address: MAINNET.manifest.canonicalTokens.USDC.address.toLowerCase(), decimals: 18, symbol: "USDC" };
@@ -353,12 +353,36 @@ test("an expired swap re-approval can be reviewed under the same request ID", as
     const [approved] = (await f.service.review(id, { forApproval: true })).records;
     assert.ok(now < approved.approval.expiresAt);
 
-    const simulate = f.chain.simulate;
-    if (expiredBeforeApproval) now = approved.deadline * 1000;
-    else f.chain.simulate = async () => { now = approved.deadline * 1000; };
-    await assert.rejects(f.service.approve(id, password, digest(approved)),
-      { code: "approval_required", message: /reviewed swap deadline.*same request ID/ });
+    const simulate = f.chain.simulate, state = f.chain.state, balances = f.chain.balances;
+    if (stage === "at the final send snapshot") {
+      now = (approved.deadline - 12) * 1000;
+      let reads = 0, signatures = 0;
+      const sign = f.service.signRaw.bind(f.service);
+      f.service.signRaw = (...args) => { signatures++; return sign(...args); };
+      f.chain.balances = async (...args) => { const result = await balances(...args); reads++; return result; };
+      f.chain.state = async () => {
+        const current = await state();
+        return reads < 2 ? current : { ...current, block: current.block + 1n, blockHash: `0x${"01".repeat(32)}`, timestamp: approved.deadline - 10 };
+      };
+      await assert.rejects(f.service.send("swap", request),
+        { code: "approval_required", message: /swap deadline.*same request ID/ });
+      assert.equal(signatures, 0);
+    } else if (stage === "after a send simulation rejection") {
+      // The local clock still shows time left, but the chain clock has passed the deadline, so the router reverts.
+      now = (approved.deadline - 12) * 1000;
+      f.chain.state = async () => ({ ...await state(), timestamp: approved.deadline + 1 });
+      f.chain.simulate = async () => { throw new WalletError("simulation_failed", "Transaction too old"); };
+      await assert.rejects(f.service.send("swap", request),
+        { code: "approval_required", message: /swap deadline.*same request ID/ });
+    } else {
+      if (stage === "before re-approval") now = approved.deadline * 1000;
+      else f.chain.simulate = async () => { now = approved.deadline * 1000; };
+      await assert.rejects(f.service.approve(id, password, digest(approved)),
+        { code: "approval_required", message: /reviewed swap deadline.*same request ID/ });
+    }
     f.chain.simulate = simulate;
+    f.chain.state = state;
+    f.chain.balances = balances;
     const [stale] = (await f.service.review(id)).records;
     assert.equal(stale.approval, undefined);
     assert.equal(stale.status, "approval_required");
@@ -918,17 +942,386 @@ test("a simulation refusal whose nonce recheck the RPCs cannot answer keeps the 
   }
 });
 
+test("a block a reorg removed while an unapproved retry rechecks its review keeps the review", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state, simulate = f.chain.simulate.bind(f.chain);
+  const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  const review = async () => (await f.service.review(id)).records[0];
+  let armed = false, simulated = false;
+  f.chain.state = async () => {
+    if (armed && simulated) { armed = false; throw new ResourceNotFoundRpcError(new Error("Resource not found")); }
+    return { ...await state(), nonce: 1n, deployed: true };
+  };
+  f.chain.simulate = async validated => { await simulate(validated); simulated = true; };
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  const reviewed = await review();
+  armed = true; simulated = false;
+  await assert.rejects(f.service.send("transfer", intent), { code: "rpc_unavailable" });
+  // The request is not failed: the next retry returns the same review.
+  assert.equal((await review()).status, "approval_required");
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  const kept = await review();
+  assert.deepEqual(kept.reasons, reviewed.reasons);
+  assert.equal(kept.userOpHash, reviewed.userOpHash);
+});
+
+test("an expired approval whose nonce another request used ends as expired, never rebuilt", async t => {
+  const f = await fixture(t), approved = randomUUID(), other = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, settled = false;
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => blockHash;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled && record.requestId === other
+    ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash } : undefined;
+  const approvedArgs = { ...args(approved), to: "0x0000000000000000000000000000000000000003" };
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "approval_required");
+  await f.service.approve(approved, password, digest((await f.service.review(approved)).records[0]));
+  // Another request is built on the same nonce and confirms on it.
+  assert.equal((await f.service.send("transfer", args(other))).status, "submitted");
+  nonce = 2n; settled = true;
+  assert.equal((await f.service.operation(other)).status, "confirmed");
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    journal.data.records.find(r => r.requestId === approved).approval.expiresAt = 1;
+    await journal.save();
+  });
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "expired");
+  assert.equal(f.submissions.length, 1);
+});
+
+test("an approval whose nonce another request used is never rebuilt once that request leaves the live journal", async t => {
+  for (const stage of ["approved", "expired"]) await t.test(stage, async t => {
+    const f = await fixture(t), approved = randomUUID(), other = randomUUID(), state = f.chain.state;
+    const blockHash = `0x${"11".repeat(32)}`;
+    let nonce = 1n, settled = false;
+    f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+    f.chain.canonicalBlockHash = async () => blockHash;
+    f.chain.externalReceipt = async () => undefined;
+    f.chain.receipt = async record => settled && record.requestId === other
+      ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash } : undefined;
+    const approvedArgs = { ...args(approved), to: "0x0000000000000000000000000000000000000003" };
+    assert.equal((await f.service.send("transfer", approvedArgs)).status, "approval_required");
+    await f.service.approve(approved, password, digest((await f.service.review(approved)).records[0]));
+    assert.equal((await f.service.send("transfer", args(other))).status, "submitted");
+    nonce = 2n; settled = true;
+    assert.equal((await f.service.operation(other)).status, "confirmed");
+    const exact = (await f.service.review(approved)).records[0];
+    assert.equal(exact.nonceTakenBy, other);
+    // Compaction moves the settled request to an archive that keeps no nonce, so only the marker remains.
+    await f.store.session(async s => {
+      const journal = await Journal.open(s);
+      journal.data.records = journal.data.records.filter(r => r.requestId !== other);
+      if (stage === "expired") journal.data.records.find(r => r.requestId === approved).approval.expiresAt = 1;
+      await journal.save();
+    });
+    if (stage === "expired") assert.equal((await f.service.send("transfer", approvedArgs)).status, "expired");
+    else {
+      await assert.rejects(f.service.send("transfer", approvedArgs), { code: "validation_failed", message: /new request ID/ });
+      assert.equal((await f.service.review(approved)).records[0].userOpHash, exact.userOpHash);
+    }
+    assert.equal(f.submissions.length, 1);
+  });
+});
+
+/** An approved request at nonce 1, and another request `other` sent on the same nonce and later settled at block 10. */
+async function takenNonceFixture(t, options) {
+  const f = await fixture(t, options), approved = randomUUID(), other = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`;
+  const chain = { nonce: 1n, settled: false };
+  f.chain.state = async () => ({ ...await state(), nonce: chain.nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => blockHash;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => chain.settled && record.requestId === other
+    ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash } : undefined;
+  const approvedArgs = { ...args(approved), to: "0x0000000000000000000000000000000000000003" };
+  const review = async () => (await f.service.review(approved)).records[0];
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "approval_required");
+  await f.service.approve(approved, password, digest(await review()));
+  return { f, approved, other, approvedArgs, review, chain };
+}
+/** Settles `other` and removes it from the live journal, as compaction does, so only a marker can show it used the nonce. */
+async function settleAndArchive({ f, other, chain }) {
+  chain.nonce = 2n; chain.settled = true;
+  assert.equal((await f.service.operation(other)).status, "confirmed");
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    journal.data.records = journal.data.records.filter(r => r.requestId !== other);
+    await journal.save();
+  });
+}
+
+test("a retry interrupted while preparing is marked when another request signs on its nonce", async t => {
+  let crash = false;
+  const c = await takenNonceFixture(t, { checkpoint: async point => {
+    // The process stops right after the retry durably moved the approved request to preparing.
+    if (crash && point === "journal_preparing:directory_flushed") { crash = false; throw new Error("process stopped"); }
+  } });
+  const { f, other, approvedArgs, review } = c;
+  const exact = await review();
+  crash = true;
+  await assert.rejects(f.service.send("transfer", approvedArgs));
+  assert.equal((await review()).status, "preparing");
+  assert.equal((await f.service.send("transfer", args(other))).status, "submitted");
+  assert.equal((await review()).nonceTakenBy, other);
+  await settleAndArchive(c);
+  await assert.rejects(f.service.send("transfer", approvedArgs), { code: "validation_failed" });
+  assert.equal((await review()).userOpHash, exact.userOpHash);
+  assert.equal(f.submissions.length, 1);
+});
+
+test("terminal approval keeps an approval whose nonce another request holds, so send never builds that ID again", async t => {
+  const c = await takenNonceFixture(t), { f, other, approvedArgs, review, chain } = c;
+  assert.equal((await f.service.send("transfer", args(other))).status, "submitted");
+  const exact = await review();
+  // The account nonce is now below the approved bytes, so approval would otherwise clear them as stale.
+  chain.nonce = 0n;
+  await assert.rejects(f.service.approve(c.approved, password, digest(exact)), { code: "operation_pending", message: new RegExp(`^operation_pending: Request ${other} holds the nonce`) });
+  assert.deepEqual((await review()).approval, exact.approval);
+  chain.nonce = 2n; chain.settled = true;
+  assert.equal((await f.service.operation(other)).status, "confirmed");
+  await assert.rejects(f.service.send("transfer", approvedArgs), { code: "validation_failed" });
+  assert.equal((await review()).userOpHash, exact.userOpHash);
+  assert.equal(f.submissions.length, 1);
+});
+
+test("a nonce rollback during the final balance read keeps the exact approval for retry", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state, balances = f.chain.balances.bind(f.chain);
+  const simulate = f.chain.simulate.bind(f.chain);
+  const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  const review = async () => (await f.service.review(id)).records[0];
+  let nonce = 1n, simulated = false;
+  f.chain.state = async () => ({ ...await state(), nonce, deployed: true });
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  await f.service.approve(id, password, digest(await review()));
+  const exact = await review();
+  // The rollback shows from the balance read after simulation, so only the final account read sees it.
+  f.chain.simulate = async validated => { await simulate(validated); simulated = true; };
+  f.chain.balances = async (...input) => { const read = await balances(...input); if (simulated) nonce = 0n; return read; };
+
+  await assert.rejects(f.service.send("transfer", intent), {
+    code: "operation_pending", message: /never a repeat of a recorded request under a new request ID; once it settles, retry this request$/,
+  });
+  const postponed = await review();
+  assert.equal(postponed.status, "approval_required");
+  assert.deepEqual(postponed.approval, exact.approval);
+  assert.equal(f.submissions.length, 0);
+
+  nonce = 1n; simulated = false;
+  f.chain.balances = balances;
+  assert.equal((await f.service.send("transfer", intent)).status, "submitted");
+  assert.equal((await review()).userOpHash, exact.userOpHash);
+});
+
+test("a block a reorg removed under the expired-approval read keeps the request", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state;
+  const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  const review = async () => (await f.service.review(id)).records[0];
+  let missing = false;
+  f.chain.state = async () => {
+    if (missing) { missing = false; throw new ResourceNotFoundRpcError(new Error("Resource not found")); }
+    return { ...await state(), nonce: 1n, deployed: true };
+  };
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  await f.service.approve(id, password, digest(await review()));
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    journal.data.records[0].approval.expiresAt = 1; await journal.save();
+  });
+  const expired = await review();
+  missing = true;
+  await assert.rejects(f.service.send("transfer", intent), { code: "rpc_unavailable" });
+  assert.equal((await review()).status, "approval_required");
+  assert.deepEqual((await review()).approval, expired.approval);
+  // Once the read succeeds, an unchanged operation ends as expired.
+  assert.equal((await f.service.send("transfer", intent)).status, "expired");
+});
+
+test("a review cleared after an account change tells a polling client to retry with the same request ID", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state, simulate = f.chain.simulate.bind(f.chain);
+  const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  const review = async () => (await f.service.review(id)).records[0];
+  let nonce = 1n;
+  f.chain.state = async () => ({ ...await state(), nonce, deployed: true });
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  // A fresh review has its own guidance, and none of this.
+  assert.equal((await f.service.operation(id)).next_action, undefined);
+  await f.service.approve(id, password, digest(await review()));
+  f.chain.simulate = async validated => { await simulate(validated); nonce = 2n; };
+  await assert.rejects(f.service.send("transfer", intent), { code: "approval_required", message: /Account state changed/ });
+  const status = await f.service.operation(id);
+  assert.equal(status.status, "approval_required");
+  assert.match(status.next_action, /Retry with the same request ID to review the current operation/);
+  f.chain.simulate = simulate;
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  assert.equal((await review()).nonce, "2");
+  assert.equal((await f.service.operation(id)).next_action, undefined);
+});
+
+test("an account change during a retry keeps an approval whose nonce another request was signed on", async t => {
+  const c = await takenNonceFixture(t), { f, other, approvedArgs, review, chain } = c;
+  assert.equal((await f.service.send("transfer", args(other))).status, "submitted");
+  await settleAndArchive(c);
+  // A reorg frees nonce 1 again, so the approved bytes match the account, then the nonce moves during simulation.
+  chain.nonce = 1n;
+  const exact = await review(), simulate = f.chain.simulate.bind(f.chain);
+  f.chain.simulate = async validated => { await simulate(validated); chain.nonce = 2n; };
+  // Nothing settles that a retry could wait for, so the request fails rather than telling status to retry this ID.
+  await assert.rejects(f.service.send("transfer", approvedArgs), { code: "validation_failed", message: new RegExp(`Request ${other} was signed on the nonce.*new request ID`) });
+  assert.deepEqual((await review()).approval, exact.approval);
+  const status = await f.service.operation(c.approved);
+  assert.equal(status.status, "failed");
+  assert.equal(status.next_action, undefined);
+  f.chain.simulate = simulate;
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "failed");
+  assert.equal((await review()).userOpHash, exact.userOpHash);
+  assert.equal(f.submissions.length, 1);
+});
+
+test("an approval granted after another request signed on its nonce is marked, so it is never rebuilt", async t => {
+  const f = await fixture(t), approved = randomUUID(), other = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, settled = false;
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => blockHash;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled && record.requestId === other
+    ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash } : undefined;
+  const approvedArgs = { ...args(approved), to: "0x0000000000000000000000000000000000000003" };
+  const review = async () => (await f.service.review(approved)).records[0];
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "approval_required");
+  // The other request signs on nonce 1 first; the account nonce has not moved yet, so approval still succeeds.
+  assert.equal((await f.service.send("transfer", args(other))).status, "submitted");
+  await f.service.approve(approved, password, digest(await review()));
+  const exact = await review();
+  assert.equal(exact.nonceTakenBy, other);
+  nonce = 2n; settled = true;
+  assert.equal((await f.service.operation(other)).status, "confirmed");
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    journal.data.records = journal.data.records.filter(r => r.requestId !== other);
+    await journal.save();
+  });
+  await assert.rejects(f.service.send("transfer", approvedArgs), { code: "validation_failed", message: /new request ID/ });
+  assert.equal((await review()).userOpHash, exact.userOpHash);
+  assert.equal(f.submissions.length, 1);
+});
+
+test("a rollback a refused simulation's later read shows does not drop the exact approval", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state;
+  const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  const review = async () => (await f.service.review(id)).records[0];
+  let refused = false, reads = 0;
+  // Only the second read after the refusal shows the rollback; one read decides both the rollback wait and the stale check.
+  f.chain.state = async () => {
+    const rolled = refused && ++reads > 1;
+    return { ...await state(), nonce: rolled ? 0n : 1n, block: rolled ? 13n : 12n, deployed: true };
+  };
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  await f.service.approve(id, password, digest(await review()));
+  const exact = await review();
+  f.chain.simulate = async () => { refused = true; throw new WalletError("simulation_failed", "AA25 invalid account nonce"); };
+  await assert.rejects(f.service.send("transfer", intent), { code: "simulation_failed" });
+  assert.equal(reads, 1);
+  const kept = await review();
+  assert.deepEqual(kept.approval, exact.approval);
+  assert.equal(kept.userOpHash, exact.userOpHash);
+  assert.equal(f.submissions.length, 0);
+});
+
+test("a gas estimate the bundler rejects because the account moved keeps the review retryable", async t => {
+  for (const moved of [true, false]) await t.test(moved ? "account moved" : "account unchanged", async t => {
+    const f = await fixture(t), id = randomUUID(), state = f.chain.state, build = f.chain.build.bind(f.chain);
+    const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+    const review = async () => (await f.service.review(id)).records[0];
+    let nonce = 1n;
+    f.chain.state = async () => ({ ...await state(), nonce, deployed: true });
+    assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+    f.chain.build = async () => { if (moved) nonce = 2n; throw new BundlerEstimateRejectedError("AA25 invalid account nonce"); };
+    if (moved) {
+      await assert.rejects(f.service.send("transfer", intent), { code: "approval_required", message: /Account state changed\. Retry with the same request ID/ });
+      assert.equal((await review()).status, "approval_required");
+      f.chain.build = build;
+      assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+      assert.equal((await review()).nonce, "2");
+    } else {
+      await assert.rejects(f.service.send("transfer", intent));
+      assert.equal((await review()).status, "failed");
+    }
+    assert.equal(f.submissions.length, 0);
+  });
+});
+
+test("a review an earlier build saved without its policy digest is not read as cleared", async t => {
+  const f = await fixture(t), id = randomUUID();
+  const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    delete journal.data.records[0].reviewPolicyDigest; await journal.save();
+  });
+  const status = await f.service.operation(id);
+  assert.ok(status.reasons.length);
+  assert.equal(status.next_action, undefined);
+});
+
+test("rebuilding after a policy change voided the approval clears the nonce marker", async t => {
+  const c = await takenNonceFixture(t), { f, other, approvedArgs, review } = c;
+  assert.equal((await f.service.send("transfer", args(other))).status, "submitted");
+  await settleAndArchive(c);
+  assert.equal((await review()).nonceTakenBy, other);
+  await f.service.configure({ ...limits, maxSlippageBps: 40 }, password, false, digest((await f.service.review()).records));
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "approval_required");
+  const rebuilt = await review();
+  assert.equal(rebuilt.nonce, "2");
+  assert.equal(rebuilt.nonceTakenBy, undefined);
+});
+
+test("an approval without a nonce marker, as an earlier build wrote it, is still not rebuilt once its nonce was used", async t => {
+  const c = await takenNonceFixture(t), { f, other, approvedArgs, review, chain } = c;
+  assert.equal((await f.service.send("transfer", args(other))).status, "submitted");
+  chain.nonce = 2n; chain.settled = true;
+  assert.equal((await f.service.operation(other)).status, "confirmed");
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    delete journal.data.records.find(r => r.requestId === c.approved).nonceTakenBy; await journal.save();
+  });
+  const exact = await review();
+  await assert.rejects(f.service.send("transfer", approvedArgs), { code: "validation_failed" });
+  assert.equal((await review()).userOpHash, exact.userOpHash);
+  assert.equal(f.submissions.length, 1);
+});
+
+test("a lagging read right after simulation keeps the exact approval", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state, simulate = f.chain.simulate.bind(f.chain);
+  const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  const review = async () => (await f.service.review(id)).records[0];
+  let lagging = false;
+  // A lagging RPC answers from an earlier block, which still shows the previous nonce.
+  f.chain.state = async () => ({ ...await state(), ...(lagging ? { nonce: 0n, block: 11n } : { nonce: 1n, block: 12n }), deployed: true });
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  await f.service.approve(id, password, digest(await review()));
+  const exact = await review();
+  f.chain.simulate = async validated => { await simulate(validated); lagging = true; };
+  await assert.rejects(f.service.send("transfer", intent), { code: "rpc_unavailable" });
+  assert.deepEqual((await review()).approval, exact.approval);
+  lagging = false; f.chain.simulate = simulate;
+  assert.equal((await f.service.send("transfer", intent)).status, "submitted");
+  assert.equal((await review()).userOpHash, exact.userOpHash);
+});
+
 test("a block a reorg removed under any snapshot read keeps the exact approval", async t => {
   // -32001 is neither a transport failure nor a disagreement, yet like them it says nothing about the request.
-  for (const read of ["first state", "final state", "balances"]) {
+  for (const read of ["first state", "final state", "signing state", "balances"]) {
     const f = await fixture(t), id = randomUUID(), state = f.chain.state, balances = f.chain.balances.bind(f.chain);
     const simulate = f.chain.simulate.bind(f.chain);
     const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
     const review = async () => (await f.service.review(id)).records[0];
-    let armed = false, simulated = false;
+    let armed = false, simulated = false, afterSimulation = 0;
     const missing = () => { armed = false; return new ResourceNotFoundRpcError(new Error("Resource not found")); };
     f.chain.state = async () => {
-      if (armed && (read === "first state" || (read === "final state" && simulated))) throw missing();
+      const reads = armed && simulated ? ++afterSimulation : 0;
+      // The signing state is the account recheck after the balance reads, the second read after simulation.
+      if (armed && (read === "first state" || (read === "final state" && reads === 1) || (read === "signing state" && reads === 2))) throw missing();
       return { ...await state(), nonce: 1n, deployed: true };
     };
     f.chain.balances = async (...input) => {
@@ -939,7 +1332,7 @@ test("a block a reorg removed under any snapshot read keeps the exact approval",
     assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
     await f.service.approve(id, password, digest(await review()));
     const exact = await review();
-    armed = true; simulated = false;
+    armed = true; simulated = false; afterSimulation = 0;
 
     await assert.rejects(f.service.send("transfer", intent), { code: "rpc_unavailable" }, read);
     const postponed = await review();
