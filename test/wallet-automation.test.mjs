@@ -34,6 +34,16 @@ test("dust in a token the policy does not list does not block spending", async t
   assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
 });
 
+test("an unreadable unlisted balance does not block an unrelated transfer", async t => {
+  const f = await fixture(t), balances = f.chain.balances;
+  const weth = MAINNET.manifest.canonicalTokens.WETH.address.toLowerCase();
+  f.chain.balances = async (wallet, tokens, block) => {
+    assert.ok(!tokens.some(token => token.toLowerCase() === weth), "unrelated WETH balance must not be read");
+    return balances(wallet, tokens, block);
+  };
+  assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
+});
+
 test("spending an unlisted pinned token still requires exact-operation approval", async t => {
   const f = await fixture(t), id = randomUUID();
   const weth = MAINNET.manifest.canonicalTokens.WETH.address.toLowerCase();
@@ -41,7 +51,12 @@ test("spending an unlisted pinned token still requires exact-operation approval"
   const nativeToken = f.chain.token;
   f.chain.token = ref => ref === "WETH" ? Promise.resolve({ address: weth, decimals: 18 }) : nativeToken(ref);
   const balances = f.chain.balances;
-  f.chain.balances = async (...params) => ({ ...await balances(...params), [weth]: "1000" });
+  f.chain.balances = async (...params) => {
+    const result = await balances(...params);
+    assert.ok(Object.hasOwn(result, weth), "the exact input balance must be read");
+    result[weth] = "1000";
+    return result;
+  };
   f.chain.build = async (wallet, intent, state) => {
     const built = unsigned(wallet, intent, state);
     const data = encodeFunctionData({ abi: erc20Abi, functionName: "transfer", args: [intent.to, BigInt(intent.amount)] });
