@@ -1,3 +1,4 @@
+import { MAX_RECORDED_X402_TERMS_CHARS } from "../x402/request.js";
 import { registryApprovalSchema } from "../agent-registry.js";
 import { createHmac, hkdfSync, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
@@ -17,7 +18,7 @@ const hash = z.string().regex(/^0x[0-9a-f]{64}$/);
  */
 export const x402IntentSchema = z.strictObject({
   url: z.string().max(2048), origin: z.string().max(256), method: z.enum(["GET", "POST"]), request: hash, maxAmount: uint,
-  accepted: z.string().max(8192), resource: z.string().max(8192).optional(),
+  accepted: z.string().max(MAX_RECORDED_X402_TERMS_CHARS), resource: z.string().max(MAX_RECORDED_X402_TERMS_CHARS).optional(),
   paymentId: hash, validUntil: z.number().int().positive(),
 });
 export const intentSchema = z.strictObject({
@@ -280,7 +281,10 @@ export class Journal {
     const content = canonicalJson({ data: this.data, mac: Journal.mac(this.session, this.data) });
     this.bytes = Buffer.byteLength(content);
     if (this.bytes > JOURNAL_MAX_BYTES) throw new WalletError("wallet_recovery_required", "Operation journal is full; existing history was preserved");
-    await replacePrivate(join(this.session.directory, "operations", "journal.json"), content, point => this.session.checkpoint?.(`journal_${this.data.records.at(-1)?.status ?? "empty"}:${point}`) ?? Promise.resolve());
+    await replacePrivate(join(this.session.directory, "operations", "journal.json"), content, {
+      beforeRetry: () => this.session.assertOwned(),
+      checkpoint: point => this.session.checkpoint?.(`journal_${this.data.records.at(-1)?.status ?? "empty"}:${point}`) ?? Promise.resolve(),
+    });
     await this.session.checkpoint?.(`journal_${this.data.sequence}_${this.data.records.at(-1)?.status ?? "empty"}`);
   }
   private compactMainHistory(): boolean {
