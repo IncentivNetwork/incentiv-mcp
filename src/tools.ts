@@ -359,7 +359,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     {
       title: "Get portfolio",
       description:
-        "Get all token balances (native CENT + ERC-20s) for the agent account (or a given address), with USD prices where available. If discovery_available is false, the explorer could not list the account's tokens and only the canonical and already known tokens were checked.",
+        "Get native and canonical token balances plus ERC-20 holdings discovered by the explorer, with USD prices where available. A warning indicates failed or incomplete discovery.",
       inputSchema: {
         address: z.string().describe("Account address (0x...)"),
       },
@@ -367,41 +367,34 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     },
     wrap(async (args: { address?: string }) => {
       const address = await ctx.resolveAccount(args.address);
-      const known = await ctx.knownTokens();
-
-      // The explorer lists which tokens are held; balances come from chain.
-      let held: string[] = [];
-      let discoveryAvailable = true;
-      try {
-        const { items } = await ctx.indexer.accountAssets(address);
-        held = items
-          .map((i) => String((i as Record<string, unknown>).assetId ?? ""))
-          .filter((a) => isAddress(a));
-      } catch {
-        // The cached token list also comes from the explorer and can be empty during the same outage,
-        // so always check the canonical tokens and WCENT, which are read from chain alone.
-        discoveryAvailable = false;
-        held = [
-          ...Object.values(cfg.manifest.canonicalTokens).map(t => t.address),
-          cfg.manifest.contracts.wcent.address,
-          ...known.filter(t => t.address !== NATIVE).map(t => t.address),
-        ];
+      const [discovery, known] = await Promise.all([
+        ctx.indexer.accountAssets(address).catch(() => undefined),
+        ctx.knownTokens(),
+      ]);
+      const held = discovery?.items.map(item => item.assetId) ?? [];
+      const pinned = [
+        ...Object.values(cfg.manifest.canonicalTokens).map(token => token.address),
+        cfg.manifest.contracts.wcent.address,
+      ];
+      // Always check pinned holdings, including when the explorer is reachable but behind the chain.
+      const fallback = !discovery || discovery.truncated ? known.filter(token => token.address !== NATIVE).map(token => token.address) : [];
+      const tokens = [...new Set([...held, ...pinned, ...fallback].map(token => token.toLowerCase()))];
+      const balances: bigint[] = [];
+      const batchSize = 200;
+      for (let start = 0; start < tokens.length; start += batchSize) {
+        const batch = tokens.slice(start, start + batchSize);
+        balances.push(...await ctx.client.readContract({
+          address: cfg.manifest.contracts.bulkBalanceReader.address,
+          abi: bulkBalanceReaderAbi,
+          functionName: "readBalances",
+          args: [address, batch.map(token => getAddress(token))],
+        }));
       }
-      const tokens = [...new Set(held.map((h) => h.toLowerCase()))];
-      const balances = tokens.length
-        ? await ctx.client.readContract({
-            address: cfg.manifest.contracts.bulkBalanceReader.address,
-            abi: bulkBalanceReaderAbi,
-            functionName: "readBalances",
-            args: [address, tokens.map((t) => getAddress(t))],
-          })
-        : [];
       const native = await ctx.client.getBalance({ address });
 
       const positions: Record<string, unknown>[] = [];
       let totalUsd = 0;
       let pricedCount = 0;
-      const nativeInfo = ctx.nativeToken();
       positions.push({
         token: cfg.identity.nativeSymbol,
         type: "native",
@@ -413,7 +406,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         if (bal === 0n) continue;
         let info;
         try {
-          info = await ctx.resolveToken(tokens[i]);
+          info = await ctx.resolveToken(tokens[i], { loadExplorer: false });
         } catch {
           // Not ERC-20 shaped; report the raw balance.
           positions.push({ token: tokens[i], balance: bal.toString(), note: "non-ERC20 asset (raw balance)" });
@@ -444,10 +437,12 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           pricedCount > 0
             ? "USD values cover only tokens with a known price."
             : "No USD prices are available for these tokens (the explorer reports no exchange rates on this chain); balances are exact, values are not shown.",
-        discovery_available: discoveryAvailable,
-        warning: discoveryAvailable
-          ? undefined
-          : "The explorer could not list this account's tokens, so only the canonical tokens and tokens already known to this server were checked. Other tokens the account holds may be missing; do not treat their absence as a zero balance.",
+        discovery_available: discovery !== undefined,
+        warning: !discovery
+          ? "The explorer could not list this account's tokens. Canonical and known tokens were checked. Other holdings may be missing."
+          : discovery.truncated
+            ? "Explorer token discovery reached its limit. Discovered, canonical and known tokens were checked. Other holdings may be missing."
+            : undefined,
         explorer: ctx.explorerAddress(address),
       });
     }),

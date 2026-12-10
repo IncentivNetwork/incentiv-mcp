@@ -86,17 +86,21 @@ export class IndexerClient {
   }
 
   /** Follow cursor pagination up to `max` items. */
-  private async getPaged(path: string, params: Rec, max: number): Promise<Rec[]> {
+  private async getPaged(path: string, params: Rec, max: number, requireCompletePages = false): Promise<Rec[]> {
     const out: Rec[] = [];
     let cursor: Rec | undefined;
     for (let page = 0; page < 200 && out.length < max; page++) {
       const body = await this.get(path, { ...params, ...(cursor ?? {}) });
-      const batch = Array.isArray(body.items) ? (body.items as Rec[]) : [];
-      out.push(...batch);
-      const next = body.next_page_params;
-      if (!next || batch.length === 0) break;
+      const batch = Array.isArray(body?.items) ? (body.items as Rec[]) : undefined;
+      const next = body?.next_page_params;
+      if (requireCompletePages && (!batch || (next != null && (
+        !batch.length || typeof next !== "object" || Array.isArray(next) || !Object.keys(next).length
+      )))) throw new Error("Explorer returned an invalid list or pagination cursor");
+      if (batch) out.push(...batch);
+      if (!next || !batch?.length) return out.slice(0, max);
       cursor = next as Rec;
     }
+    if (requireCompletePages && cursor && out.length < max) throw new Error("Explorer pagination did not finish");
     return out.slice(0, max);
   }
 
@@ -142,11 +146,15 @@ export class IndexerClient {
   // Accounts
   async accountAssets(address: string, max = 200) {
     // ERC-20 holdings only.
-    const raw = await this.getPaged(`/addresses/${address}/tokens`, { type: "ERC-20" }, max);
+    const raw = await this.getPaged(`/addresses/${address}/tokens`, { type: "ERC-20" }, max + 1, true);
     return {
       total: undefined as number | undefined,
-      items: raw.map((r) => {
-        const token = (r.token ?? {}) as Rec;
+      truncated: raw.length > max,
+      items: raw.slice(0, max).map((r) => {
+        const token = (r?.token ?? {}) as Rec;
+        if (typeof token.address_hash !== "string" || !isAddress(token.address_hash) || token.address_hash.toLowerCase() === zeroAddress) {
+          throw new Error("Explorer returned a holding without a valid token address");
+        }
         return {
           assetId: token.address_hash,
           symbol: token.symbol,

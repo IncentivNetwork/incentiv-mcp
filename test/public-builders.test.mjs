@@ -62,23 +62,66 @@ test("get_portfolio still reports canonical tokens, and says discovery failed, w
   const weth = MAINNET.manifest.canonicalTokens.WETH.address;
   const down = async () => { throw new Error("explorer unavailable"); };
   ctx.indexer.listAssets = down; ctx.indexer.accountAssets = down;
-  let requested = [];
-  const read = ctx.client.readContract;
-  ctx.client.readContract = async call => {
-    if (call.functionName !== "readBalances") return read(call);
-    requested = call.args[1];
-    return requested.map(token => token.toLowerCase() === weth.toLowerCase() ? 5n * 10n ** 18n : 0n);
+  const requested = [];
+  const readBalances = ctx => {
+    const read = ctx.client.readContract;
+    ctx.client.readContract = async call => {
+      if (call.functionName !== "readBalances") return read(call);
+      requested.push(...call.args[1]);
+      return call.args[1].map(token => token.toLowerCase() === weth.toLowerCase() ? 5n * 10n ** 18n : 0n);
+    };
   };
+  readBalances(ctx);
   const portfolio = data(await (await connect(t, ctx)).callTool({ name: "get_portfolio", arguments: { address: account } }));
   assert.equal(portfolio.discovery_available, false);
   assert.match(portfolio.warning, /could not list/);
   for (const pin of Object.values(MAINNET.manifest.canonicalTokens)) assert.ok(requested.some(token => token.toLowerCase() === pin.address.toLowerCase()), pin.address);
+  assert.ok(requested.includes(getAddress(MAINNET.manifest.contracts.wcent.address)));
   assert.ok(portfolio.positions.some(p => p.address?.toLowerCase() === weth.toLowerCase()));
-  // With the explorer up, the result says nothing is missing.
+
   const { ctx: healthy } = context();
+  readBalances(healthy);
   const complete = data(await (await connect(t, healthy)).callTool({ name: "get_portfolio", arguments: { address: account } }));
   assert.equal(complete.discovery_available, true);
   assert.equal(complete.warning, undefined);
+  assert.ok(complete.positions.some(p => p.address?.toLowerCase() === weth.toLowerCase()));
+});
+
+test("get_portfolio distinguishes truncated discovery from an invalid explorer response", async t => {
+  const { ctx } = context();
+  const indexer = new IndexerClient("https://explorer.example.test/api/v2");
+  ctx.indexer.accountAssets = indexer.accountAssets.bind(indexer);
+  const holdings = Array.from({ length: 201 }, (_, i) => ({
+    token: { address_hash: "0x" + (1000 + i).toString(16).padStart(40, "0") },
+  }));
+  let malformed = false;
+  t.mock.method(globalThis, "fetch", async url => {
+    const next = new URL(url).searchParams.has("page");
+    if (malformed && next) return Response.json({ error: "busy" });
+    return Response.json(next
+      ? { items: holdings.slice(200), next_page_params: null }
+      : { items: holdings.slice(0, 200), next_page_params: { page: 2 } });
+  });
+  const batches = [];
+  ctx.client.readContract = async ({ functionName, args }) => {
+    assert.equal(functionName, "readBalances");
+    batches.push(args[1]);
+    return args[1].map(() => 0n);
+  };
+  const client = await connect(t, ctx);
+  const portfolio = async () => data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }));
+  const partial = await portfolio();
+  assert.equal(partial.discovery_available, true);
+  assert.match(partial.warning, /reached its limit/);
+  assert.ok(batches.length > 1);
+  assert.ok(batches.every(batch => batch.length <= 200));
+  assert.ok(batches.flat().includes(getAddress(holdings[199].token.address_hash)));
+  assert.ok(batches.flat().includes(getAddress(indivisible)));
+
+  malformed = true;
+  const unavailable = await portfolio();
+  assert.equal(unavailable.discovery_available, false);
+  assert.match(unavailable.warning, /could not list/);
 });
 
 function data(response) {
