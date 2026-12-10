@@ -1679,7 +1679,7 @@ test("the archive reports the size of the last committed journal after a settlem
     assert.equal(journal.data.sequence, before.sequence);
   });
 
-  control.point = "renamed";
+  control.point = "directory_flushed";
   const committed = await archive(), after = await opened();
   assert.equal(committed.journal_bytes, after.bytes);
   assert.ok(after.bytes > before.bytes);
@@ -1729,10 +1729,12 @@ test("only a system error counts as a failed status write", async t => {
   await f.service.send("transfer", args(id));
   f.setReceipt({ transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n });
   control.failing = status => status === "confirmed";
-  // Node marks its own errors with a code but no errno. Such a defect is handled as a failed lookup, not absorbed.
+  // Node marks its own errors with a code but no errno. Such a defect fails the call, rather than reading as a failed
+  // lookup that would record submission_unknown.
   for (const error of [new TypeError("defect"), Object.assign(new TypeError("defect"), { code: "ERR_INVALID_ARG_TYPE" })]) {
     control.error = error;
-    assert.equal((await f.service.operation(id)).status, "submission_unknown");
+    await assert.rejects(f.service.operation(id), { code: "wallet_recovery_required" });
+    assert.equal(await f.store.session(async s => (await Journal.open(s)).data.records[0].status), "submitted");
   }
   assert.equal(control.failures, 2);
   control.failing = () => false;
@@ -1750,8 +1752,8 @@ test("an immutable wallet error after a journal rename still propagates", async 
   assert.equal((await f.service.operation(id)).status, "confirmed");
 });
 
-test("a settlement write that fails after replacing the journal is reported, since the journal holds it", async t => {
-  for (const point of ["renamed", "saved"]) await t.test(point, async t => {
+test("a settlement write that fails after the replaced journal is flushed is reported, since the journal holds it", async t => {
+  for (const point of ["directory_flushed", "saved"]) await t.test(point, async t => {
   const { f, control } = await failingWrites(t), id = randomUUID(), transactionHash = `0x${"22".repeat(32)}`;
   assert.equal((await f.service.send("transfer", args(id))).status, "submitted");
   f.setReceipt({ transactionHash, success: true, actualGasCost: 100n });
@@ -1764,6 +1766,23 @@ test("a settlement write that fails after replacing the journal is reported, sin
   control.failing = () => false;
   assert.equal((await f.service.review(id)).records[0].status, "confirmed");
   });
+});
+
+test("a settlement write that fails before the replaced journal is flushed is not reported", async t => {
+  // A crash before the directory is flushed can bring back the old journal, so the rename alone does not count.
+  const { f, control } = await failingWrites(t), id = randomUUID(), transactionHash = `0x${"22".repeat(32)}`;
+  assert.equal((await f.service.send("transfer", args(id))).status, "submitted");
+  f.setReceipt({ transactionHash, success: true, actualGasCost: 100n });
+  control.point = "renamed";
+  control.failing = status => status === "confirmed";
+  const result = await f.service.operation(id);
+  assert.equal(control.failures, 1);
+  assert.equal(result.status, "submitted");
+  assert.equal(result.transaction_hash, undefined);
+  control.failing = () => false;
+  const recorded = await f.service.operation(id);
+  assert.equal(recorded.status, "confirmed");
+  assert.equal(recorded.transaction_hash, transactionHash);
 });
 
 test("a status that could not be saved is not reported, whatever change it was", async t => {

@@ -249,6 +249,8 @@ export class WalletService {
           // The mark only retires rechecks, so a failed write is undone and a later call marks these settlements again.
           for (const { r, sequence } of finalized) { delete r.settlementFinal; r.sequence = sequence; }
           journal.data.sequence = sequence;
+          // Optional maintenance waits too, so the same disk error cannot fail this call through another write.
+          maintenanceDeferred.add(journal);
         });
       }
       return balances;
@@ -312,15 +314,17 @@ export class WalletService {
       // A status is reported only once the journal holds it. If its write fails, the record returns to the copy last
       // written, which also drops search progress past a settlement, and the next reconciliation writes it again.
       let journaled = structuredClone(r);
+      // A save that fails other than as a system error is a defect, not a failed lookup, so it ends the call.
+      let writeFailed = false;
       const write = async (change: () => Promise<unknown>): Promise<boolean> => {
         const sequence = journal.data.sequence;
         try { await change(); } catch (error) {
-          // A write that failed after replacing the journal left it holding the change.
+          // A write that failed once the replaced journal was flushed left it holding the change.
           if (!isCommittedWriteError(error)) {
             restoreRecord(r, journaled);
             journal.data.sequence = sequence;
             // Only a system error (errno) is absorbed, so a full disk stops neither this call nor the other requests.
-            if (!systemError(error)) throw error;
+            if (!systemError(error)) { writeFailed = true; throw error; }
             unrecorded.add(r);
             return false;
           }
@@ -410,13 +414,13 @@ export class WalletService {
           await journal.transition(r, receipt.success ? "confirmed" : "reverted");
         });
       } catch (error) {
-        if (error instanceof WalletError && !(error instanceof RpcDisagreementError)) throw error;
+        if (writeFailed || (error instanceof WalletError && !(error instanceof RpcDisagreementError))) throw error;
         if (r.status === "submitted" && r.intent.kind !== "x402_payment") await write(submissionUnknown);
       }
     }
     // When a status could not be written, defer optional maintenance so another write failure cannot hide
     // the journaled result. A later reconciliation can write the status and compact the journal.
-    if (!unrecorded.size) await compactX402(journal);
+    if (!unrecorded.size && !maintenanceDeferred.has(journal)) await compactX402(journal);
     return unrecorded;
   }
   /** Only a canonical event for this account and full nonce can settle a request using a different hash. */
@@ -2067,6 +2071,8 @@ function unpaidHttpFailure(response: HttpResponse, siteListed: boolean, withheld
  * spend keeps its original time instead of counting against the daily limit for another day.
  */
 const sameSettlement = (r: OperationRecord, blockHash: Hex | undefined) => r.consumedAt !== undefined && blockHash !== undefined && blockHash === r.settledBlockHash;
+/** Sessions whose optional journal maintenance waits for a later call, after a write that could not be made. */
+const maintenanceDeferred = new WeakSet<Journal>();
 /** A failed system call (errno), such as a write to a full disk, rather than a refusal or a defect. */
 const systemError = (error: unknown) => !(error instanceof WalletError) && typeof (error as { errno?: unknown } | undefined)?.errno === "number";
 /** Puts `r` back as `copy` holds it, in place, so every reference to the record sees the journaled state. */

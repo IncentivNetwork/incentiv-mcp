@@ -199,15 +199,15 @@ export async function replacePrivate(path: string, content: string | Buffer, {
     await unlink(temporary).catch(() => {});
     throw error;
   }
-  try {
-    await checkpoint?.("renamed");
-    await syncDirectory(dirname(path)); await checkpoint?.("directory_flushed");
-  } catch (error) { throw committedError(error); }
+  // Until the directory is flushed a crash can bring back the old file, so a failure up to then is not a completed write.
+  await checkpoint?.("renamed");
+  await syncDirectory(dirname(path));
+  try { await checkpoint?.("directory_flushed"); } catch (error) { throw committedError(error); }
 }
 
 const committedErrors = new WeakSet<object>();
 
-/** Preserve an error's identity and type when it is raised after the file is replaced. */
+/** Preserve an error's identity and type when it is raised after the replaced file is durable. */
 export function committedError(error: unknown): object {
   const marked = error !== null && typeof error === "object"
     ? error : new Error("The write completed, then a later step failed", { cause: error });

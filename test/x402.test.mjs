@@ -1967,14 +1967,20 @@ test("a failed write marking a settlement final is retried later and fails no ca
   await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: id });
   await f.settle({ success: true, actualGasCost: 1n, transactionHash: `0x${"ab".repeat(32)}`, blockNumber: 98n });
   assert.equal((await f.service.operation(id)).status, "confirmed");
+  // An expired price-check binding gives x402 compaction something to write after the failed mark.
+  const probe = { requestId: randomUUID(), request: digest(id), outcome: "payment_required", at: Date.now() - 2 * 86_400_000 };
+  await f.store.session(async s => { const journal = await Journal.open(s); journal.data.probes = [probe]; await journal.save(); });
+  const probes = () => f.store.session(async s => (await Journal.open(s)).data.probes);
   head = 226n;
   control.failing = () => true;
   assert.equal((await f.service.operation(id)).status, "confirmed");
   assert.equal(control.failures, 1);
   assert.equal((await f.records())[0].settlementFinal, undefined);
+  assert.deepEqual(await probes(), [probe]);
   control.failing = () => false;
   assert.equal((await f.service.operation(id)).status, "confirmed");
   assert.equal((await f.records())[0].settlementFinal, true);
+  assert.deepEqual(await probes(), []);
 });
 
 test("ordinary reconciliation restores a rolled-back payment's reservation before any new spend", async t => {
