@@ -1936,6 +1936,47 @@ test("an interrupted payment whose new status cannot be saved is not offered a s
   assert.equal((await f.service.operation(id)).status, "submission_unknown");
 });
 
+/** A write fails before it replaces the journal while `failing(status)` holds for the journal's last record. */
+const failingCheckpoint = control => async point => {
+  const status = /^journal_([a-z_]+):temporary_flushed$/.exec(point)?.[1];
+  if (status && control.failing(status)) { control.failures++; throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC", errno: -28, syscall: "write" }); }
+};
+
+test("a signed payment whose spent-lane status cannot be written stays signed until it can", async t => {
+  const control = { failing: () => false, failures: 0 };
+  const f = await x402Fixture(t, { checkpoint: failingCheckpoint(control) }), id = randomUUID(), http = f.service.http;
+  const { NOT_SENT } = await import("../src/x402/http.ts");
+  f.service.http = async req => {
+    if (!req.headers?.["payment-signature"]) return http(req);
+    throw Object.defineProperty(new Error("connect failed"), NOT_SENT, { value: true });
+  };
+  await assert.rejects(f.service.payX402({ url: URL_, max_amount: "0.05", request_id: id }), { code: "x402_request_failed" });
+  await f.settle(undefined); // The lane is used, and no receipt is found yet.
+  control.failing = status => status === "submission_unknown";
+  assert.equal((await f.service.operation(id)).status, "signed");
+  assert.equal(control.failures, 1);
+  control.failing = () => false;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+});
+
+test("a failed write marking a settlement final is retried later and fails no call", async t => {
+  const control = { failing: () => false, failures: 0 };
+  const f = await x402Fixture(t, { checkpoint: failingCheckpoint(control) }), id = randomUUID(), state = f.chain.state;
+  let head = 100n;
+  f.chain.state = async (...args) => ({ ...(await state(...args)), deployed: true, block: head });
+  await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: id });
+  await f.settle({ success: true, actualGasCost: 1n, transactionHash: `0x${"ab".repeat(32)}`, blockNumber: 98n });
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  head = 226n;
+  control.failing = () => true;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  assert.equal(control.failures, 1);
+  assert.equal((await f.records())[0].settlementFinal, undefined);
+  control.failing = () => false;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  assert.equal((await f.records())[0].settlementFinal, true);
+});
+
 test("ordinary reconciliation restores a rolled-back payment's reservation before any new spend", async t => {
   const f = await x402Fixture(t), state = f.chain.state, id = randomUUID();
   f.chain.state = async (...args) => ({ ...(await state(...args)), deployed: true, block: 100n });

@@ -1555,6 +1555,40 @@ test("a settlement whose journal write fails is not reported, and the next call 
   });
 });
 
+test("a signed request's status writes are rolled back one at a time when they fail", async t => {
+  const signed = async t => {
+    const { f, control } = await failingWrites(t), id = randomUUID(), state = f.chain.state, submit = f.service.submit;
+    let nonce = 0n;
+    f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+    f.service.submit = async () => {}; // The process stops between signing and submission.
+    assert.equal((await f.service.send("transfer", args(id))).status, "signed");
+    f.service.submit = submit;
+    nonce = 1n;
+    return { f, control, id };
+  };
+
+  await t.test("a failed submission_unknown write keeps the request signed", async t => {
+    const { f, control, id } = await signed(t);
+    control.failing = status => status === "submission_unknown";
+    assert.equal((await f.service.operation(id)).status, "signed");
+    assert.equal(control.failures, 1);
+    control.failing = () => false;
+    assert.equal((await f.service.operation(id)).status, "submission_unknown");
+  });
+
+  await t.test("a failed settlement after a written status returns to the written status", async t => {
+    const { f, control, id } = await signed(t);
+    f.setReceipt({ transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n });
+    control.failing = status => status === "confirmed";
+    // submission_unknown is written first, so the failed settlement leaves the request there, not at signed.
+    assert.equal((await f.service.operation(id)).status, "submission_unknown");
+    assert.equal(control.failures, 1);
+    assert.equal((await f.service.review(id)).records[0].status, "submission_unknown");
+    control.failing = () => false;
+    assert.equal((await f.service.operation(id)).status, "confirmed");
+  });
+});
+
 test("a retry whose settlement write fails returns the request as journaled without sending it again", async t => {
   for (const path of ["send", "resolve"]) await t.test(path, async t => {
     const { f, control } = await failingWrites(t), id = randomUUID(), state = f.chain.state, transactionHash = `0x${"22".repeat(32)}`;

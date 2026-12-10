@@ -281,12 +281,13 @@ export class Journal {
   async save(): Promise<void> {
     await this.session.assertOwned();
     const { records, mainArchive, sequence } = this.data;
-    if (this.bytes >= JOURNAL_COMPACTION_BYTES) this.compactMainHistory();
-    journalSchema.parse(this.data);
-    const content = canonicalJson({ data: this.data, mac: Journal.mac(this.session, this.data) });
-    const bytes = Buffer.byteLength(content);
-    if (bytes > JOURNAL_MAX_BYTES) throw new WalletError("wallet_recovery_required", "Operation journal is full; existing history was preserved");
+    let bytes = this.bytes;
     try {
+      if (this.bytes >= JOURNAL_COMPACTION_BYTES) this.compactMainHistory();
+      journalSchema.parse(this.data);
+      const content = canonicalJson({ data: this.data, mac: Journal.mac(this.session, this.data) });
+      bytes = Buffer.byteLength(content);
+      if (bytes > JOURNAL_MAX_BYTES) throw new WalletError("wallet_recovery_required", "Operation journal is full; existing history was preserved");
       await replacePrivate(join(this.session.directory, "operations", "journal.json"), content, {
         beforeRetry: () => this.session.assertOwned(),
         checkpoint: point => this.session.checkpoint?.(`journal_${this.data.records.at(-1)?.status ?? "empty"}:${point}`) ?? Promise.resolve(),

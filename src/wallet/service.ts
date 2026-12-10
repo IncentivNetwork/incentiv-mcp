@@ -238,13 +238,19 @@ export class WalletService {
       const balances = await (spend ? this.chain.balances(wallet, spend.tokens, block) : Promise.resolve({}))
         .catch(snapshotFault)
         .finally(() => read(this.chain.assertCanonicalSnapshot(snapshot)));
-      let finalized = false;
-      for (const { r, reopen, final } of checks) {
-        if (reopen) await this.reopenSettlement(journal, r);
-        // A reorg may have occurred while the wallet was idle. The settlement was verified above before its checks retire.
-        else if (final) { r.settlementFinal = true; r.sequence = ++journal.data.sequence; finalized = true; }
+      for (const { r, reopen } of checks) if (reopen) await this.reopenSettlement(journal, r);
+      // A reorg may have occurred while the wallet was idle. The settlement was verified above before its checks retire.
+      const finalized = checks.filter(({ reopen, final }) => !reopen && final).map(({ r }) => ({ r, sequence: r.sequence }));
+      if (finalized.length) {
+        const sequence = journal.data.sequence;
+        for (const { r } of finalized) { r.settlementFinal = true; r.sequence = ++journal.data.sequence; }
+        await journal.save().catch((error: unknown) => {
+          if (isCommittedWriteError(error) || !systemError(error)) throw error;
+          // The mark only retires rechecks, so a failed write is undone and a later call marks these settlements again.
+          for (const { r, sequence } of finalized) { delete r.settlementFinal; r.sequence = sequence; }
+          journal.data.sequence = sequence;
+        });
       }
-      if (finalized) await journal.save();
       return balances;
     } catch (error) {
       if (error !== outage) throw error;

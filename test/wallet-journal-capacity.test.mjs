@@ -382,7 +382,19 @@ test("a compaction whose write fails leaves the session's journal as the disk ho
     await assert.rejects(journal.save(), { code: "ENOSPC" });
     assert.deepEqual(journal.data, before);
 
+    // A journal refused as full before its write is not compacted in the session either.
     failing = false;
+    const [settled] = journal.data.records;
+    // A settlement not yet final stays in the journal, so its padding keeps the journal over the limit after compaction.
+    const recent = structuredClone(settled);
+    delete recent.settlementFinal;
+    recent.requestId = randomUUID(); recent.operation.padding = "0".repeat(16 * 1024 * 1024);
+    journal.data.records.push(recent);
+    const full = structuredClone(journal.data);
+    await assert.rejects(journal.save(), { code: "wallet_recovery_required", message: /journal is full/ });
+    assert.deepEqual(journal.data, full);
+    journal.data.records.pop();
+
     await journal.save();
     assert.equal(journal.archivedMainOperation(id)?.status, "confirmed");
   });
