@@ -21,7 +21,7 @@ import { hostIdentity } from "./files.js";
 import type { JournalData, Probe } from "./journal.js";
 import { validateOperation } from "./validate.js";
 import { httpsTransport, sentNothing, X402RequestCancelled, type HttpRequest, type HttpResponse, type HttpTransport } from "../x402/http.js";
-import { incentivX402, parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, PAYMENT_SIGNATURE_TEMPLATE, sizeRequirements, settlement, x402Config, X402_NETWORK, X402_SCHEME, type PaymentRequirements, type SettleResponse } from "../x402/protocol.js";
+import { incentivX402, listingExtensions, listingToSend, parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, PAYMENT_SIGNATURE_TEMPLATE, sizeRequirements, settlement, x402Config, X402_NETWORK, X402_SCHEME, type PaymentExtensions, type PaymentRequirements, type SettleResponse } from "../x402/protocol.js";
 import { MAX_RESPONSE_BYTES, recordedUrl, responseContent, unpaidContent, usdcAmount, USDC_DECIMALS, x402Request, type X402Request } from "../x402/request.js";
 
 // Source-controlled signing gate. When false, the wallet builds and reviews operations but never signs them.
@@ -1365,8 +1365,11 @@ export class WalletService {
         try { x402.checkPaysRequirements(x402.decodePaymentOp(prepared.op as Parameters<typeof x402.decodePaymentOp>[0], xcfg), accepted); }
         catch { throw new WalletError("validation_failed", "The prepared payment does not pay exactly what the resource asked"); }
         const wire = userOpToJson(prepared.op);
-        // EIP-191 signatures are 65 bytes. Check the full wire size before producing one.
-        const template = paymentHeader(accepted, required.resource, { ...wire, signature: PAYMENT_SIGNATURE_TEMPLATE }, prepared.userOpHash, paymentId, validUntil);
+        // EIP-191 signatures are 65 bytes. Check the full wire size before producing one. The seller's Bazaar
+        // extensions go so that the facilitator can list the resource, but only when the built payment fits with them.
+        const headerWith = (listed?: PaymentExtensions) => paymentHeader(accepted, required.resource, { ...wire, signature: PAYMENT_SIGNATURE_TEMPLATE }, prepared.userOpHash, paymentId, validUntil, listed);
+        const extensions = listingToSend(listingExtensions(required), req, headerWith);
+        const template = headerWith(extensions ? JSON.parse(extensions) : undefined);
         if (!paymentHeadersFit(req, Buffer.byteLength(template))) continue;
         assertX402Active(signal);
         const validated = validateOperation(cfg, s.envelope, intent, wire, { nonce: laneNonce, deployed: state.deployed, hash: prepared.userOpHash });
@@ -1380,7 +1383,7 @@ export class WalletService {
           firstRefusal ??= { record: r, error: new WalletError("policy_denied", detail) };
           continue;
         }
-        r.operation = wire; r.userOpHash = validated.hash; r.nonce = laneNonce.toString(); r.deadline = validUntil; r.reservation = validated.spend; r.fromBlock = state.block.toString();
+        r.operation = wire; if (extensions) r.x402Extensions = extensions; else delete r.x402Extensions; r.userOpHash = validated.hash; r.nonce = laneNonce.toString(); r.deadline = validUntil; r.reservation = validated.spend; r.fromBlock = state.block.toString();
         try {
           await this.chain.simulate(validated);
         } catch (error) {
@@ -1495,7 +1498,7 @@ export class WalletService {
         : x402Violations(limits, req.origin, ZERO_ADDRESS, "0").includes("x402_origin_not_allowed") ? "local wallet policy no longer allows this site"
         : limits.expiresAt && Date.now() >= limits.expiresAt ? "local wallet policy expired" : undefined;
       if (refused) return { ...x402Result(r), content_delivered: false, next_action: `This payment ${r.status === "confirmed" ? "settled" : "was reported settled by the seller"}, but ${refused}, so this wallet did not ask the seller for its answer again. Nothing more was paid. To retrieve the answer, the user can allow it again with incentiv-mcp setup and you retry this request ID; buying again with a new request ID pays again.` };
-      const header = paymentHeader(JSON.parse(x.accepted), x.resource ? JSON.parse(x.resource) : undefined, r.operation!, r.userOpHash as Hex, x.paymentId as Hex, x.validUntil);
+      const header = paymentHeader(JSON.parse(x.accepted), x.resource ? JSON.parse(x.resource) : undefined, r.operation!, r.userOpHash as Hex, x.paymentId as Hex, x.validUntil, r.x402Extensions ? JSON.parse(r.x402Extensions) : undefined);
       assertX402Active(signal);
       return dispatch({
         request: { ...req, signal, headers: { ...req.headers, "payment-signature": header }, maxBytes: MAX_RESPONSE_BYTES, timeoutMs: PAID_REQUEST_TIMEOUT_MS },
@@ -1597,7 +1600,7 @@ export class WalletService {
     }
     catch (error) { await unsent(); throw error; }
     if (x.validUntil <= Math.floor(Date.now() / 1000)) { await unsent(); return this.pastDeadlineX402(journal, r); }
-    const header = paymentHeader(JSON.parse(x.accepted), x.resource ? JSON.parse(x.resource) : undefined, r.operation!, r.userOpHash as Hex, x.paymentId as Hex, x.validUntil);
+    const header = paymentHeader(JSON.parse(x.accepted), x.resource ? JSON.parse(x.resource) : undefined, r.operation!, r.userOpHash as Hex, x.paymentId as Hex, x.validUntil, r.x402Extensions ? JSON.parse(r.x402Extensions) : undefined);
     return dispatch({
       request: { ...req, signal, headers: { ...req.headers, "payment-signature": header }, maxBytes: MAX_RESPONSE_BYTES, timeoutMs: PAID_REQUEST_TIMEOUT_MS },
       authorize: async (current, history) => {
