@@ -759,8 +759,14 @@ export class WalletService {
         }
         else if (r.status === "preparing" && failure?.code === "wallet_release_unreviewed" &&
                  r.approval?.liveTest && r.approval.expiresAt <= Date.now()) {
-          // The release gate can notice a funded approval expiring while it reads the wallet state.
-          await requireFreshReview(r, "Exact-operation approval expired");
+          // The release gate can notice a funded approval expiring while it reads the wallet state. A refusal to clear it,
+          // because another request took its nonce, still leaves the record as the same refusal in the try block would.
+          const refusal = await requireFreshReview(r, "Exact-operation approval expired").catch((error: unknown) => error);
+          if (r.status === "preparing" && refusal instanceof WalletError) {
+            r.lastError = refusal.code;
+            await journal.transition(r, refusal.code === "operation_pending" ? "approval_required" : "failed");
+          }
+          throw refusal;
         }
         else if (r.status === "preparing" && TEMPORARY_ERRORS.includes(failure?.code ?? "")) {
           r.lastError = failure!.code;
