@@ -292,7 +292,7 @@ test("live bridge quotes and delivery checks keep network scopes independent", a
     if (isQuote) {
       return Response.json({ result: encodeFunctionResult({ abi: quoteAbi, functionName: "quoteGasPayment", result: funds }) });
     }
-    if (method === "eth_sendRawTransaction" && url === base) return Response.json({ result: transactionHash });
+    if (method === "eth_sendRawTransaction" && url === base) return Response.json({ jsonrpc: "2.0", id: JSON.parse(init.body).id, result: transactionHash });
     return Response.json({ result: await good(url, method, params) });
   });
   const ctx = new Ctx(cfg), bundle = makeServer(ctx, () => []);

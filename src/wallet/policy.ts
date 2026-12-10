@@ -82,15 +82,20 @@ export const sameAddress = (a: string, b: string) => a.toLowerCase() === b.toLow
 export function registryParentAllowed(limits: Limits, parent: string | undefined) {
   return !!parent && !!limits.agentRegistry?.parents.some(a => sameAddress(a, parent));
 }
-export function policyViolations(limits: Limits, input: {
+export interface PolicyAssessment {
+  reasons: string[];
+  dailyLimitAssets: string[];
+}
+
+export function assessPolicy(limits: Limits, input: {
   token: string; tokenOut?: string; amount: string; to?: string; swap: boolean; slippage: number;
   spend: Spend; used: Spend; balances: Spend; gasCost: bigint; fee: bigint; gasUnits: bigint;
   registryKind?: "link_agent" | "unlink_agent"; registryParent?: string;
   gasToken: string; gasCharge: bigint; calls: { to: string; data: string }[];
   /** Set for an x402 payment: where the 402 came from and who it pays. */
   x402?: { origin: string; payTo: string };
-}, now = Date.now()): string[] {
-  const reasons: string[] = [];
+}, now = Date.now()): PolicyAssessment {
+  const reasons: string[] = [], dailyLimitAssets: string[] = [];
   if (input.x402) reasons.push(...x402Violations(limits, input.x402.origin, input.x402.payTo, input.amount));
   if (input.registryKind === "link_agent" && !registryParentAllowed(limits, input.registryParent)) reasons.push("registry_parent_not_allowed");
   // Connections are permanent: an older policy's allowUnlink no longer permits anything.
@@ -102,7 +107,10 @@ export function policyViolations(limits: Limits, input: {
   if (limits.expiresAt && now >= limits.expiresAt) reasons.push("policy_expired");
   for (const [id, amount] of Object.entries(input.spend)) {
     const cap = tokenLimits(limits, id);
-    if (!cap || BigInt(amount) + BigInt(input.used[id] ?? "0") > BigInt(cap.daily)) reasons.push("daily_limit");
+    if (!cap || BigInt(amount) + BigInt(input.used[id] ?? "0") > BigInt(cap.daily)) {
+      reasons.push("daily_limit");
+      dailyLimitAssets.push(id);
+    }
   }
   for (const [id, amount] of Object.entries(input.balances)) {
     const cap = tokenLimits(limits, id);
@@ -118,8 +126,14 @@ export function policyViolations(limits: Limits, input: {
     const allowed = Object.entries(limits.targets).find(([a]) => a.toLowerCase() === call.to.toLowerCase())?.[1];
     if (!allowed?.includes(call.data.slice(0, 10).toLowerCase())) reasons.push("target_or_selector_not_allowed");
   }
-  return [...new Set(reasons)];
+  return { reasons: [...new Set(reasons)], dailyLimitAssets: dailyLimitAssets.sort() };
 }
+
+/** Public policy reason codes. Exact-operation approval also uses the assessed daily-limit assets. */
+export function policyViolations(limits: Limits, input: Parameters<typeof assessPolicy>[1], now = Date.now()): string[] {
+  return assessPolicy(limits, input, now).reasons;
+}
+
 /**
  * What a quote reports before any operation exists: the x402 rules plus the USDC per-transaction cap and policy
  * expiry. Daily limits, gas and balance depend on the operation and are checked when paying.

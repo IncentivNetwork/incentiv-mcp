@@ -62,7 +62,7 @@ export function validateOperation(cfg: Config, wallet: WalletEnvelope, intent: I
     }
     const amount = BigInt(intent.amount);
     if (isRegistryIntent(intent)) {
-      requireValue(business.length === 1 && intent.registryParent && intent.amount === "0" && intent.token === intent.gasToken);
+      requireValue(business.length === 1 && (intent.kind === "revoke_agent_consent" ? intent.registryNonce !== undefined && intent.gasToken === "native" : intent.registryParent) && intent.amount === "0" && intent.token === intent.gasToken);
       const call = business[0], expectedCall = registryCall(cfg, wallet.account as Address, intent);
       requireValue(equal(call.to, expectedCall.to) && call.value === 0n && equal(call.data, expectedCall.data));
       if (intent.kind === "link_agent") requireValue(expected.deadline === Number(intent.registryApproval!.parent_deadline));

@@ -49,7 +49,8 @@ export class IndexerClient {
       url.searchParams.set(k, v === null ? "" : String(v));
     }
     const timeout = AbortSignal.timeout(30_000);
-    const res = await fetch(url, { redirect: "error", headers: { accept: "application/json" }, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const res = await fetch(url, { redirect: "error", headers: { accept: "application/json" }, signal: requestSignal });
     if (!res.ok) {
       if (maxBytes !== undefined) {
         void res.body?.cancel().catch(() => {});
@@ -62,18 +63,23 @@ export class IndexerClient {
     if (!reader) throw new Error("Explorer response has no body");
     const chunks: Uint8Array[] = [];
     let bytes = 0;
+    const cancelBody = () => { void reader.cancel().catch(() => {}); };
+    requestSignal.addEventListener("abort", cancelBody, { once: true });
     try {
+      requestSignal.throwIfAborted();
       for (;;) {
         const { done, value } = await reader.read();
+        requestSignal.throwIfAborted();
         if (done) break;
         bytes += value.byteLength;
         if (bytes > maxBytes) throw new Error("Explorer response exceeds the byte limit");
         chunks.push(value);
       }
     } catch (error) {
-      void reader.cancel().catch(() => {});
+      cancelBody();
       throw error;
     } finally {
+      requestSignal.removeEventListener("abort", cancelBody);
       reader.releaseLock();
     }
     return JSON.parse(Buffer.concat(chunks, bytes).toString("utf8")) as Rec;
@@ -102,8 +108,20 @@ export class IndexerClient {
   }
 
   /** Discover distinct token addresses from one ERC-20 page with a bounded decoded body. */
-  async sampleAssetAddresses(max: number) {
-    const page = await this.get("/tokens", { type: "ERC-20" }, { maxBytes: 256 * 1024, signal: AbortSignal.timeout(5_000) });
+  async sampleAssetAddresses(max: number, requestSignal?: AbortSignal) {
+    const timeout = AbortSignal.timeout(5_000);
+    const signal = requestSignal ? AbortSignal.any([requestSignal, timeout]) : timeout;
+    signal.throwIfAborted();
+    // Return control at the sample deadline even if a transport does not settle on abort.
+    let onAbort: () => void;
+    const stopped = new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    const page = await Promise.race([
+      this.get("/tokens", { type: "ERC-20" }, { maxBytes: 256 * 1024, signal }),
+      stopped,
+    ]).finally(() => signal.removeEventListener("abort", onAbort));
     if (!Array.isArray(page?.items)) throw new Error("Explorer response has no token list");
     const addresses = new Set<Address>();
     for (const item of page.items) {

@@ -1,4 +1,4 @@
-import type { X402Request } from "./request.js";
+import { MAX_RECORDED_X402_TERMS_CHARS, type X402Request } from "./request.js";
 import { decodePaymentRequiredHeader, decodePaymentResponseHeader, encodePaymentSignatureHeader } from "@x402/core/http";
 import { PaymentRequiredV2Schema } from "@x402/core/schemas";
 import type { PaymentPayload, PaymentRequired, PaymentRequirements, SettleResponse } from "@x402/core/types";
@@ -75,11 +75,8 @@ export function usableRequirements(accepts: unknown[], { usdc, entryPoint }: Pic
   return usable.sort((a, b) => BigInt(a.amount) < BigInt(b.amount) ? -1 : BigInt(a.amount) > BigInt(b.amount) ? 1 : 0);
 }
 
-/**
- * A payable live option, or a reason why the requested payment is unsupported: the cheapest one `allowed` accepts,
- * such as one local policy lets this wallet pay, or else the cheapest, so a refusal can name its reasons.
- */
-export function selectRequirements(required: PaymentRequired, cfg: Config, allowed: (option: PaymentRequirements) => boolean = () => true, showOfferedLabels = false, request?: Pick<X402Request, "url" | "headers">): PaymentRequirements {
+/** Compatible offers whose terms fit on their own, with the quote estimate for the operation. */
+export function sizeRequirements(required: PaymentRequired, cfg: Config, showOfferedLabels = false, request?: Pick<X402Request, "url" | "headers">) {
   const supported = usableRequirements(required.accepts, x402Config(cfg));
   if (!supported.length) {
     const short = required.accepts.find(r => r && r.scheme === X402_SCHEME && r.network === X402_NETWORK && Number.isInteger(r.maxTimeoutSeconds) && r.maxTimeoutSeconds < X402_MIN_TIMEOUT_SECONDS);
@@ -91,23 +88,34 @@ export function selectRequirements(required: PaymentRequired, cfg: Config, allow
   }
   // The encoder is padded base64 of UTF-8 JSON. Size the shared fields once and replace the four bytes of null
   // with each offer's own serialized length. The exact signed-operation template is checked before signing.
-  const envelope = { ...paymentPayload(supported[0], required.resource, {}, ZERO_HASH, ZERO_HASH, 9_999_999_999), accepted: null };
-  const sharedBytes = Buffer.byteLength(JSON.stringify(envelope)) - 4;
-  const available = paymentHeaderBudget(request) - PAYMENT_OPERATION_HEADER_ROOM;
-  let cheapest: PaymentRequirements | undefined;
-  for (const option of supported) {
-    const jsonBytes = sharedBytes + Buffer.byteLength(JSON.stringify(option));
-    if (4 * Math.ceil(jsonBytes / 3) > available) continue;
-    cheapest ??= option;
-    if (allowed(option)) return option;
+  const resource = required.resource && JSON.stringify(required.resource);
+  if (resource && resource.length > MAX_RECORDED_X402_TERMS_CHARS) {
+    throw new WalletError("x402_invalid_response", "The resource terms are too large to record");
   }
-  if (cheapest) return cheapest;
+  const envelope = { ...paymentPayload(supported[0], undefined, {}, ZERO_HASH, ZERO_HASH, 9_999_999_999), accepted: null };
+  const resourceBytes = resource ? Buffer.byteLength(`,"resource":${resource}`) : 0;
+  const sharedBytes = Buffer.byteLength(JSON.stringify(envelope)) - 4 + resourceBytes;
+  const available = paymentHeaderBudget(request);
+  const signatureBytes = Buffer.byteLength(JSON.stringify({ signature: PAYMENT_SIGNATURE_TEMPLATE })) - 2;
+  let recordable = false;
+  const sized = supported.flatMap(option => {
+    const terms = JSON.stringify(option);
+    if (terms.length > MAX_RECORDED_X402_TERMS_CHARS) return [];
+    recordable = true;
+    const jsonBytes = sharedBytes + Buffer.byteLength(terms);
+    if (4 * Math.ceil((jsonBytes + signatureBytes) / 3) > available) return [];
+    return [{ option, estimatedFit: 4 * Math.ceil(jsonBytes / 3) + PAYMENT_OPERATION_HEADER_ROOM <= available }];
+  });
+  if (sized.length) return sized;
+  if (!recordable) throw new WalletError("x402_invalid_response", "The payment offer terms are too large to record");
   throw new WalletError("x402_invalid_response", "The payment terms and request headers are too large to send");
 }
 
 // Leave space under a common 16 KiB server limit for transport-added headers.
 const PAYMENT_HEADERS_MAX_BYTES = 15 * 1024;
 const PAYMENT_OPERATION_HEADER_ROOM = 4 * 1024;
+/** A 65-byte EIP-191 signature encoded in the wire operation. */
+export const PAYMENT_SIGNATURE_TEMPLATE = `0x${"0".repeat(130)}`;
 const ZERO_HASH = `0x${"0".repeat(64)}` as Hex;
 
 export function paymentHeadersFit(request: Pick<X402Request, "url" | "headers"> | undefined, paymentHeaderBytes: number): boolean {

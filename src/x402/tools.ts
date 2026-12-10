@@ -4,6 +4,7 @@ import type { ToolDoc } from "../tools.js";
 import { NetworkError } from "../network.js";
 import { publicErrorMessage } from "../public-output.js";
 import { WalletError } from "../wallet/errors.js";
+import { terminal } from "../wallet/journal.js";
 import type { WalletService } from "../wallet/service.js";
 import { WormholeScreening } from "../wormhole-screening.js";
 import { discoverResources } from "./discovery.js";
@@ -69,9 +70,11 @@ export function registerX402Tools(server: McpServer, wallet: WalletService, scre
       // Seller-written text: the refusal reason and the settlement's error reason, which _meta repeats.
       const settlement = typeof answer.settlement?.error_reason === "string" ? screening.fields(answer.settlement, ["error_reason"]) : answer.settlement;
       const screened = { ...("seller_error" in answer ? screening.fields(answer, ["seller_error"]) : answer), ...(settlement ? { settlement } : {}) };
-      // Match the wallet result: an HTTP 402 refusal must not also advertise a successful settlement in MCP metadata.
+      // Keep the seller's report in the result. A standard success response must agree with any verified terminal outcome.
       const s = settlement as { success?: boolean; transaction?: string; network?: string; payer?: string; error_reason?: string } | undefined;
-      const settleResponse = answer.seller_reported_settlement === true && s?.success ? { success: true, ...(s.transaction ? { transaction: s.transaction } : {}), ...(s.network ? { network: s.network } : {}), ...(s.payer ? { payer: s.payer } : {}), ...(s.error_reason ? { errorReason: s.error_reason } : {}) } : undefined;
+      const matchesOutcome = typeof answer.status === "string" && (!terminal(answer.status) ||
+        (answer.status === "confirmed" && s?.transaction === answer.transaction_hash));
+      const settleResponse = matchesOutcome && answer.seller_reported_settlement === true && s?.success ? { success: true, ...(s.transaction ? { transaction: s.transaction } : {}), ...(s.network ? { network: s.network } : {}), ...(s.payer ? { payer: s.payer } : {}), ...(s.error_reason ? { errorReason: s.error_reason } : {}) } : undefined;
       return { result: screened, ...(settleResponse ? { meta: { [PAYMENT_RESPONSE_META_KEY]: settleResponse } } : {}) };
     });
   return catalog;
