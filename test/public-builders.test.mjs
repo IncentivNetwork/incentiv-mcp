@@ -1020,7 +1020,7 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
     assert.equal(result.rpc_error, rpcError);
     assert.equal(result.explorer, new Ctx(MAINNET).explorerTx(expected));
   }
-  // The node turned these down with a generic -32000, so the transaction never reaches the chain.
+  // The node refused these attempts with a generic -32000, which says nothing about an earlier send of the same bytes.
   for (const message of ["insufficient funds for gas * price + value", "replacement transaction underpriced", "transaction underpriced", "nonce too high",
     "max fee per gas less than block base fee", "exceeds block gas limit", "only replay-protected (EIP-155) transactions allowed over RPC",
     "transaction type not supported", "max priority fee per gas higher than max fee per gas",
@@ -1033,6 +1033,8 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
     assert.ok(result.rpc_error.startsWith(message), message);
     assert.equal(result.transaction_hash, keccak256(raw), message);
     assert.equal(result.explorer, new Ctx(MAINNET).explorerTx(keccak256(raw)), message);
+    assert.doesNotMatch(result.next_step, /will not be mined/, message);
+    assert.match(result.next_step, /check the transaction hash first.*keep the same nonce/, message);
   }
   // Bytes that cannot be parsed have no hash to report.
   answer = replyFor({ error: { code: -32000, message: "transaction type not supported" } });
@@ -1095,7 +1097,7 @@ test("broadcast_transaction keeps a node refusal visible when screening withhold
   assert.equal(response.isError, true);
   const result = JSON.parse(response.content[0].text);
   assert.equal(result.status, "Broadcast rejected");
-  assert.match(result.next_step, /will not be mined/);
+  assert.match(result.next_step, /check the transaction hash first.*keep the same nonce/);
   assert.equal(result.rpc_error, "[withheld: Wormhole unchecked]");
   assert.deepEqual(result.wormhole.withheld, ["rpc_error"]);
   assert.equal(result.transaction_hash, keccak256(raw));

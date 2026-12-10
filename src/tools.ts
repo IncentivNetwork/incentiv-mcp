@@ -1427,7 +1427,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const explorerTx = (hash: Hex) => remote ? remote.explorerTx(hash) : ctx.explorerTx(hash);
       let attempted = false;
       let rpcError: string | undefined;
-      /** Set when the node explicitly refused the transaction, so it never reaches the chain. */
+      /** Set when the node explicitly refused this attempt. An earlier send of the same bytes may still be mined. */
       let rejected = false;
       let hash: Hex | undefined;
       /** A mined receipt of this transaction, or of the replacement viem saw. */
@@ -1556,7 +1556,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           transaction_hash: expected,
           explorer: expected ? explorerTx(expected) : undefined,
           rpc_error: rpcError,
-          next_step: "The node refused this signed transaction, so it will not be mined. Fix the cause, then sign and send a new transaction.",
+          next_step: "The node refused this attempt. If these signed bytes were sent before, that send may still be mined, so check the transaction hash first. Before sending a replacement, fix the cause and keep the same nonce, so that only one of them can be mined. Change the nonce only if it caused the refusal.",
         }, ["rpc_error"])), isError: true };
       }
       if (!hash) {
