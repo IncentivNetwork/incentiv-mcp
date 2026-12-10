@@ -70,10 +70,11 @@ function context(t, {
   ctx.client = {
     getBlock: async () => ({ baseFeePerGas: 1n }),
     getCode: async () => "0x6000",
+    getBlockNumber: async () => 123n,
     getBalance: async () => 10n ** 18n,
-    readContract: async ({ functionName }) => {
+    readContract: async ({ functionName, args }) => {
       switch (functionName) {
-        case "readBalances": return [1000000n, 2000000n];
+        case "readBalances": return args[1].map(address => address === token ? 1000000n : address === usdc ? 2000000n : 0n);
         case "decimals": return 6;
         case "symbol": return "ONCHAIN";
         case "name": return canaryText;
