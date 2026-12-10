@@ -88,9 +88,9 @@ export function renderMarkdown(cfg: Config, tools: ToolDoc[]): string {
     "incentiv-mcp setup",
     "```",
     ``,
-    `Setup chooses your AI app, sets spending permissions, saves two passwords you enter in your own terminal, and verifies an encrypted backup. Setup never sends funds.`,
+    `Setup chooses your AI app, sets spending permissions, and verifies an encrypted backup. Save your administration and backup recovery passwords separately and enter them only in your own terminal. Setup never sends funds.`,
     ``,
-    `For manual setup, use the absolute command, arguments, and profile that setup prints. Fill in any endpoint URL placeholders directly in the app configuration.`,
+    `For manual setup, copy the absolute command, arguments, and environment that setup prints. Keep any wallet profile option in the arguments and fill in endpoint URL placeholders directly in the app configuration.`,
     ``,
     `Restart your app and ask: "Show the Incentiv network status, then show my Incentiv wallet balance."`,
     ``,
@@ -107,19 +107,19 @@ export function renderMarkdown(cfg: Config, tools: ToolDoc[]): string {
     ``,
     `For a smart-account UserOperation from \`build_transfer\`, \`build_swap\`${cfg.manifest.bridge.enabled ? " or `build_bridge_transfer_out`" : ""}, sign the 32 bytes of \`sign_hash\` as an EIP-191 personal message with the account owner key. Submit the operation and signature with \`broadcast_user_operation\`. If the bundler returns an unexpected hash or leaves submission uncertain, check the expected operation hash from the error before retrying. By default submission and canonical EntryPoint confirmation across the configured RPCs share a 45-second budget. Use \`wait: false\` to return after submission. \`get_user_operation\` looks up the hash in the explorer, which can lag the chain.`,
     ``,
-    `For \`build_transaction\`${cfg.manifest.bridge.enabled ? " or `build_bridge_transfer`" : ""}, sign each returned EIP-1559 transaction with the source EOA key and send its raw bytes with \`broadcast_transaction\`. A refusal covers only that attempt and still returns the transaction hash: an earlier send of the same bytes may be mined, so check it before replacing, and keep the same nonce.`,
+    `For \`build_transaction\`${cfg.manifest.bridge.enabled ? " or `build_bridge_transfer`" : ""}, sign each returned EIP-1559 transaction with the source EOA key and send its raw bytes with \`broadcast_transaction\`. A node refusal covers only that attempt. If the signed transaction could be decoded, the result includes its hash. An earlier send of the same bytes may be mined, so check the hash before replacing and keep the same nonce.`,
     ``,
     `A smart-account address can receive funds before deployment. When building the account's first UserOperation, supply the owner so the operation can deploy the account.`,
     ``,
     `## x402 payments`,
     ``,
-    `Enable x402 in setup through **review permissions**. Inspect a resource with \`get_x402_payment_requirements\` before calling \`pay_x402_resource\`. An unpaid POST can still have side effects. Use \`get_agent_operation\` to check settlement before paying again. Cancelling before the request is written stops that attempt. A seller that already received a signed payment can still settle it after cancellation or wallet disable. See the [x402 guide](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/docs/x402.md) for retry and cancellation.`,
+    `x402 requires Incentiv Mainnet and a configured USDC token. Enable it in setup through **review permissions**. Inspect a resource with \`get_x402_payment_requirements\` before calling \`pay_x402_resource\`. An unpaid POST can still have side effects. Use \`get_agent_operation\` to check settlement before paying again. Cancelling before the request is written stops that attempt. A seller that already received a signed payment can still settle it after cancellation or wallet disable. See the [x402 guide](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/docs/x402.md) for retry and cancellation.`,
     ``,
     ...(cfg.manifest.bridge.enabled ? [
       `## Bridge`,
       ``,
       `Tokens: ${bridgeTokens.join(", ")}. Chains: ${Object.values(REMOTE_CHAINS).map((c) => c.name).join(", ")}.`,
-      `Use \`get_bridge_routes\` for configured routes or set \`include_gas: true\` for live interchain fees. Live estimates share an eight-second deadline. Inspect each direction for an unavailable quote and \`network_unverified\` for chain mismatches. Remote bridge checks run when a tool needs that chain. For inbound bridging, sign and broadcast each EIP-1559 transaction in order on the source chain, waiting for each confirmation before sending the next. An insufficient positive Ethereum USDT allowance can add a reset before approval. Inbound bridging also requires source-chain gas. Bridging out attaches the interchain fee as value in ${cfg.identity.nativeSymbol}, which a paymaster cannot sponsor — the account must hold it.`,
+      `Use \`get_bridge_routes\` for configured routes or set \`include_gas: true\` for live interchain fees. Live estimates share an eight-second deadline. Inspect each direction for an unavailable quote and \`network_unverified\` for network or contract pin mismatches. Remote bridge checks run when a tool needs that chain. For inbound bridging, sign and broadcast each EIP-1559 transaction in order on the source chain. Before sending the next step, verify the intended transaction succeeded. If the result is \`replaced\`, check what the replacement executed. An insufficient positive Ethereum USDT allowance can add a reset before approval. Inbound bridging also requires source-chain gas. Bridging out attaches the interchain fee as value in ${cfg.identity.nativeSymbol}, which the account must hold even with a paymaster.`,
     ] : [`Bridge capability is disabled in this network configuration.`]),
     ``,
     `## Tools (${tools.length})`,
@@ -225,11 +225,11 @@ ${cfg.manifest.bridge.enabled ? `<section>
     </div></div>
     <div class="si"><div class="n">2</div><div>
       <h3>Bridge funds to that address <span class="tag">server</span></h3>
-      <p><span class="tool">build_bridge_transfer</span> constructs the source-chain transactions — an allowance reset for Ethereum USDT when required, an approval where the route escrows collateral, then the transfer. Wait for each confirmation before submitting the next step. The destination is the address from step 1, even though nothing is deployed there yet.</p>
+      <p><span class="tool">build_bridge_transfer</span> constructs the source-chain transactions. These include an allowance reset for Ethereum USDT when required, an approval where the route escrows collateral, and the transfer. The destination is the address from step 1, even though nothing is deployed there yet.</p>
     </div></div>
     <div class="si you"><div class="n">3</div><div>
       <h3>Sign and send on the source chain <span class="tag">you</span></h3>
-      <p>The agent signs with its own key and submits each transaction through <span class="tool">broadcast_transaction</span> with that chain named. Delivery is visible through <span class="tool">get_bridge_status</span>.</p>
+      <p>The agent signs with its own key and submits each transaction through <span class="tool">broadcast_transaction</span> with that chain named. Verify that each intended transaction succeeded before submitting the next step. Delivery is visible through <span class="tool">get_bridge_status</span>.</p>
     </div></div>
     <div class="si"><div class="n">4</div><div>
       <h3>Act, deploying the account in the same breath <span class="tag">server</span></h3>

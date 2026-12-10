@@ -1249,7 +1249,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     {
       title: "Build a bridge transfer (unsigned)",
       description:
-        "Construct the UNSIGNED transaction(s) to move a token across the official Incentiv Bridge. Into Incentiv: returns the source-chain transactions to sign and broadcast in order (optional allowance reset and approval, then transferRemote). Out of Incentiv: returns one Incentiv transaction. You sign; this build tool never accesses wallet keys.",
+        "Build unsigned transactions to bridge a token into Incentiv. Sign on the source chain and verify each step succeeds before sending the next (optional allowance reset and approval, then transferRemote). Use build_bridge_transfer_out for a UserOperation from an Incentiv smart account.",
       inputSchema: {
         token: z.string().describe("Token symbol to bridge, e.g. USDC"),
         from_chain: z.string().describe('Source chain: "incentiv", or a remote chain such as "base", "ethereum", "arbitrum", "optimism"'),
@@ -1293,7 +1293,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         current_allowance: formatUnits(allowance, route.decimals),
         unsigned_transactions: steps,
         warnings: warnings.length ? warnings : undefined,
-        next_step: `Sign each transaction in order with the ${sender} key on ${chain.name}, submitting each via broadcast_transaction with chain="${route.chain}" before signing the next and waiting for its confirmation before proceeding. Then poll get_bridge_status.`,
+        next_step: `Sign each transaction in order with the ${sender} key on ${chain.name} and submit it via broadcast_transaction with chain="${route.chain}". Verify that the intended transaction succeeded before signing and sending the next. Then poll get_bridge_status.`,
       });
     }),
   );
