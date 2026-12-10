@@ -1031,8 +1031,16 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
     const result = JSON.parse(rejected.content[0].text);
     assert.equal(result.status, "Broadcast rejected", message);
     assert.ok(result.rpc_error.startsWith(message), message);
-    assert.equal(result.transaction_hash, undefined, message);
+    assert.equal(result.transaction_hash, keccak256(raw), message);
+    assert.equal(result.explorer, new Ctx(MAINNET).explorerTx(keccak256(raw)), message);
   }
+  // Bytes that cannot be parsed have no hash to report.
+  answer = replyFor({ error: { code: -32000, message: "transaction type not supported" } });
+  const unparsed = await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: "0x01" } });
+  assert.equal(unparsed.isError, true);
+  const unparsedResult = JSON.parse(unparsed.content[0].text);
+  assert.equal(unparsedResult.status, "Broadcast rejected");
+  assert.ok(!("transaction_hash" in unparsedResult) && !("explorer" in unparsedResult));
   // A node that already holds this exact transaction leaves its local hash to follow.
   answer = replyFor({ error: { code: -32602, message: "already known" } });
   const known = data(await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw, wait: false } }));
@@ -1090,6 +1098,8 @@ test("broadcast_transaction keeps a node refusal visible when screening withhold
   assert.match(result.next_step, /will not be mined/);
   assert.equal(result.rpc_error, "[withheld: Wormhole unchecked]");
   assert.deepEqual(result.wormhole.withheld, ["rpc_error"]);
+  assert.equal(result.transaction_hash, keccak256(raw));
+  assert.equal(result.explorer, new Ctx(MAINNET).explorerTx(keccak256(raw)));
 });
 
 test("broadcast_transaction keeps waiting for the receipt after a failed read", { timeout: 10_000 }, async t => {

@@ -1550,9 +1550,11 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         return Promise.race([waitForReplacement(), pollReceipts()]);
       }, BROADCAST_TIMEOUT_MS, requestSignal);
       if (rejected) {
-        // The outcome is a local classification, so it stays visible when screening withholds the node's text.
+        // The outcome and the hash are local, so they stay visible when screening withholds the node's text.
         return { ...ok(screening.fields({
           status: "Broadcast rejected",
+          transaction_hash: expected,
+          explorer: expected ? explorerTx(expected) : undefined,
           rpc_error: rpcError,
           next_step: "The node refused this signed transaction, so it will not be mined. Fix the cause, then sign and send a new transaction.",
         }, ["rpc_error"])), isError: true };
