@@ -89,14 +89,16 @@ export class IndexerClient {
   private async getPaged(path: string, params: Rec, max: number, requireCompletePages = false, signal?: AbortSignal): Promise<Rec[]> {
     const out: Rec[] = [];
     let cursor: Rec | undefined;
+    const filters = Object.fromEntries(Object.entries(params).filter(([, value]) => value !== undefined));
+    const maxBytes = requireCompletePages || signal ? 1024 * 1024 : undefined;
     for (let page = 0; page < 200 && out.length < max; page++) {
-      const body = await this.get(path, { ...params, ...(cursor ?? {}) }, { signal });
+      const body = await this.get(path, { ...cursor, ...filters }, { maxBytes, signal });
       const batch = Array.isArray(body?.items) ? (body.items as Rec[]) : undefined;
       const next = body?.next_page_params;
       if (requireCompletePages && (!batch || (next != null && (
         !batch.length || typeof next !== "object" || Array.isArray(next) || !Object.keys(next).length
       )))) throw new Error("Explorer returned an invalid list or pagination cursor");
-      if (batch) out.push(...batch);
+      if (batch) out.push(...batch.slice(0, max - out.length));
       if (!next || !batch?.length) return out.slice(0, max);
       cursor = next as Rec;
     }

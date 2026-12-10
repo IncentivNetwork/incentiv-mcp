@@ -84,7 +84,7 @@ export class Ctx {
 
     this.tokenListInflight = (async () => {
       try {
-        const { items } = await this.indexer.listAssets({ max: 5000 });
+        const { items } = await this.indexer.listAssets({ max: 5000, signal: AbortSignal.timeout(5_000) });
         for (const raw of items) {
           const a = raw as Record<string, unknown>;
           const contract = (a.contract || a.assetId) as string | undefined;

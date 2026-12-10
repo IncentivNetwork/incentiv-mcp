@@ -611,6 +611,27 @@ test("symbol lookup checks the contract and does not wait for the global explore
   assert.equal((await ctx.resolveToken(indivisible, { loadExplorer: false })).address, indivisible);
 });
 
+test("targeted explorer pagination preserves the filters and caps the decoded response", async t => {
+  const indexer = new IndexerClient("https://explorer.example.test/api/v2");
+  let oversized = false;
+  const queries = [];
+  t.mock.method(globalThis, "fetch", async url => {
+    const query = new URL(url).searchParams;
+    queries.push(query);
+    if (oversized) return Response.json({ items: [], padding: "x".repeat(1024 * 1024) });
+    return Response.json(query.has("page")
+      ? { items: [], next_page_params: null }
+      : { items: [{ address_hash: indivisible, symbol: "WHOLE" }], next_page_params: { page: 2, q: "OTHER", type: "ERC-721" } });
+  });
+  const params = { q: "WHOLE", type: "ERC20", requireCompletePages: true };
+  assert.equal((await indexer.listAssets(params)).items.length, 1);
+  assert.equal(queries.length, 2);
+  assert.equal(queries[1].get("q"), "WHOLE");
+  assert.equal(queries[1].get("type"), "ERC-20");
+  oversized = true;
+  await assert.rejects(indexer.listAssets(params), /exceeds the byte limit/);
+});
+
 test("aborting explorer sampling cancels a stalled response body", async t => {
   const indexer = new IndexerClient("https://explorer.example.test/api/v2");
   const caller = new AbortController();
