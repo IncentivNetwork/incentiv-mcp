@@ -4,6 +4,7 @@ import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { WalletError } from "./keystore.js";
 import type { Socket } from "node:net";
@@ -157,12 +158,37 @@ export async function readJson(path: string, permissionsChecked = false): Promis
   } finally { bytes.fill(0); }
 }
 
-export async function replacePrivate(path: string, content: string | Buffer, checkpoint?: (point: string) => Promise<void>): Promise<void> {
+/** Windows file scanners can temporarily block a rename by opening a path without delete sharing. */
+export async function renameWalletPath(source: string, destination: string, beforeRetry?: () => Promise<void>): Promise<void> {
+  const initialBackoff = 20;
+  let renameError: unknown;
+  for (let backoff = initialBackoff; ; backoff *= 2) {
+    let renaming = false;
+    try {
+      // The ownership check reads the lock file, which a scanner can hold too, so its sharing errors are retried like the rename's.
+      if (backoff > initialBackoff) await beforeRetry?.();
+      renaming = true;
+      await rename(source, destination);
+      return;
+    } catch (error) {
+      if (renaming) renameError = error;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (process.platform !== "win32" || (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) throw error;
+      // Once the budget is spent, report the rename's own failure rather than a sharing error from the last ownership check.
+      if (backoff > 320) throw renameError ?? error;
+      await delay(backoff);
+    }
+  }
+}
+
+export async function replacePrivate(path: string, content: string | Buffer, {
+  checkpoint, beforeRetry,
+}: { checkpoint?: (point: string) => Promise<void>; beforeRetry?: () => Promise<void> } = {}): Promise<void> {
   if (await exists(path)) await verifyPaths([path]);
   const temporary = join(dirname(path), `.commit-${randomUUID()}.tmp`);
   await writeNew(temporary, content);
   await checkpoint?.("temporary_flushed");
-  await rename(temporary, path); await checkpoint?.("renamed");
+  await renameWalletPath(temporary, path, beforeRetry); await checkpoint?.("renamed");
   await syncDirectory(dirname(path)); await checkpoint?.("directory_flushed");
 }
 

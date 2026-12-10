@@ -7,7 +7,8 @@ import { fixture, args } from "../scripts/wallet-pipeline-fixture.mjs";
 import { loadConfig, MAINNET, parseConfig } from "../src/config.ts";
 import { Ctx } from "../src/context.ts";
 import { verifyNetwork } from "../src/network.ts";
-import { bundlerRpc } from "../src/userop.ts";
+import { broadcastRpcClient, bundlerRpc } from "../src/userop.ts";
+import { broadcastRawTx } from "../src/eoa.ts";
 import { WalletChain } from "../src/wallet/chain.ts";
 import { remoteClient } from "../src/bridge.ts";
 
@@ -90,7 +91,7 @@ test("remote endpoints require HTTPS; plain HTTP is accepted only for loopback",
   }
 });
 
-test("verification, chain reads, bundler and explorer requests reject redirects", async t => {
+test("verification, chain reads, broadcasts, bundler and explorer requests reject redirects", async t => {
   const requestModes = [];
   t.mock.method(globalThis, "fetch", async (_url, options) => {
     requestModes.push(options.redirect);
@@ -109,4 +110,10 @@ test("verification, chain reads, bundler and explorer requests reject redirects"
   await rejectsRedirect(() => bundlerRpc(ctx, "eth_supportedEntryPoints", []));
   await rejectsRedirect(() => ctx.indexer.listBlocks({ max: 1 }));
   await rejectsRedirect(() => remoteClient(MAINNET, "base").getChainId());
+  const deadline = new AbortController().signal;
+  await rejectsRedirect(() => broadcastRpcClient(MAINNET.endpoints.rpcUrls[0], deadline).getChainId());
+  // A failed send is reported as unacknowledged, so check the request mode directly.
+  requestModes.length = 0;
+  assert.equal(await broadcastRawTx(MAINNET.endpoints.rpcUrls[0], "0x01", deadline), undefined);
+  assert.deepEqual(requestModes, ["error"]);
 });
