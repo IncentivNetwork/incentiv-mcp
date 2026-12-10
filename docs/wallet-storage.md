@@ -323,9 +323,9 @@ consumed the account's exact main nonce, the request becomes superseded and
 reports that operation's hash as `external_user_op_hash`. The most one of its signed candidates
 could have spent counts against the daily budget for 24 hours, because the wallet
 cannot account for what an outside signer authorized. A settlement is reported
-only once the journal holds it: if that write fails, the request is shown as
-journaled, without `external_user_op_hash`, and a later call records the
-settlement again. While a settlement from the
+only once the journal holds it. If that write fails, as on a full disk, the
+request is shown as journaled, a retry sends nothing, a replacement is refused,
+and a later call records the settlement. While a settlement from the
 last hour is still being rechecked and an RPC cannot be read, reading or retrying
 a request fails with `rpc_unavailable`, as for x402 payments; older settlements
 still read from the journal. When a reorg leaves several main-lane requests
