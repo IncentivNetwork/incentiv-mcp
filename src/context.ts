@@ -191,12 +191,9 @@ export class Ctx {
       );
     }
     if (matches.length > 1) {
-      // Resolve only when one candidate dominates by holder count; otherwise
-      // refuse, since picking wrong means sending to the wrong token.
+      // Refuse rather than guess: holder counts are cheap to inflate with airdrops, so a
+      // copycat token could otherwise take over a symbol and receive funds.
       const byHolders = [...matches].sort((a, b) => (b.holders ?? 0) - (a.holders ?? 0));
-      const top = byHolders[0].holders ?? 0;
-      const next = byHolders[1].holders ?? 0;
-      if (top > 0 && top >= next * 10) return this.resolveToken(byHolders[0].address);
       throw new Error(
         `Token symbol "${ref}" is ambiguous on Incentiv: ${byHolders
           .map((m) => `${m.symbol} (${m.name}) at ${m.address}${m.holders !== undefined ? ` [${m.holders} holders]` : ""}`)

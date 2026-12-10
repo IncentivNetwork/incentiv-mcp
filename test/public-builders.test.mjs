@@ -541,7 +541,7 @@ test("a pending gas quote preserves a newer explorer refresh for duplicate ticke
     return Response.json({ result: { callGasLimit: "0x100", verificationGasLimit: "0x100", preVerificationGas: "0x100" } });
   });
   const client = await connect(t, ctx);
-  assert.equal((await ctx.resolveToken("DUP")).address, first);
+  assert.deepEqual((await ctx.knownTokens()).filter(token => token.symbol === "DUP").map(token => token.holders), [1000, 10]);
   now += 299_999;
   const pending = client.callTool({ name: "get_gas_payment_options", arguments: {} }, undefined, { timeout: 2_000 });
   try {
@@ -554,10 +554,25 @@ test("a pending gas quote preserves a newer explorer refresh for duplicate ticke
     resumeQuote.resolve();
   }
   assert.ok(data(await pending).options.some(option => option.address === first));
-  const transfer = data(await client.callTool({ name: "build_transfer", arguments: { account, to: recipient, token: "DUP", amount: "1" } }));
-  const batch = decodeFunctionData({ abi: accountAbi, data: transfer.user_operation.callData });
-  assert.equal(batch.args[0][0], second);
   assert.deepEqual((await ctx.knownTokens()).filter(token => token.symbol === "DUP").map(token => token.holders), [1, 80]);
+});
+
+test("a duplicate ticker is refused with its candidates, even when one has far more holders", async t => {
+  const { ctx } = context();
+  const popular = "0x0000000000000000000000000000000000000011";
+  const copycat = "0x0000000000000000000000000000000000000012";
+  // Airdropping dust is a cheap way to make a copycat look dominant by holder count.
+  ctx.indexer.listAssets = async () => ({ items: [
+    { contract: popular, symbol: "DUP", name: "Original", type: "ERC20", totalHolders: 50 },
+    { contract: copycat, symbol: "DUP", name: "Copycat", type: "ERC20", totalHolders: 50_000 },
+  ] });
+  ctx.indexer.sampleAssetAddresses = async () => ({ addresses: [], truncated: false });
+  ctx.deadlineClient = () => ({ readContract: async ({ functionName }) => functionName === "decimals" ? 18 : "DUP" });
+  ctx.client = ctx.deadlineClient();
+  await assert.rejects(ctx.resolveToken("DUP"), error => error.message.includes(popular) && error.message.includes(copycat) && /ambiguous/.test(error.message));
+  const response = await (await connect(t, ctx)).callTool({ name: "build_transfer", arguments: { account, to: recipient, token: "DUP", amount: "1" } });
+  assert.equal(response.isError, true);
+  assert.match(JSON.stringify(response.content), /ambiguous/);
 });
 
 test("aborting explorer sampling cancels a stalled response body", async t => {
