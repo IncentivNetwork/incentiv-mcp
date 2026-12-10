@@ -313,7 +313,7 @@ export class WalletService {
           if (!isCommittedWriteError(error)) {
             restoreRecord(r, journaled);
             journal.data.sequence = sequence;
-            // Only a failed write is absorbed, so it stops neither this call nor the other requests.
+            // Only a system error (errno) is absorbed, so a full disk stops neither this call nor the other requests.
             if (!systemError(error)) throw error;
             unrecorded.add(r);
             return false;
@@ -1067,7 +1067,7 @@ export class WalletService {
         if (unsaved) {
           assertX402Binding(unsaved, request);
           // Its new status could not be written, so it is shown as journaled: nothing is claimed or sent.
-          return { ...x402Result(unsaved), content_delivered: false, next_action: `This payment's latest status could not be recorded yet; nothing was sent. Retry this request ID, or check get_agent_operation, once the wallet can write to its disk.` };
+          return { ...x402Result(unsaved), content_delivered: false, next_action: "This payment's latest status could not be recorded yet; nothing was sent. Retry this request ID, or check get_agent_operation, once the wallet can write to its disk." };
         }
         if (flights.length >= 64) throw new WalletError("operation_pending", "Too many x402 purchases in progress; retry with the same request ID");
         flight.startedAt = Date.now();

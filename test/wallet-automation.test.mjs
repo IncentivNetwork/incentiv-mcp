@@ -1690,7 +1690,7 @@ test("a settlement that could not be saved blocks replacement review and signing
   assert.equal((await f.service.operation(id)).status, "confirmed");
 });
 
-test("only a system error counts as a failed settlement write", async t => {
+test("only a system error counts as a failed status write", async t => {
   const { f, control } = await failingWrites(t), id = randomUUID();
   await f.service.send("transfer", args(id));
   f.setReceipt({ transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n });
