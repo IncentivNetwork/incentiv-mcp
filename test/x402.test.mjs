@@ -1884,6 +1884,8 @@ test("a payment retry whose settlement write fails returns the payment as journa
   assert.equal(unrecorded.status, "submission_unknown");
   assert.equal(unrecorded.content_delivered, false);
   assert.match(unrecorded.next_action, /could not be recorded/);
+  // A cancellation would be refused until the status is recorded.
+  assert.doesNotMatch(unrecorded.next_action, /--replace/);
   await assert.rejects(f.service.payX402({ ...purchase, max_amount: "0.06" }), { code: "idempotency_conflict" });
   assert.equal(f.seen.payments.length, 1);
   failing = false;
