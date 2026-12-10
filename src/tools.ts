@@ -359,7 +359,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     {
       title: "Get portfolio",
       description:
-        "Get all token balances (native CENT + ERC-20s) for the agent account (or a given address), with USD prices where available.",
+        "Get all token balances (native CENT + ERC-20s) for the agent account (or a given address), with USD prices where available. If discovery_available is false, the explorer could not list the account's tokens and only the canonical and already known tokens were checked.",
       inputSchema: {
         address: z.string().describe("Account address (0x...)"),
       },
