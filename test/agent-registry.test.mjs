@@ -1997,6 +1997,37 @@ test("revocation leaves a transfer reopened during revalidation in charge of its
   });
 });
 
+test("revocation leaves a link reopened during revalidation as the only registry request", async t => {
+  const f = await signedLinkFixture(t), state = f.chain.state, settledBlockHash = `0x${"ab".repeat(32)}`;
+  let nonce = 0n, reorgAfterSnapshot = false;
+  f.chain.state = async () => {
+    const snapshot = { ...await state(), deployed: true, block: 12n, nonce };
+    if (reorgAfterSnapshot) { reorgAfterSnapshot = false; nonce = 0n; }
+    return snapshot;
+  };
+  f.chain.registryConsentNonce = async () => 4n;
+  f.chain.canonicalBlockHash = async () => settledBlockHash;
+
+  const review = await f.service.reviewAgentConsentRevocation();
+  const id = randomUUID();
+  // Another copy of the account used nonce 0.
+  nonce = 1n;
+  assert.equal((await f.service.send("link_agent", { request_id: id, approval: f.approval })).status, "submitted");
+  nonce = 2n;
+  f.setReceipt({ success: true, actualGasCost: 200n, transactionHash: `0x${"cd".repeat(32)}`, blockNumber: 11n, blockHash: settledBlockHash });
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+
+  // The initial reconciliation still sees the link's settlement. The spending read sees the rollback, which leaves the reviewed nonce unused.
+  f.setReceipt(undefined);
+  reorgAfterSnapshot = true;
+  await assert.rejects(f.service.revokeAgentConsent(review, password), { code: "operation_pending", message: new RegExp(`Registry request ${id} still holds a nonce`) });
+  assert.equal(f.submissions.length, 1);
+  await f.store.session(async s => {
+    const records = (await Journal.open(s)).data.records;
+    assert.deepEqual(records.map(r => [r.requestId, r.status, r.nonce]), [[id, "submission_unknown", "1"]]);
+  });
+});
+
 test("revocation rechecks balance and reopened reservations at the final signing snapshot", async t => {
   for (const change of ["balance", "reopened transfer"]) await t.test(change, async t => {
     const f = await signedLinkFixture(t), base = f.chain.state, build = f.chain.build;
@@ -2306,8 +2337,8 @@ test("a consent revocation a reorg reopened above an unused nonce sends a new li
 test("revocation uses an unused account nonce and keeps the reopened transfer's reservation", async t => {
   const f = await signedLinkFixture(t), id = randomUUID(), base = f.chain.state, build = f.chain.build;
   const blockHash = `0x${"11".repeat(32)}`;
-  let nonce = 1n, canonical = blockHash, settled = true, balance = "1000000";
-  f.chain.state = async () => ({ ...await base(), nonce, block: 12n, deployed: true });
+  let nonce = 1n, canonical = blockHash, settled = true, balance = "1000000", block = 12n;
+  f.chain.state = async () => ({ ...await base(), nonce, block, deployed: true });
   f.chain.registryConsentNonce = async () => 4n;
   f.chain.canonicalBlockHash = async () => canonical;
   f.chain.externalReceipt = async () => undefined;
@@ -2327,6 +2358,12 @@ test("revocation uses an unused account nonce and keeps the reopened transfer's 
   assert.equal(review.record.nonce, "0");
   // The review names the request this revocation lets be sent again.
   assert.deepEqual(review.unblocks, [{ request_id: id, kind: "transfer", status: "submission_unknown", nonce: "1" }]);
+  // A head below the block the reopened request was signed at may lag, and then the gap is not trusted.
+  block = 11n;
+  for (const action of [() => f.service.reviewAgentConsentRevocation(), () => f.service.revokeAgentConsent(review, password)]) {
+    await assert.rejects(action(), { code: "operation_pending", message: new RegExp(`Request ${id} owns the account nonce`) });
+  }
+  block = 12n;
   balance = review.record.reservation.native;
   await assert.rejects(f.service.reviewAgentConsentRevocation(), { code: "policy_denied", message: /balance cannot cover/ });
   await assert.rejects(f.service.revokeAgentConsent(review, password), { code: "policy_denied", message: /balance cannot cover/ });
