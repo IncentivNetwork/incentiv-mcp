@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
-import { appendFile, chmod, copyFile, mkdir, open, readFile, truncate, writeFile } from "node:fs/promises";
+import fsp, { appendFile, chmod, copyFile, mkdir, open, readFile, stat, truncate, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { fixture, args, limits, password, unsigned } from "../scripts/wallet-pipeline-fixture.mjs";
 import { readBackupFile } from "../src/wallet/files.ts";
@@ -1043,6 +1045,27 @@ test("backup reading rejects a file that grows after the handle size check", asy
     code: "backup_authentication_failed",
     message: /size changed while reading/,
   });
+});
+
+test("backup reading refuses a FIFO that replaces the file after the first check", { skip: process.platform === "win32", timeout: 10_000 }, async t => {
+  const f = await fixture(t), regular = join(f.parent, "regular.json"), path = join(f.parent, "fifo.json");
+  await writeFile(regular, "{}");
+  execFileSync("mkfifo", [path]);
+  const before = await stat(regular), mocked = t.mock.method(fsp, "stat", async () => before);
+  syncBuiltinESMExports();
+  t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); });
+  // Without O_NONBLOCK the open would wait for a writer, so one arrives late to unblock it and fail the test.
+  let writer;
+  const unblock = setTimeout(() => { writer = open(path, "r+"); }, 2_000);
+  const started = Date.now();
+  try {
+    await assert.rejects(readBackupFile(path, 1024), { code: "backup_authentication_failed", message: /must be a regular file/ });
+    assert.ok(Date.now() - started < 1_500, "opening a FIFO must not block");
+  } finally {
+    clearTimeout(unblock);
+    await (await writer)?.close();
+  }
+  assert.equal(mocked.mock.callCount(), 1);
 });
 
 test("encrypted backup restores identity, spend history and request IDs, starts disabled and refuses overwrite", async t => {
