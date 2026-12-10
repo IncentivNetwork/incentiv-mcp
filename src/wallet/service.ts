@@ -1950,7 +1950,6 @@ export class WalletService {
       const policyDigest = digest(s.envelope.policy);
       assertApprovalReview(r, policyDigest);
       if (digest(r) !== reviewedDigest) throw new WalletError("approval_required", "Review the current locally validated operation first");
-      if (r.reasons?.includes("exposure_limit")) throw new WalletError("policy_denied", "Change exposure limits interactively or reduce wallet funding first");
       if (liveTest && (r.intent.kind !== "transfer" || r.intent.gasToken !== "native" || r.replacement)) throw new WalletError("policy_denied", "Funded test approval only permits a transfer with native gas and no replacement");
       // Clearing an approval lets send build the request again. Once another request of this wallet held or used its nonce,
       // the agent may already have sent the operation under a new request ID, so the approval is kept and the ID refused.
@@ -2010,6 +2009,8 @@ export class WalletService {
       // An exact funded-test retry already owns this reservation.
       if (ownsNonce(r.status)) for (const [token, amount] of Object.entries(pendingReservation(r))) addSpend(used, token, -BigInt(amount));
       const assessment = assessPolicy(limits, { ...this.registryPolicy(r.intent), token: r.intent.token, tokenOut: r.intent.tokenOut, amount: r.intent.amount, to: r.intent.to, swap: r.intent.kind === "swap", slippage: r.intent.slippageBps, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: r.intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
+      // Saved reviews can carry an exposure reason from older builds or a higher past balance.
+      if (assessment.reasons.includes("exposure_limit")) throw new WalletError("policy_denied", "Change exposure limits interactively or reduce wallet funding first");
       if (liveTest) {
         if (assessment.reasons.length || Object.entries(validated.spend).some(([token, amount]) => BigInt(balances[token] ?? "0") < BigInt(amount))) throw new WalletError("policy_denied", "A funded test must satisfy every policy and balance limit; it cannot approve exceptions");
         if (retry && approvalState.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", "Reviewed gas fee no longer covers the current base fee");

@@ -313,6 +313,29 @@ test("a signed exception kept from relay by expiry names its replacement after r
   assert.equal((await f.service.replace(id, password, digest(replacement))).status, "superseding");
 });
 
+test("an old exposure review is checked against current balances before exact approval", async t => {
+  const f = await fixture(t), id = randomUUID(), balances = f.chain.balances;
+  const request = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+  // An older build could record this reason for dust in an unlisted token.
+  await f.store.session(async session => {
+    const journal = await Journal.open(session);
+    const record = journal.data.records.find(record => record.requestId === id);
+    record.reasons.push("exposure_limit");
+    await journal.save();
+  });
+  const [reviewed] = (await f.service.review(id, { forApproval: true })).records;
+  assert.ok(reviewed.reasons.includes("exposure_limit"));
+
+  f.chain.balances = async (...params) => ({ ...await balances(...params), native: "10000001" });
+  await assert.rejects(f.service.approve(id, password, digest(reviewed)), { code: "policy_denied", message: /reduce wallet funding/ });
+  assert.equal(f.submissions.length, 0);
+
+  f.chain.balances = balances;
+  await f.service.approve(id, password, digest(reviewed));
+  assert.equal((await f.service.send("transfer", request)).status, "submitted");
+});
+
 test("a signed exception refused for exposure while its approval is live is offered a retry", async t => {
   const f = await fixture(t), id = randomUUID(), relay = f.chain.relay, balances = f.chain.balances;
   const request = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
