@@ -2795,10 +2795,9 @@ test("a payment window too short to prepare and send in is refused before anythi
   assert.equal(sizeRequirements({ x402Version: 2, accepts: [{ ...requirements, maxTimeoutSeconds: 30 }] }, MAINNET)[0].option.maxTimeoutSeconds, 30);
 });
 
-test("a token the policy does not cover refuses a payment before anything is journaled", async t => {
-  const f = await x402Fixture(t), wcent = MAINNET.manifest.contracts.wcent.address.toLowerCase(), balances = f.chain.balances;
-  f.chain.balances = async (wallet, list) => ({ ...await balances(wallet, list), [wcent]: "1" });
-  f.service.balanceTokens = () => ["native", usdc, wcent];
+test("a balance above a listed token's exposure refuses a payment before anything is journaled", async t => {
+  const f = await x402Fixture(t), balances = f.chain.balances;
+  f.chain.balances = async (wallet, list) => ({ ...await balances(wallet, list), [usdc]: "100000001" });
   await assert.rejects(f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() }), e => e.code === "policy_denied" && /exposure_limit/.test(e.message));
   assert.equal((await f.records()).length, 0);
 });

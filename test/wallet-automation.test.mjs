@@ -26,6 +26,13 @@ test("default local candidate signs within policy without implying publication a
   assert.equal(f.submissions.length, 1);
 });
 
+test("dust in a token the policy does not list does not block spending", async t => {
+  const f = await fixture(t), balances = f.chain.balances, weth = MAINNET.manifest.canonicalTokens.WETH.address.toLowerCase();
+  // Anyone can send an unlisted canonical token to the public account address.
+  f.chain.balances = async (wallet, tokens) => ({ ...await balances(wallet, tokens), [weth]: "1" });
+  assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
+});
+
 test("trusted RPC policy is explicit, authenticated, and leaves legacy AAD unchanged", async () => {
   const key = Buffer.alloc(32, 1), wrapping = Buffer.alloc(32, 2);
   const binding = { schemaVersion: 1, walletId: randomUUID(), creationToken: randomUUID(), storage: "file" };
