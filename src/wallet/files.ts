@@ -162,18 +162,19 @@ export async function readPrivate(path: string, maxBytes = 65_536, permissionsCh
  * permissions, protects it. Only a bounded regular file is accepted.
  */
 export async function readBackupFile(path: string, maxBytes: number): Promise<Buffer> {
+  const invalid = `Backup must be a regular file of at most ${Math.floor(maxBytes / 1_048_576)} MiB`;
   // Checked before opening, since opening a FIFO or device could block or read without end.
   let found;
   try { found = await stat(path); } catch (error) {
     if (isMissing(error)) throw new WalletError("backup_authentication_failed", "Backup file not found");
     throw error;
   }
-  if (!found.isFile() || found.size > maxBytes) throw new WalletError("backup_authentication_failed", "Backup must be a regular file of at most 24 MiB");
+  if (!found.isFile() || found.size > maxBytes) throw new WalletError("backup_authentication_failed", invalid);
   // Non-blocking, so a path swapped for a FIFO after the check above cannot hang the open; the handle is checked again.
   const handle = await open(path, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NONBLOCK));
   try {
     const opened = await handle.stat();
-    if (!opened.isFile() || opened.size > maxBytes) throw new WalletError("backup_authentication_failed", "Backup must be a regular file of at most 24 MiB");
+    if (!opened.isFile() || opened.size > maxBytes) throw new WalletError("backup_authentication_failed", invalid);
     return await handle.readFile();
   } finally { await handle.close(); }
 }
