@@ -5,7 +5,7 @@ import { ResourceNotFoundRpcError, encodeAbiParameters, encodeEventTopics, kecca
 import { MAINNET } from "../src/config.ts";
 import { Ctx } from "../src/context.ts";
 import { operationEvent } from "../src/userop-receipt.ts";
-import { computeUserOpHash, encodeExecuteBatch } from "../src/userop.ts";
+import { BundlerEstimateRejectedError, computeUserOpHash, encodeExecuteBatch } from "../src/userop.ts";
 import { buildSwapCalls, planRoute } from "../src/swap.ts";
 import { WalletChain } from "../src/wallet/chain.ts";
 import { authenticateWallet, parseEnvelope, sealWallet, walletAad } from "../src/wallet/keystore.ts";
@@ -1173,6 +1173,80 @@ test("an account change during a retry keeps an approval whose nonce another req
   assert.equal((await f.service.send("transfer", approvedArgs)).status, "failed");
   assert.equal((await review()).userOpHash, exact.userOpHash);
   assert.equal(f.submissions.length, 1);
+});
+
+test("an approval granted after another request signed on its nonce is marked, so it is never rebuilt", async t => {
+  const f = await fixture(t), approved = randomUUID(), other = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, settled = false;
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => blockHash;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled && record.requestId === other
+    ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash } : undefined;
+  const approvedArgs = { ...args(approved), to: "0x0000000000000000000000000000000000000003" };
+  const review = async () => (await f.service.review(approved)).records[0];
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "approval_required");
+  // The other request signs on nonce 1 first; the account nonce has not moved yet, so approval still succeeds.
+  assert.equal((await f.service.send("transfer", args(other))).status, "submitted");
+  await f.service.approve(approved, password, digest(await review()));
+  const exact = await review();
+  assert.equal(exact.nonceTakenBy, other);
+  nonce = 2n; settled = true;
+  assert.equal((await f.service.operation(other)).status, "confirmed");
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    journal.data.records = journal.data.records.filter(r => r.requestId !== other);
+    await journal.save();
+  });
+  await assert.rejects(f.service.send("transfer", approvedArgs), { code: "validation_failed", message: /new request ID/ });
+  assert.equal((await review()).userOpHash, exact.userOpHash);
+  assert.equal(f.submissions.length, 1);
+});
+
+test("a rollback a refused simulation's later read shows does not drop the exact approval", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state;
+  const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  const review = async () => (await f.service.review(id)).records[0];
+  let refused = false, reads = 0;
+  // Only the second read after the refusal shows the rollback; one read decides both the rollback wait and the stale check.
+  f.chain.state = async () => {
+    const rolled = refused && ++reads > 1;
+    return { ...await state(), nonce: rolled ? 0n : 1n, block: rolled ? 13n : 12n, deployed: true };
+  };
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  await f.service.approve(id, password, digest(await review()));
+  const exact = await review();
+  f.chain.simulate = async () => { refused = true; throw new WalletError("simulation_failed", "AA25 invalid account nonce"); };
+  await assert.rejects(f.service.send("transfer", intent), { code: "simulation_failed" });
+  assert.equal(reads, 1);
+  const kept = await review();
+  assert.deepEqual(kept.approval, exact.approval);
+  assert.equal(kept.userOpHash, exact.userOpHash);
+  assert.equal(f.submissions.length, 0);
+});
+
+test("a gas estimate the bundler rejects because the account moved keeps the review retryable", async t => {
+  for (const moved of [true, false]) await t.test(moved ? "account moved" : "account unchanged", async t => {
+    const f = await fixture(t), id = randomUUID(), state = f.chain.state, build = f.chain.build.bind(f.chain);
+    const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+    const review = async () => (await f.service.review(id)).records[0];
+    let nonce = 1n;
+    f.chain.state = async () => ({ ...await state(), nonce, deployed: true });
+    assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+    f.chain.build = async () => { if (moved) nonce = 2n; throw new BundlerEstimateRejectedError("AA25 invalid account nonce"); };
+    if (moved) {
+      await assert.rejects(f.service.send("transfer", intent), { code: "approval_required", message: /Account state changed\. Retry with the same request ID/ });
+      assert.equal((await review()).status, "approval_required");
+      f.chain.build = build;
+      assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+      assert.equal((await review()).nonce, "2");
+    } else {
+      await assert.rejects(f.service.send("transfer", intent));
+      assert.equal((await review()).status, "failed");
+    }
+    assert.equal(f.submissions.length, 0);
+  });
 });
 
 test("a review an earlier build saved without its policy digest is not read as cleared", async t => {

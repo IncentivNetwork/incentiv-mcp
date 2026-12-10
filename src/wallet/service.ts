@@ -457,17 +457,18 @@ export class WalletService {
 
   private async simulateUnsignedReview(
     s: WalletSession, validated: ReturnType<typeof validateOperation>, state: ChainState, refuseStaleReview: (reason: string) => Promise<never>,
-    checkDeadline: (fresh: ChainState) => Promise<void>, beforeStaleCheck?: () => Promise<void>,
+    checkDeadline: (fresh: ChainState) => Promise<void>, beforeStaleCheck?: (fresh: ChainState) => Promise<void>,
   ): Promise<void> {
     try {
       await this.chain.simulate(validated);
     } catch (error) {
       if (error instanceof WalletError && error.code === "simulation_failed") {
-        await beforeStaleCheck?.();
         // A rejection may arrive before the normal post-simulation account check.
         const fresh = await this.chain.state(s.envelope).catch((error: unknown) => { if (snapshotFailure(error)) snapshotFault(error); throw rpcOutage(error); });
         // A lagging RPC can both reject the current nonce and still show the previous one.
         assertSnapshotNotBehind(fresh, state);
+        // The rollback wait sees the same read as the stale checks, so a rollback it misses cannot drop the approval.
+        await beforeStaleCheck?.(fresh);
         if (validated.op.nonce !== fresh.nonce || Boolean(validated.op.factory) === fresh.deployed) await refuseStaleReview("Account state changed");
         if (fresh.fees.baseFeePerGas > validated.op.maxFeePerGas) await refuseStaleReview(BASE_FEE_TOO_HIGH);
         // The chain clock can pass a swap deadline the local clock has not, and the router then reverts.
@@ -639,13 +640,20 @@ export class WalletService {
         if (r.approval && r.nonce !== undefined && BigInt(r.nonce) > state.nonce) {
           assertCurrentNonce(journal, r, state, "retry this request");
         }
+        const building = r;
+        // Building estimates gas at the bundler, which rejects the estimate if the account moved after this snapshot.
+        // That is a changed account, as during simulation; a rejection with the account unchanged still fails the request.
+        const prepare = () => this.prepareUnsignedOperation(s, building, state).catch(async (error: unknown) => {
+          if (error instanceof BundlerEstimateRejectedError) await this.recheckAccount(s, state, () => refuseChangedAccount(building));
+          throw error;
+        });
         if (!r.approval) {
-          await this.prepareUnsignedOperation(s, r, state);
+          await prepare();
         } else if (!matchesAccountState(r.operation, state) && !nonceUsedHere()) {
           // A stale approval is rebuilt for a fresh review, unless another request held or used its nonce: that one can
           // never be sent under this request ID, as its status says.
           clearUnsignedReview(r);
-          await this.prepareUnsignedOperation(s, r, state);
+          await prepare();
         } else if (!matchesAccountState(r.operation, state) && r.nonceTakenBy && !takenBy()) {
           throw new WalletError("validation_failed", nonceUsedByAction(r.nonceTakenBy));
         }
@@ -663,15 +671,15 @@ export class WalletService {
         };
         // A rollback under the built nonce makes the bundler refuse it, so an exact approval stays usable once that nonce
         // is current again. This runs before a failed review simulation is refused as stale, which would drop the approval.
-        const keepRolledBackApproval = async () => {
+        const keepRolledBackApproval = async (read?: ChainState) => {
           if (!record.approval) return;
           // RPCs disagree, fail or lose the block they were asked about most often during the very reorg that rolls a nonce
           // back, so such a read keeps the request too, as on the other snapshot reads.
-          const rolled = await this.chain.state(s.envelope).catch((read: unknown) => { if (snapshotFailure(read)) snapshotFault(read); return undefined; });
+          const rolled = read ?? await this.chain.state(s.envelope).catch((read: unknown) => { if (snapshotFailure(read)) snapshotFault(read); return undefined; });
           // A read behind the snapshot is a lagging RPC, which the review check below refuses without dropping the review.
           if (rolled && rolled.nonce < state.nonce && !snapshotBehind(rolled, state)) await rolledBack(rolled);
         };
-        if (retryingReview) await this.simulateUnsignedReview(s, validated, state, reason => requireFreshReview(record, reason), fresh => assertUsableDeadline(record, fresh), keepRolledBackApproval);
+        if (retryingReview) await this.simulateUnsignedReview(s, validated, state, reason => requireFreshReview(record, reason), fresh => assertUsableDeadline(record, fresh), fresh => keepRolledBackApproval(fresh));
         else await this.chain.simulate(validated).catch(async (error: unknown) => {
           if (error instanceof WalletError && error.code === "simulation_failed") await keepRolledBackApproval();
           throw error;
@@ -1947,6 +1955,9 @@ export class WalletService {
       }
       const expiresAt = Math.min(approvedAt + 300_000, limits.expiresAt ?? Infinity, usableUntil);
       r.approval = { intentHash: r.intentHash, userOpHash: r.userOpHash, operationDigest: digest(unsigned), policyDigest, expiresAt, ...(liveTest ? { liveTest: { requestId: r.requestId, policyDigest } } : {}) };
+      // A request signed on this nonce before the approval marked nothing, and it may later leave the live journal.
+      const taken = approvedNonceTaker(journal, r, policyDigest);
+      if (taken) r.nonceTakenBy = taken.requestId;
       r.sequence = ++journal.data.sequence; await journal.save();
     });
   }
