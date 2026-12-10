@@ -169,7 +169,8 @@ export async function readBackupFile(path: string, maxBytes: number): Promise<Bu
     throw error;
   }
   if (!found.isFile() || found.size > maxBytes) throw new WalletError("backup_authentication_failed", "Backup must be a regular file of at most 24 MiB");
-  const handle = await open(path, constants.O_RDONLY);
+  // Non-blocking, so a path swapped for a FIFO after the check above cannot hang the open; the handle is checked again.
+  const handle = await open(path, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NONBLOCK));
   try {
     const opened = await handle.stat();
     if (!opened.isFile() || opened.size > maxBytes) throw new WalletError("backup_authentication_failed", "Backup must be a regular file of at most 24 MiB");
