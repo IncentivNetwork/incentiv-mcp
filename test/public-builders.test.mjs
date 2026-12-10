@@ -45,6 +45,7 @@ function context() {
       assert.fail(`Unexpected contract read: ${functionName}`);
     },
   };
+  ctx.deadlineClient = () => ctx.client;
   return { ctx, reads };
 }
 
@@ -61,7 +62,7 @@ test("get_portfolio still reports canonical tokens, and says discovery failed, w
   const { ctx } = context();
   const weth = MAINNET.manifest.canonicalTokens.WETH.address;
   const down = async () => { throw new Error("explorer unavailable"); };
-  ctx.indexer.listAssets = async () => assert.fail("portfolio must not refresh the global catalog");
+  ctx.indexer.listAssets = down;
   ctx.indexer.accountAssets = down;
   const requested = [];
   const readBalances = ctx => {
@@ -81,16 +82,19 @@ test("get_portfolio still reports canonical tokens, and says discovery failed, w
   assert.equal(portfolio.positions.find(p => p.address?.toLowerCase() === weth.toLowerCase())?.token, "WETH");
 
   const { ctx: healthy } = context();
+  let catalogLoads = 0;
+  healthy.indexer.listAssets = async () => { catalogLoads++; return { items: [] }; };
   readBalances(healthy);
   const complete = data(await (await connect(t, healthy)).callTool({ name: "get_portfolio", arguments: { address: account } }));
   assert.equal(complete.discovery_available, true);
   assert.equal(complete.warning, undefined);
+  assert.equal(catalogLoads, 0, "complete discovery must not load the global catalog");
   assert.ok(complete.positions.some(p => p.address?.toLowerCase() === weth.toLowerCase()));
 });
 
 test("get_portfolio distinguishes truncated discovery from an invalid explorer response", async t => {
+  // Nothing has loaded the token catalog yet, as in a fresh server process.
   const { ctx } = context();
-  await ctx.knownTokens();
   const indexer = new IndexerClient("https://explorer.example.test/api/v2");
   ctx.indexer.accountAssets = indexer.accountAssets.bind(indexer);
   const holdings = Array.from({ length: 201 }, (_, i) => ({
@@ -201,6 +205,63 @@ test("get_portfolio reads snapshot decimals in parallel and never shows base uni
   assert.equal(failed.balance, undefined);
   assert.match(failed.note, /decimals unavailable/i);
   assert.equal(portfolio.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase()).balance, "0.000005");
+});
+
+test("get_portfolio stops waiting for a stalled token catalog", async t => {
+  const { ctx } = context();
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => timeout(ms === 5_000 ? 20 : ms));
+  ctx.indexer.accountAssets = async () => { throw new Error("explorer unavailable"); };
+  ctx.indexer.listAssets = () => new Promise(() => {});
+  const client = await connect(t, ctx);
+  const portfolio = data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }, undefined, { timeout: 2_000 }));
+  assert.equal(portfolio.discovery_available, false);
+  assert.equal(portfolio.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase()).balance, "1");
+});
+
+test("get_portfolio bounds stalled reads and stops them when the caller cancels", async t => {
+  const stalled = stall => {
+    const { ctx } = context();
+    const calls = [], started = Promise.withResolvers(), stopped = Promise.withResolvers();
+    ctx.deadlineClient = signal => Object.fromEntries(Object.entries(ctx.client).map(([method, run]) => [method, async call => {
+      signal.throwIfAborted();
+      const name = call?.functionName ?? method;
+      calls.push(name);
+      if (name !== stall) return run(call);
+      started.resolve();
+      return new Promise((_, reject) => signal.addEventListener("abort", () => { stopped.resolve(); reject(signal.reason); }, { once: true }));
+    }]));
+    return { ctx, calls, started, stopped };
+  };
+  const timeout = AbortSignal.timeout;
+  let shortened;
+  t.mock.method(AbortSignal, "timeout", ms => timeout(ms === shortened ? 20 : ms));
+  const call = (client, options) => client.callTool({ name: "get_portfolio", arguments: { address: account } }, undefined, { timeout: 2_000, ...options });
+
+  // Metadata that stalls costs only the formatting, and the snapshot is still confirmed.
+  shortened = 35_000;
+  const metadata = stalled("decimals");
+  const position = data(await call(await connect(t, metadata.ctx))).positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase());
+  assert.equal(position.raw, "1000000");
+  assert.equal(position.balance, undefined);
+  assert.equal(metadata.calls.at(-1), "getBlock");
+
+  shortened = 45_000;
+  const result = await call(await connect(t, stalled("readBalances").ctx));
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /could not be read in time/);
+
+  shortened = undefined;
+  for (const stall of ["readBalances", "decimals"]) {
+    const cancelled = stalled(stall), caller = new AbortController();
+    const rejected = assert.rejects(call(await connect(t, cancelled.ctx), { signal: caller.signal }));
+    await cancelled.started.promise;
+    caller.abort();
+    await rejected;
+    await cancelled.stopped.promise;
+    await sleep(20);
+    assert.equal(cancelled.calls.at(-1), stall, "a cancelled request must not start more reads");
+  }
 });
 
 test("get_portfolio preserves finite valuations when explorer prices overflow", async t => {

@@ -367,10 +367,20 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     },
     wrap(async (args: { address?: string }, requestSignal) => {
       const address = ctx.resolveAccount(args.address);
-      const deadline = AbortSignal.timeout(10_000);
-      const signal = requestSignal ? AbortSignal.any([deadline, requestSignal]) : deadline;
+      const within = (ms: number) => {
+        const deadline = AbortSignal.timeout(ms);
+        return requestSignal ? AbortSignal.any([deadline, requestSignal]) : deadline;
+      };
+      // One deadline bounds the whole call. Metadata stops earlier, so a stalled token still leaves time to confirm the snapshot.
+      const signal = within(45_000);
+      const client = ctx.deadlineClient(signal), metadataClient = ctx.deadlineClient(within(35_000));
+      const read = <T>(pending: Promise<T>) => pending.catch(error => {
+        requestSignal?.throwIfAborted();
+        if (signal.aborted) throw new Error("The portfolio could not be read in time. Retry get_portfolio");
+        throw error;
+      });
       const batchSize = 200;
-      const discovery = await ctx.indexer.accountAssets(address, batchSize, signal).catch(() => undefined);
+      const discovery = await ctx.indexer.accountAssets(address, batchSize, within(10_000)).catch(() => undefined);
       requestSignal?.throwIfAborted();
       const listed = new Map(discovery?.items.map(item => [item.assetId.toLowerCase(), item]));
       const pinned = new Map(Object.entries({
@@ -378,26 +388,36 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         WCENT: cfg.manifest.contracts.wcent,
       }).map(([symbol, pin]) => [pin.address.toLowerCase(), symbol]));
       // Always check pinned holdings, including when the explorer is reachable but behind the chain.
-      const fallback = !discovery || discovery.truncated
+      const incomplete = !discovery || discovery.truncated;
+      if (incomplete) {
+        // The catalog load is shared with other calls, so stop waiting for it instead of cancelling it.
+        const wait = within(5_000);
+        await Promise.race([ctx.knownTokens(), new Promise<void>(resolve => {
+          if (wait.aborted) resolve();
+          else wait.addEventListener("abort", () => resolve(), { once: true });
+        })]);
+        requestSignal?.throwIfAborted();
+      }
+      const fallback = incomplete
         ? ctx.cachedTokens().filter(token => token.address !== NATIVE).map(token => token.address)
         : [];
       const tokens = [...new Set([...listed.keys(), ...pinned.keys(), ...fallback].map(token => token.toLowerCase()))];
       const balances: bigint[] = [];
-      const { number: blockNumber, hash: blockHash } = await ctx.client.getBlock({ blockTag: "latest" });
+      const { number: blockNumber, hash: blockHash } = await read(client.getBlock({ blockTag: "latest" }));
       if (blockNumber === null || !blockHash) throw new Error("Could not determine the portfolio balance snapshot");
       for (let start = 0; start < tokens.length; start += batchSize) {
         const batch = tokens.slice(start, start + batchSize);
-        const values = await ctx.client.readContract({
+        const values = await read(client.readContract({
           address: cfg.manifest.contracts.bulkBalanceReader.address,
           abi: bulkBalanceReaderAbi,
           functionName: "readBalances",
           args: [address, batch.map(token => getAddress(token))],
           blockNumber,
-        });
+        }));
         if (values.length !== batch.length) throw new Error("Balance reader returned the wrong number of token balances");
         balances.push(...values);
       }
-      const native = await ctx.client.getBalance({ address, blockNumber });
+      const native = await read(client.getBalance({ address, blockNumber }));
 
       const positions: Record<string, unknown>[] = [];
       let totalUsd = 0;
@@ -416,9 +436,9 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const metadata: (TokenInfo | undefined)[] = [];
       for (let start = 0; start < nonzero.length; start += 16) {
         metadata.push(...await Promise.all(nonzero.slice(start, start + 16).map(({ token, holding, pinnedSymbol }) => {
-          const read = ctx.readAddressToken(getAddress(token), ctx.client, blockNumber);
-          return (pinnedSymbol ?? holding?.symbol) && (holding?.name || pinnedSymbol) ? read.token : read.withLabels();
-        }).map(read => read.catch(() => undefined))));
+          const info = ctx.readAddressToken(getAddress(token), metadataClient, blockNumber);
+          return (pinnedSymbol ?? holding?.symbol) && (holding?.name || pinnedSymbol) ? info.token : info.withLabels();
+        }).map(info => info.catch(() => undefined))));
       }
       for (const [i, { token, bal, holding, pinnedSymbol }] of nonzero.entries()) {
         const address = getAddress(token);
@@ -450,7 +470,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           value_usd: valueUsd === undefined ? undefined : Number(valueUsd.toFixed(2)),
         }, ["token", "name"]));
       }
-      const canonical = await ctx.client.getBlock({ blockNumber });
+      const canonical = await read(client.getBlock({ blockNumber }));
       if (canonical.hash !== blockHash) throw new Error("The portfolio balance snapshot changed during the read. Retry get_portfolio");
       const totalInRange = Number.isFinite(totalUsd);
       return ok({

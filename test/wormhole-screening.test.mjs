@@ -84,6 +84,7 @@ function context(t, {
       }
     },
   };
+  ctx.deadlineClient = () => ctx.client;
   return ctx;
 }
 
