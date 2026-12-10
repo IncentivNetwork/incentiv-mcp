@@ -68,9 +68,8 @@ function context(t, {
     }
   });
   ctx.client = {
-    getBlock: async () => ({ baseFeePerGas: 1n }),
+    getBlock: async () => ({ baseFeePerGas: 1n, number: 123n, hash }),
     getCode: async () => "0x6000",
-    getBlockNumber: async () => 123n,
     getBalance: async () => 10n ** 18n,
     readContract: async ({ functionName, args }) => {
       switch (functionName) {

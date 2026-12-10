@@ -29,10 +29,9 @@ function context() {
     accountAssets: async () => ({ items: [{ assetId: usdc, symbol: "USDC", name: "USD Coin", price: 2 }] }),
   };
   ctx.client = {
-    getBlock: async () => ({ baseFeePerGas: 1n }),
+    getBlock: async () => ({ baseFeePerGas: 1n, number: 42n, hash: "0x" + "ab".repeat(32) }),
     getCode: async () => "0x6000",
     getBalance: async () => max,
-    getBlockNumber: async () => 42n,
     getTransactionCount: async () => 7,
     estimateGas: async () => 21000n,
     readContract: async ({ address, functionName, args }) => {
@@ -140,6 +139,19 @@ test("get_portfolio distinguishes truncated discovery from an invalid explorer r
     assert.match(unavailable.warning, /could not list/);
   }
   assert.equal(observedAbort, true);
+});
+
+test("get_portfolio refuses balances when the block hash changes at the same height", async t => {
+  const { ctx } = context();
+  const getBlock = ctx.client.getBlock;
+  ctx.client.getBlock = async args => {
+    const block = await getBlock();
+    return args.blockNumber === block.number ? { ...block, hash: "0x" + "cd".repeat(32) } : block;
+  };
+  const client = await connect(t, ctx);
+  const result = await client.callTool({ name: "get_portfolio", arguments: { address: account } });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /snapshot changed/);
 });
 
 function data(response) {

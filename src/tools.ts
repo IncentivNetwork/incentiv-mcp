@@ -383,7 +383,8 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         : [];
       const tokens = [...new Set([...listed.keys(), ...pinned, ...fallback].map(token => token.toLowerCase()))];
       const balances: bigint[] = [];
-      const blockNumber = await ctx.client.getBlockNumber({ cacheTime: 0 });
+      const { number: blockNumber, hash: blockHash } = await ctx.client.getBlock({ blockTag: "latest" });
+      if (blockNumber === null || !blockHash) throw new Error("Could not determine the portfolio balance snapshot");
       for (let start = 0; start < tokens.length; start += batchSize) {
         const batch = tokens.slice(start, start + batchSize);
         const values = await ctx.client.readContract({
@@ -397,6 +398,8 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         balances.push(...values);
       }
       const native = await ctx.client.getBalance({ address, blockNumber });
+      const canonical = await ctx.client.getBlock({ blockNumber });
+      if (canonical.hash !== blockHash) throw new Error("The portfolio balance snapshot changed during the read. Retry get_portfolio");
 
       const positions: Record<string, unknown>[] = [];
       let totalUsd = 0;
