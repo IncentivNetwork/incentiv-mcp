@@ -4,6 +4,7 @@ import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { WalletError } from "./keystore.js";
 import type { Socket } from "node:net";
@@ -130,13 +131,18 @@ export async function syncDirectory(path: string): Promise<void> {
   } finally { await handle.close(); }
 }
 
-export async function writeNew(path: string, bytes: Buffer | string): Promise<void> {
+export async function writeNew(path: string, bytes: Buffer | string, { discardOnError = false } = {}): Promise<void> {
   const handle = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW), 0o600);
   try {
-    if (process.platform === "win32") await windows("protect", [path]);
-    await handle.writeFile(bytes); await handle.sync();
-  } finally { await handle.close(); }
-  await syncDirectory(dirname(path));
+    try {
+      if (process.platform === "win32") await windows("protect", [path]);
+      await handle.writeFile(bytes); await handle.sync();
+    } finally { await handle.close(); }
+    await syncDirectory(dirname(path));
+  } catch (error) {
+    if (discardOnError) await unlink(path).catch(() => {});
+    throw error;
+  }
 }
 
 export async function readPrivate(path: string, maxBytes = 65_536, permissionsChecked = false): Promise<Buffer> {
@@ -157,13 +163,60 @@ export async function readJson(path: string, permissionsChecked = false): Promis
   } finally { bytes.fill(0); }
 }
 
-export async function replacePrivate(path: string, content: string | Buffer, checkpoint?: (point: string) => Promise<void>): Promise<void> {
+/** Windows file scanners can temporarily block a rename by opening a path without delete sharing. */
+export async function renameWalletPath(source: string, destination: string, beforeRetry?: () => Promise<void>): Promise<void> {
+  const initialBackoff = 20;
+  let renameError: unknown;
+  for (let backoff = initialBackoff; ; backoff *= 2) {
+    let renaming = false;
+    try {
+      // The ownership check reads the lock file, which a scanner can hold too, so its sharing errors are retried like the rename's.
+      if (backoff > initialBackoff) await beforeRetry?.();
+      renaming = true;
+      await rename(source, destination);
+      return;
+    } catch (error) {
+      if (renaming) renameError = error;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (process.platform !== "win32" || (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) throw error;
+      // Once the budget is spent, report the rename's own failure rather than a sharing error from the last ownership check.
+      if (backoff > 320) throw renameError ?? error;
+      await delay(backoff);
+    }
+  }
+}
+
+export async function replacePrivate(path: string, content: string | Buffer, {
+  checkpoint, beforeRetry,
+}: { checkpoint?: (point: string) => Promise<void>; beforeRetry?: () => Promise<void> } = {}): Promise<void> {
   if (await exists(path)) await verifyPaths([path]);
   const temporary = join(dirname(path), `.commit-${randomUUID()}.tmp`);
-  await writeNew(temporary, content);
-  await checkpoint?.("temporary_flushed");
-  await rename(temporary, path); await checkpoint?.("renamed");
-  await syncDirectory(dirname(path)); await checkpoint?.("directory_flushed");
+  await writeNew(temporary, content, { discardOnError: true });
+  try {
+    await checkpoint?.("temporary_flushed");
+    await renameWalletPath(temporary, path, beforeRetry);
+  } catch (error) {
+    await unlink(temporary).catch(() => {});
+    throw error;
+  }
+  // Until the directory is flushed a crash can bring back the old file, so a failure up to then is not a completed write.
+  await checkpoint?.("renamed");
+  await syncDirectory(dirname(path));
+  try { await checkpoint?.("directory_flushed"); } catch (error) { throw committedError(error); }
+}
+
+const committedErrors = new WeakSet<object>();
+
+/** Preserve an error's identity and type when it is raised after the replaced file is durable. */
+export function committedError(error: unknown): object {
+  const marked = error !== null && typeof error === "object"
+    ? error : new Error("The write completed, then a later step failed", { cause: error });
+  committedErrors.add(marked);
+  return marked;
+}
+
+export function isCommittedWriteError(error: unknown): boolean {
+  return error !== null && typeof error === "object" && committedErrors.has(error);
 }
 
 export const replacePublic = replacePrivate;

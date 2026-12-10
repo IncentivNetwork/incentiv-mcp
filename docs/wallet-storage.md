@@ -206,6 +206,7 @@ incentiv-mcp wallet agent-consent revoke
 incentiv-mcp wallet upgrade-implementation
 incentiv-mcp wallet recover
 incentiv-mcp wallet approve <request-id>
+incentiv-mcp wallet agent-consent revoke
 incentiv-mcp wallet disable
 incentiv-mcp wallet operation resolve <request-id>
 incentiv-mcp wallet operation resolve <request-id> --replace [--native-gas]
@@ -288,49 +289,101 @@ the wallet refuses new approvals, signatures, and relay of original operations.
 Previously transmitted signatures can still settle. Status checks and locally
 reviewed same-nonce cancellation remain available. An enabled wallet can also
 [revoke outstanding agent consent](agent-registry.md#expiry-and-cancellation)
-after expiry. Retry with the same request ID while the approval is valid. After
-renewing the policy, retry a pending unsigned request with the same ID to
-evaluate it under the renewed policy. The journal retains a binding for each
-signed request for the wallet's lifetime, except archived x402 payments you
-clear. Transfers and swaps are recorded only once they await review or are
+after expiry. Approval covers the displayed
+policy exceptions, including the specific assets over their daily limits.
+The wallet checks for new exceptions before signing and relaying. If one
+appears, retrying an unsigned request with the same ID returns
+it for review. A signed request keeps its reservation and relay is refused.
+`wallet approve` also refuses unsigned reviews made under a different policy,
+saved without a policy digest, or missing the assets for a daily-limit exception.
+Retry with the same request ID to review the operation under the current policy,
+including after renewal. A signed operation with an older, unscoped daily-limit
+approval can be retried once it fits each daily budget, provided the exact
+approval is still unexpired and matches the current policy. If the approval
+expires or the policy changes, clear the operation with a same-nonce
+replacement. A signed request that was never sent is relayed after renewal only
+if it needed no exception approval and the renewed policy permits it. Otherwise,
+cancel it with a same-nonce replacement. The journal keeps every signed request
+for the wallet's lifetime, except archived x402 payments you clear. Transfers
+and swaps are recorded only once they await review or are
 signed. New review requests are refused while 32 unsigned ones await review or were
 refused after it. A review nobody approves is removed a day after it was first
 recorded (retries do not extend this), one refused after review ten minutes after it
 ended. A review cancelled by a capability approval, restore or upgrade is kept
 until a day after it was first recorded or ten minutes after it was cancelled,
-whichever is later. A lapsed request is evaluated afresh on retry.
-
-Replacement review builds a zero-value self-transfer at the original nonce using
-the original operation's gas token. Use `--native-gas` when the token balance or
-paymaster cannot cover it. Until a verified receipt resolves the nonce, the wallet
-keeps the original reservation and adds the gas reservation for each signed
-replacement. The candidates share a nonce, so only one can settle. When the
-bundler has no receipt and the nonce has been used, the wallet searches
-EntryPoint events starting up to 128 blocks before the signing block. Disabling
-stops the wallet from rebroadcasting its signed operations. A seller that
-already holds a signed x402 payment can still submit it until the nonce is
-consumed, even after the payment's HTTP deadline.
-
+whichever is later. A lapsed request is evaluated afresh on retry. Replacement
+review builds a zero-value self-transfer at the original nonce using the original operation’s gas token,
+or native gas with `--native-gas` when the token balance or paymaster cannot cover it;
+either original or replacement may win. For each asset, the wallet reserves the
+largest amount one candidate can spend until a verified receipt resolves the nonce. When the bundler no longer reports a receipt and the nonce
+has been used, the wallet searches EntryPoint events starting up to 128 blocks
+before the signing block. Disabling prevents either from being rebroadcast by this wallet; an x402 payment the seller holds can still settle after its seller deadline if its nonce has yet to be consumed.
 For new settlements the wallet rechecks the receipt block and nonce until the
 settlement is 128 blocks deep. A reorg can reopen the request and restore its
-reservations. If it reopens more than one request, resolve the earliest nonce
-first. If a different canonical EntryPoint operation consumed the account's exact
-main nonce, status shows `superseded` and its `external_user_op_hash`. The original
-reservation counts against the daily budget for 24 hours because the wallet
-cannot account for what an outside signer authorized.
+reservations. A reopened request can sit above the account's nonce, when another
+copy of the account used the nonce below it; a new request then signs at that
+nonce, with the reopened request's reservation still counted, and the reopened
+request can be retried with its request ID once the new one settles. Every
+reopened request is still live, so the request that fills the nonce must be one
+the user asked for, never a repeat of a recorded request under a new request ID.
+A request already built on the nonce the reopened one holds can never be sent at
+it, so its refusal asks for a new request ID. While the chain head is below the
+block any reopened main-lane request, or one of its signed replacements, was
+signed at, the read may simply be behind, so the gap is not used and the refusal
+names the earliest reopened request instead. A request signed before v0.4.0
+recorded no signing block, so a gap below it is never used. If the reorg also left the account
+undeployed, the new request deploys it: a reopened operation that carries no
+factory cannot land before the account exists, so only one that does still
+blocks a second deployment. If a different canonical EntryPoint operation
+consumed the account's exact main nonce, the request becomes superseded and
+reports that operation's hash as `external_user_op_hash`. The most one of its signed candidates
+could have spent counts against the daily budget for 24 hours, because the wallet
+cannot account for what an outside signer authorized. A settlement or other
+change of a pending request's status is reported only once the journal holds it,
+with its directory flushed so a crash cannot bring back the old journal.
+If that write fails, as on a full disk, the request is shown as journaled, a
+retry sends nothing, a replacement is refused, and a later call records it. While a settlement from the
+last hour is still being rechecked and an RPC cannot be read, reading or retrying
+a request fails with `rpc_unavailable`, as for x402 payments; older settlements
+still read from the journal. When a reorg leaves several main-lane requests
+pending, retrying or replacing the earliest checks the balance without the
+reservations of the later ones, since those requests cannot run before it. The
+reservations still count against the daily budget, and against a new request
+through its first submission. A later request this wallet retries is checked
+against the balance left then, but bytes already relayed before the reorg may
+land without that check, right after the earlier one or in the same bundle. The
+chain still limits them to the balance, so one the balance no longer covers
+fails, though it may still pay its gas. A bundle takes the gas paid in CENT
+before it runs any of its operations, so a later request that pays in CENT can
+also leave an earlier one in the same bundle short of CENT. The earlier one then
+fails too, and may still pay its gas.
 
 A signed token-paid replacement can become unsendable when the paymaster's terms
 move, since the bundler then refuses the same bytes. Use `--native-gas` to review
 a replacement. If a signed native replacement also becomes unrelayable, review
 another native fee bump at the same nonce. Every signed candidate may still win,
-so the wallet checks each hash until a verified receipt. `replacement_user_op_hash`
-shows the latest signed replacement. `settled_replacement_user_op_hash` identifies
-the replacement that actually settled. Once the journal stores an earlier signed native candidate or records which
-replacement settled, opening it or its backup requires a build that understands
-those records. This includes settled token-paid replacements and x402 cancellations.
-Version 0.4.0 and earlier can report `Journal authentication or schema validation failed`
-when opening the journal, or `Backup, recovery passphrase, network identity or history is invalid`
-when restoring its backup. Either error can occur with intact data and the correct recovery passphrase.
+so the wallet checks each hash until it verifies a receipt.
+Once a replacement settles, `settled_replacement_user_op_hash` identifies the
+confirmed candidate. `replacement_user_op_hash` shows the latest signed candidate.
+Once the journal stores earlier signed native candidates, records settlement of
+any replacement, including a token-paid replacement or an x402 cancellation, or
+records a search for, or the hash of, an operation another signer used the nonce
+for (`external_user_op_hash`), opening the journal or its backup requires a build
+that supports those records.
+Saving an unsigned approval review can write `reviewPolicyDigest` or
+`reviewDailyLimitAssets` before anything is signed or approved. Reopening that
+journal or restoring a backup containing either field requires a build that
+supports those fields. Older builds with strict schemas refuse the journal or
+backup.
+Signing a request on the nonce of an approved request awaiting review or retry
+writes `nonceTakenBy` on that approved request, as does approving a request
+whose nonce another request was already signed on. Builds that predate the
+field refuse the journal or backup in the same way.
+The same applies once the journal records issued agent consent metadata or
+a consent revocation. Version 0.4.0 and earlier refuse such a journal with
+`Journal authentication or schema validation failed` and such a backup with
+`Backup, recovery passphrase, network identity or history is invalid`, even
+when the data and the recovery passphrase are intact.
 
 Backup refuses while any operation owns a nonce. The portable bundle encrypts
 the envelope, wrapping key and complete authenticated journal using scrypt

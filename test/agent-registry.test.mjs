@@ -3,7 +3,7 @@ import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
-import { createPublicClient, custom, encodeAbiParameters, encodeEventTopics, HttpRequestError, recoverMessageAddress, decodeFunctionData, encodeFunctionData, encodeErrorResult } from "viem";
+import { createPublicClient, custom, encodeAbiParameters, encodeEventTopics, HttpRequestError, RpcRequestError, recoverMessageAddress, decodeFunctionData, encodeFunctionData, encodeErrorResult } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { MAINNET, configurationId, loadConfig, parseConfig, withoutAgentRegistry } from "../src/config.ts";
 import { deriveSmartAccount } from "../src/network.ts";
@@ -14,7 +14,7 @@ import { approveCapabilities, reviewCapabilities } from "../src/wallet/capabilit
 import { limitsSchema, policyViolations } from "../src/wallet/policy.ts";
 import { isTransportFailure, replacementFees, WalletChain } from "../src/wallet/chain.ts";
 import { Ctx } from "../src/context.ts";
-import { buildUserOpUnsigned, computeUserOpHash, encodeExecuteBatch, userOpToJson } from "../src/userop.ts";
+import { buildUserOpUnsigned, computeUserOpHash, encodeExecuteBatch, userOpFromJson, userOpToJson } from "../src/userop.ts";
 import { args as transfer, fixture, limits, password, unsigned } from "../scripts/wallet-pipeline-fixture.mjs";
 import { join } from "node:path";
 import { previousImplementationConfig } from "../src/account-upgrade.ts";
@@ -270,6 +270,21 @@ test("a rejected link request leaves no journal record and oversized signatures 
   await f.store.session(async s => assert.equal((await Journal.open(s)).data.records.length, 0));
 });
 
+test("terminal approval refuses a Portal deadline that expires during simulation", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const f = await registryFixture(t, false), id = randomUUID();
+  const request = { request_id: id, approval: f.approval };
+  assert.equal((await f.service.send("link_agent", request)).status, "approval_required");
+  const [review] = (await f.service.review(id, { forApproval: true })).records;
+  f.chain.simulate = async () => { now = review.deadline * 1000; };
+  await assert.rejects(f.service.approve(id, password, digest(review)),
+    { code: "registry_approval_expired", message: /fresh Portal approval/ });
+  const [current] = (await f.service.review(id)).records;
+  assert.equal(current.approval, undefined);
+  assert.equal(f.submissions.length, 0);
+});
+
 test("bad consent closes an existing link record on retry", async t => {
   const f = await registryFixture(t, false), id = randomUUID(), args = { request_id: id, approval: f.approval };
   assert.equal((await f.service.send("link_agent", args)).status, "approval_required");
@@ -287,6 +302,33 @@ test("bad consent closes an existing link record on retry", async t => {
   f.chain.verifyRegistry = async () => { throw new WalletError("registry_already_linked", "Already linked"); };
   await assert.rejects(f.service.send("link_agent", crashedArgs), { code: "registry_already_linked" });
   assert.equal((await f.service.operation(crashed)).status, "failed");
+});
+
+test("expiry during a saved registry review leaves the same request retryable after renewal", async t => {
+  const f = await registryFixture(t, false);
+  const request = { request_id: randomUUID(), approval: f.approval };
+  const now = Date.now();
+  let clock = now;
+  t.mock.method(Date, "now", () => clock);
+  const expiresAt = now + 60_000;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...s.envelope.policy.limits, expiresAt } }));
+  assert.equal((await f.service.send("link_agent", request)).status, "approval_required");
+
+  const simulate = f.chain.simulate;
+  f.chain.simulate = async (...args) => { await simulate(...args); clock = expiresAt; };
+  await assert.rejects(f.service.send("link_agent", request), { code: "policy_expired" });
+  const waiting = await f.service.operation(request.request_id);
+  assert.equal(waiting.status, "approval_required");
+  assert.equal(waiting.last_error, "policy_expired");
+  assert.match(waiting.next_action, /renew the local wallet policy with incentiv-mcp setup, then retry with the same request ID while the Portal approval is still valid\.$/);
+
+  f.chain.simulate = simulate;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...s.envelope.policy.limits, expiresAt: now + 120_000 } }));
+  await assert.rejects(f.service.approve(request.request_id, password, digest((await f.service.review(request.request_id)).records[0])), { code: "validation_failed", message: /then retry with the same request ID while the Portal approval is still valid$/ });
+  const renewed = await f.service.send("link_agent", request);
+  assert.equal(renewed.status, "approval_required");
+  assert.equal(renewed.last_error, undefined);
+  assert.equal(f.submissions.length, 0);
 });
 
 test("an expired terminal approval still expires its link record", async t => {
@@ -379,7 +421,7 @@ test("an RPC failure keeps a link request and its local approval retryable", asy
   assert.equal(permitted.status, "approval_required"); assert.equal(permitted.reasons, undefined); assert.equal(permitted.last_error, "registry_rpc_unavailable");
   assert.match(permitted.next_action, /same request ID.*not needed/);
   const review = await g.service.review(fresh);
-  await assert.rejects(g.service.approve(fresh, password, digest(review.records[0])), { code: "validation_failed" });
+  await assert.rejects(g.service.approve(fresh, password, digest(review.records[0])), { code: "validation_failed", message: /does not need terminal approval/ });
   const sent = await g.service.send("link_agent", freshArgs);
   assert.equal(sent.status, "submitted"); assert.equal(sent.last_error, undefined);
 });
@@ -687,6 +729,42 @@ test("a revert reported as -32603 is not a transport failure", async () => {
   // A lagging node's -32000 is temporary; a -32000 revert without data is the contract's answer.
   for (const message of ["header not found", "missing trie node"]) assert.equal(isTransportFailure(await read(() => { throw Object.assign(new Error(message), { code: -32000 }); })), true, message);
   assert.equal(isTransportFailure(await read(() => { throw Object.assign(new Error("execution reverted"), { code: -32000 }); })), false);
+  // viem sets `status` only for a non-2xx response. A rate limit counts by its code or its status alone, and a revert stays the contract's answer at any status.
+  const answer = (code, status, message) => () => { throw new RpcRequestError({ url: "https://rpc.example.test", status, body: {}, error: { code, message, data: code === 3 ? "0x08c379a0" : undefined } }); };
+  for (const [code, status, expected, message = "request failed"] of [[-32007, undefined, true], [429, undefined, true], [-32099, 408, true], [-32099, 429, true], [-32099, 500, true], [-32099, 502, true],
+    [-32099, undefined, false], [-32099, 400, false], [-32099, 403, false], [3, 500, false, "execution reverted"], [-32603, 503, false, "execution reverted"], [-32000, 500, false, "execution reverted"]]) {
+    assert.equal(isTransportFailure(await read(answer(code, status, message))), expected, `${code} ${message} at HTTP ${status ?? 200}`);
+  }
+});
+
+test("a link stays unsigned when the final chain snapshot reaches the Portal deadline margin", async t => {
+  const now = Date.now(), timestamp = Math.floor(now / 1000);
+  t.mock.method(Date, "now", () => now);
+  const f = await registryFixture(t), id = randomUUID();
+  const deadline = timestamp + 15;
+  const request = { request_id: id, approval: { ...f.approval, parent_deadline: String(deadline) } };
+  const state = f.chain.state, balances = f.chain.balances, sign = f.service.signRaw.bind(f.service);
+  let reads = 0, signatures = 0;
+  f.chain.state = async () => {
+    const current = await state();
+    return reads < 2 ? { ...current, timestamp } : { ...current, block: current.block + 1n, blockHash: `0x${"01".repeat(32)}`, timestamp: timestamp + 5 };
+  };
+  f.chain.balances = async (...args) => { const result = await balances(...args); reads++; return result; };
+  f.chain.verifyRegistry = async (wallet, intent, current) => {
+    current ??= await f.chain.state(wallet);
+    if (Number(intent.registryApproval.parent_deadline) <= current.timestamp + 10) {
+      throw new WalletError("registry_approval_expired", "Portal approval expired or is too close to expiry");
+    }
+  };
+  f.service.signRaw = (...args) => { signatures++; return sign(...args); };
+
+  await assert.rejects(f.service.send("link_agent", request),
+    { code: "registry_approval_expired", message: /fresh Portal approval/ });
+  assert.equal(signatures, 0);
+  assert.equal(f.submissions.length, 0);
+  const [record] = (await f.service.review(id)).records;
+  assert.equal(record.status, "failed");
+  assert.equal(record.operation.signature, "0x");
 });
 
 test("a link retried near its deadline gets recovery guidance instead of a tampering error", async t => {
@@ -783,7 +861,7 @@ test("a stale link can be replaced and retried with USDC and zero native CENT", 
   await assert.rejects(f.service.replace(id, password, digest(record)), error => error.code === "policy_denied" && /--native-gas/.test(error.message));
   f.chain.balances = balances;
   assert.equal((await f.service.replace(id, password, digest(record))).status, "superseding");
-  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "273" }));
+  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "150" }));
   f.chain.receipt = async r => r.userOpHash === record.replacement.userOpHash ? { success: true, actualGasCost: 400n, transactionHash: `0x${"44".repeat(32)}` } : undefined;
   assert.equal((await f.service.operation(id)).status, "superseded");
   await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "150" }));
@@ -798,13 +876,13 @@ test("when the original token-paid link wins, only its gas payment is consumed",
   await f.service.send("link_agent", { request_id: id, approval: f.approval, gas_token: "USDC" });
   const review = await f.service.reviewReplacement(id), record = review.records[0];
   await f.service.replace(id, password, digest(record));
-  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "273" }));
+  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "150" }));
   f.chain.receipt = async r => r.userOpHash === record.userOpHash ? { success: true, actualGasCost: 400n, transactionHash: `0x${"55".repeat(32)}` } : undefined;
   assert.equal((await f.service.operation(id)).status, "confirmed");
   await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "123" }));
 });
 
-test("uncertain token-paid replacement retries exact signed bytes and retains both reservations", async t => {
+test("uncertain token-paid replacement retries exact signed bytes and reserves the larger charge", async t => {
   const f = await tokenRegistryFixture(t), id = randomUUID(), args = { request_id: id, approval: f.approval, gas_token: "USDC" };
   await f.service.send("link_agent", args);
   const review = await f.service.reviewReplacement(id), relay = f.chain.relay;
@@ -813,7 +891,7 @@ test("uncertain token-paid replacement retries exact signed bytes and retains bo
   f.chain.relay = relay;
   await f.service.send("link_agent", args);
   assert.deepEqual(f.submissions[1], f.submissions[2]);
-  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "273" }));
+  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "150" }));
 });
 
 test("a stuck token-paid link can be replaced with native gas when requested", async t => {
@@ -863,7 +941,7 @@ test("registry reverts expose actionable error and fresh-consent guidance throug
 // terminal, reconcile did not yet cancel unlinks awaiting approval, and submission did not yet refuse them.
 async function legacyUnlink(f, id, { approve = true } = {}) {
   const { reconcile, refuseUnlink } = f.service;
-  f.service.reconcile = async () => {};
+  f.service.reconcile = async () => new Set();
   f.service.refuseUnlink = () => {};
   try {
     assert.equal((await f.service.send("unlink_agent", { request_id: id, parent })).status, "approval_required");
@@ -1011,6 +1089,19 @@ test("a release with candidate signing disabled refuses to sign link consent bef
   f.chain.registryStatus = async () => assert.fail("a release that cannot sign needs no registry read");
   const prepared = await service.prepareAgentLink();
   assert.equal(prepared.link_blocked, "wallet_release_unreviewed"); assert.equal(prepared.portal_url, undefined);
+});
+
+test("sign_agent_link withholds a consent if policy expires during signature verification", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const expiresAt = now + 60 * 60 * 1000;
+  const f = await signedLinkFixture(t, true, {}, { expiresAt });
+  f.chain.verifyAgentLinkSignature = async () => { now = expiresAt; };
+  const result = await f.service.signAgentLink(parent);
+  assert.equal(result.link_blocked, "policy_expired");
+  assert.equal(result.portal_url, undefined);
+  assert.equal(result.agent_signed, undefined);
+  assert.match(result.next_action, /Renew it with incentiv-mcp setup in your local terminal\. Do not ask the user to sign in Portal\.$/);
 });
 
 test("sign_agent_link signs nothing for a parent that local policy or the registry refuses", async t => {
@@ -1179,7 +1270,7 @@ test("a policy that expires during the last registry read stops the broadcast", 
   t.after(() => { Date.now = now; });
   // The fourth check is the one at the broadcast boundary; the policy expires while it reads.
   f.chain.verifyRegistry = async () => { if (++checks === 4) offset = 120_000; };
-  await assert.rejects(f.service.send("link_agent", { request_id: id, approval: f.approval }), { code: "policy_denied" });
+  await assert.rejects(f.service.send("link_agent", { request_id: id, approval: f.approval }), { code: "policy_expired" });
   assert.equal(checks, 4); assert.equal(f.submissions.length, 0);
   assert.equal((await f.service.operation(id)).status, "signed");
 });
@@ -1415,7 +1506,7 @@ test("prepare_agent_link refuses an expired local policy before and after readin
   const expiredDuringRead = await f.service.prepareAgentLink();
   assert.equal(expiredDuringRead.link_blocked, "policy_expired");
   assert.equal(expiredDuringRead.portal_url, undefined);
-  assert.match(expiredDuringRead.next_action, /Renew it with incentiv-mcp setup/);
+  assert.match(expiredDuringRead.next_action, /Renew it with incentiv-mcp setup in your local terminal\. Do not ask the user to sign in Portal\.$/);
 
   f.chain.registryStatus = async () => assert.fail("an expired policy needs no registry read");
   assert.deepEqual(await f.service.prepareAgentLink(), expiredDuringRead);
@@ -1433,7 +1524,7 @@ test("a token-paid replacement the bundler keeps refusing can be replaced once m
     assert.equal((await f.service.replace(id, password, digest(token))).status, "superseding");
     assert.equal((await f.service.resolve(id, password)).status, "superseding");
     await assert.rejects(f.service.send("link_agent", { ...args, request_id: randomUUID() }), { code: "operation_pending" });
-    // Only native gas may follow it, once.
+    // Only a native-gas candidate may follow a signed replacement.
     await assert.rejects(f.service.reviewReplacement(id), e => e.code === "operation_pending" && /--native-gas/.test(e.message));
     f.chain.buildReplacement = (wallet, original, state, gasToken) => {
       assert.equal(gasToken, "native");
@@ -1455,9 +1546,8 @@ test("a token-paid replacement the bundler keeps refusing can be replaced once m
     f.chain.relay = relay;
     const sent = await f.service.replace(id, password, digest(held));
     assert.equal(sent.status, "superseding"); assert.equal(sent.prior_replacement_user_op_hash, token.replacement.userOpHash);
-    // Every signed operation keeps its reservation until a receipt shows which one won.
-    await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "273", native: native.replacement.maxGasCost }));
-    await assert.rejects(f.service.reviewReplacement(id, true), { code: "operation_pending" });
+    // Keep the largest possible charge per asset until a receipt shows which operation won.
+    await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { [f.token]: "150", native: native.replacement.maxGasCost }));
     const landed = { prior: token.replacement.userOpHash, native: native.replacement.userOpHash, original: token.userOpHash }[winner];
     f.chain.receipt = async r => {
       if (r.userOpHash === landed) return { success: true, actualGasCost: 400n, transactionHash: `0x${"77".repeat(32)}` };
@@ -1521,6 +1611,11 @@ test("a native replacement is priced above every operation signed at its nonce",
   for (const record of [{ ...original, replacement: token }, { ...original, priorReplacement: token, replacement: { operation: op(1n, 1n), signed: false } }]) {
     assert.deepEqual(replacementFees(current, record), { ...current, maxFeePerGas: 146n, maxPriorityFeePerGas: 16n });
   }
+  const nativeHistory = {
+    ...original, priorReplacement: token, replacement: { operation: op(999n, 999n), signed: false },
+    priorNativeReplacements: [{ operation: op(200n, 20n), signed: true }, { operation: op(180n, 30n), signed: true }],
+  };
+  assert.deepEqual(replacementFees(current, nativeHistory), { ...current, maxFeePerGas: 241n, maxPriorityFeePerGas: 37n });
   // Current fees above the bump are kept.
   assert.deepEqual(replacementFees({ ...current, maxFeePerGas: 500n, maxPriorityFeePerGas: 50n }, { ...original, replacement: token }), { ...current, maxFeePerGas: 500n, maxPriorityFeePerGas: 50n });
 });
@@ -1539,24 +1634,67 @@ test("the replacement builder prices above every signed operation and ignores an
   assert.equal(built.op.maxPriorityFeePerGas, 16n);
 });
 
-test("only a token-paid replacement can be followed by a native one", async t => {
+async function checkNativeFeeBump(t, winner) {
   const f = await tokenRegistryFixture(t), id = randomUUID(), balances = f.chain.balances;
-  await f.service.send("link_agent", { request_id: id, approval: f.approval, gas_token: "USDC" });
+  const args = { request_id: id, approval: f.approval, gas_token: "USDC" };
+  await f.service.send("link_agent", args);
   f.chain.balances = async (...a) => ({ ...await balances(...a), native: "1000000" });
-  f.chain.buildReplacement = (wallet, _original, state) => {
+  let fee = 2n;
+  f.chain.buildReplacement = (wallet, _original, state, gasToken) => {
+    assert.equal(gasToken, "native");
     const built = unsigned(wallet, { to: wallet.account, amount: "0" }, state);
-    built.op.maxFeePerGas = 2n; built.op.maxPriorityFeePerGas = 2n;
+    built.op.maxFeePerGas = fee; built.op.maxPriorityFeePerGas = fee++;
     built.userOpHash = computeUserOpHash(built.op, MAINNET.identity.entryPoint.address, 24101);
     return built;
   };
-  const native = (await f.service.reviewReplacement(id, true)).records[0];
-  assert.equal(native.replacement.gasToken, undefined);
-  assert.equal((await f.service.replace(id, password, digest(native))).status, "superseding");
-  // A signed native replacement leaves nothing a second native one could fix, so no follower is offered.
-  await assert.rejects(f.service.reviewReplacement(id, true), e => e.code === "operation_pending" && !/--native-gas/.test(e.message));
-  const [record] = await f.store.session(async s => (await Journal.open(s)).data.records);
-  assert.equal(record.priorReplacement, undefined);
-});
+  const attempts = [];
+  f.chain.relay = async (op, beforeRelay) => {
+    await beforeRelay?.();
+    attempts.push(structuredClone(op));
+    if (BigInt(op.maxFeePerGas) === 2n) throw new Error("Bundler base fee is higher than the signed fee");
+    return computeUserOpHash(userOpFromJson(op), MAINNET.identity.entryPoint.address, 24101);
+  };
+  const first = (await f.service.reviewReplacement(id, true)).records[0];
+  assert.equal((await f.service.replace(id, password, digest(first))).status, "superseding");
+  await assert.rejects(f.service.send("link_agent", { ...args, request_id: randomUUID() }), { code: "operation_pending" });
+  const second = (await f.service.reviewReplacement(id, true)).records[0];
+  assert.equal(second.priorNativeReplacements[0].userOpHash, first.replacement.userOpHash);
+  const pending = await f.service.operation(first.replacement.userOpHash);
+  assert.equal(pending.request_id, id);
+  assert.equal(pending.replacement_user_op_hash, first.replacement.userOpHash);
+  assert.equal(pending.replacement_review_user_op_hash, second.replacement.userOpHash);
+  await f.service.resolve(id, password);
+  const [reviewed] = (await f.service.review(id)).records;
+  await f.service.replace(id, password, digest(reviewed));
+  assert.deepEqual(attempts.map(op => BigInt(op.maxFeePerGas)), [2n, 2n, 3n]);
+
+  const third = (await f.service.reviewReplacement(id, true)).records[0];
+  assert.deepEqual(third.priorNativeReplacements.map(candidate => candidate.userOpHash),
+    [second.replacement.userOpHash, first.replacement.userOpHash]);
+  await f.service.resolve(id, password);
+  assert.deepEqual(attempts.at(-1), attempts[2]);
+  const [latestReview] = (await f.service.review(id)).records;
+  await f.service.replace(id, password, digest(latestReview));
+  assert.deepEqual(attempts.map(op => BigInt(op.maxFeePerGas)), [2n, 2n, 3n, 3n, 4n]);
+  const maximum = third.replacement.maxGasCost;
+  assert.equal((await f.service.get()).pending_reservations.native, maximum);
+  await f.store.session(async s => assert.equal((await Journal.open(s)).used().native, maximum));
+
+  const settledHash = (winner === "earlier" ? first : third).replacement.userOpHash;
+  f.chain.receipt = async r => r.userOpHash === settledHash
+    ? { success: true, actualGasCost: 400n, transactionHash: `0x${"77".repeat(32)}` }
+    : undefined;
+  const settled = await f.service.operation(settledHash);
+  assert.equal(settled.status, "superseded");
+  assert.equal(settled.replacement_user_op_hash, third.replacement.userOpHash);
+  assert.equal(settled.settled_replacement_user_op_hash, settledHash);
+  assert.equal(settled.actual_native_gas_cost_wei, "400");
+  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { native: "400" }));
+}
+
+test("a native replacement can be fee-bumped without losing earlier signed candidates", t => checkNativeFeeBump(t, "earlier"));
+
+test("a later native fee bump clears the nonce with its own receipt", t => checkNativeFeeBump(t, "later"));
 
 test("a Portal approval lasting past 24 hours or the local policy's expiry is refused before signing", async () => {
   const now = Math.floor(Date.now() / 1000);
@@ -1753,4 +1891,717 @@ test("a bundler's HTTP 400 keeps its RPC error's reason", async t => {
   t.mock.method(globalThis, "fetch", async () => new Response("bad request", { status: 400 }));
   await assert.rejects(bundlerRpc(ctx, "eth_estimateUserOperationGas", []), e => !(e instanceof BundlerUnavailableError) && /Bundler HTTP 400/.test(e.message));
   t.mock.restoreAll();
+});
+
+test("agent consent is recorded without the signature and revocation needs terminal authorization", async t => {
+  const writes = [];
+  const f = await signedLinkFixture(t, true, {}, {}, { checkpoint: async point => {
+    if (point.startsWith("journal_")) writes.push(point);
+  } });
+  const state = f.chain.state;
+  f.chain.state = async () => ({ ...await state(), deployed: true });
+  let nonce = 4n;
+  f.chain.registryConsentNonce = async () => nonce;
+  const signed = await f.service.signAgentLink(parent);
+  assert.ok(new URL(signed.portal_url).searchParams.get("agent_signature"));
+  await f.store.session(async s => {
+    const [consent] = (await Journal.open(s)).data.agentConsents;
+    assert.deepEqual(consent, { registry: cap.proxy.address.toLowerCase(), parent, nonce: "4", deadline: "1900000000", digest: digestToSign });
+  });
+  assert.deepEqual(await f.service.agentConsentsRemovedBy(limits), [parent]);
+  const recovery = Buffer.from("PUBLIC_REGISTRY_CONSENT_RECOVERY");
+  const output = join(f.parent, "agent-consent-backup.json");
+  await backupWallet(MAINNET, f.store, output, password, recovery);
+  const other = new WalletStore(MAINNET, { ...f.deps, root: join(f.parent, "consent-restore") });
+  await restoreWallet(MAINNET, other, output, recovery);
+  await other.session(async s => assert.equal((await Journal.open(s)).data.agentConsents[0].digest, digestToSign));
+
+  // Expiry stops original wallet operations. An explicit revocation can still protect an issued consent.
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...s.envelope.policy.limits, expiresAt: Date.now() - 1000 } }));
+  const review = await f.service.reviewAgentConsentRevocation();
+  assert.equal(review.outstanding.length, 1);
+  await assert.rejects(f.service.revokeAgentConsent(review, Buffer.from("incorrect-password")));
+  assert.equal(f.submissions.length, 0);
+  nonce++;
+  await assert.rejects(f.service.revokeAgentConsent(review, password), { code: "approval_required" });
+  assert.equal(f.submissions.length, 0);
+  nonce--;
+  const result = await f.service.revokeAgentConsent(review, password);
+  assert.equal(result.status, "submitted");
+  assert.ok(writes.includes("journal_signed:directory_flushed"));
+  assert.ok(!writes.some(point => point.startsWith("journal_preparing")));
+  const { args } = decodeFunctionData({ abi: (await import("../src/abi.ts")).accountAbi, data: f.submissions[0].callData });
+  assert.equal(decodeFunctionData({ abi: agentRegistryAbi, data: args[2][0] }).functionName, "invalidateNonce");
+  assert.deepEqual(args[1], [0n]);
+  assert.equal((await f.service.signAgentLink(parent)).link_blocked, "policy_expired");
+});
+
+test("revocation refusals describe the unsigned review before signing", async t => {
+  const f = await signedLinkFixture(t), state = f.chain.state;
+  f.chain.state = async () => ({ ...await state(), deployed: true });
+  f.chain.registryConsentNonce = async () => 4n;
+  const before = await f.service.reviewAgentConsentRevocation();
+
+  const rejectedDraft = async (action, code, detail) => {
+    await assert.rejects(action(), error => {
+      assert.equal(error.code, code);
+      assert.match(error.detail, detail);
+      assert.match(error.detail, /Nothing was signed/);
+      assert.doesNotMatch(error.detail, /holds the account nonce|reservation preserved|wallet operation resolve/);
+      return true;
+    });
+  };
+  const balances = f.chain.balances;
+  f.chain.balances = async () => ({ native: "0" });
+  await rejectedDraft(() => f.service.reviewAgentConsentRevocation(), "policy_denied", /Native CENT balance cannot cover maximum revocation gas/);
+  f.chain.balances = balances;
+
+  const verify = f.chain.verifyRegistry;
+  f.chain.verifyRegistry = async () => { throw new WalletError("registry_link_changed", "Reviewed registry nonce changed"); };
+  await rejectedDraft(() => f.service.reviewAgentConsentRevocation(), "registry_link_changed", /nonce changed/);
+  f.chain.verifyRegistry = verify;
+  f.chain.simulate = async () => { throw new WalletError("simulation_failed", "Revocation simulation refused"); };
+  await rejectedDraft(() => f.service.revokeAgentConsent(before, password), "simulation_failed", /simulation refused/);
+
+  await f.store.session(async s => {
+    const policy = s.envelope.policy;
+    await s.savePolicy({ ...policy, limits: { ...policy.limits, tokens: { ...policy.limits.tokens,
+      native: { ...policy.limits.tokens.native, gasPayment: "0" },
+    } } });
+    assert.deepEqual((await Journal.open(s)).data.records, []);
+  });
+  await rejectedDraft(() => f.service.reviewAgentConsentRevocation(), "policy_denied", /gas_payment_limit/);
+  assert.equal(f.submissions.length, 0);
+});
+
+test("a nonce move during revocation simulation leaves no signed request", async t => {
+  for (const moved of ["registry", "entrypoint"]) {
+    const f = await signedLinkFixture(t), state = f.chain.state;
+    let registryNonce = 4n, entryPointNonce = 0n;
+    f.chain.state = async () => ({ ...await state(), deployed: true, nonce: entryPointNonce });
+    f.chain.registryConsentNonce = async () => registryNonce;
+    f.chain.verifyRegistry = async (_wallet, intent) => {
+      if (BigInt(intent.registryNonce) !== registryNonce) throw new WalletError("registry_link_changed", "Reviewed registry nonce changed");
+    };
+    const review = await f.service.reviewAgentConsentRevocation();
+    f.chain.simulate = async () => {
+      if (moved === "registry") registryNonce = 5n;
+      else entryPointNonce = 1n;
+    };
+    await assert.rejects(f.service.revokeAgentConsent(review, password), /changed.*Nothing was signed/);
+    assert.equal(f.submissions.length, 0);
+    assert.deepEqual(await f.store.session(async s => (await Journal.open(s)).data.records), []);
+  }
+});
+
+test("revocation leaves a transfer reopened during revalidation in charge of its nonce", async t => {
+  const f = await signedLinkFixture(t), state = f.chain.state, build = f.chain.build;
+  const settledBlockHash = `0x${"ab".repeat(32)}`;
+  let nonce = 0n, reorgAfterSnapshot = false;
+  f.chain.state = async () => {
+    const snapshot = { ...await state(), deployed: true, block: 12n, nonce };
+    if (reorgAfterSnapshot) { reorgAfterSnapshot = false; nonce = 0n; }
+    return snapshot;
+  };
+  f.chain.registryConsentNonce = async () => 4n;
+  f.chain.canonicalBlockHash = async () => settledBlockHash;
+  f.chain.build = async (wallet, intent, currentState) => intent.kind === "transfer"
+    ? unsigned(wallet, intent, currentState) : build(wallet, intent, currentState);
+
+  const review = await f.service.reviewAgentConsentRevocation();
+  const transferId = randomUUID();
+  assert.equal((await f.service.send("transfer", transfer(transferId))).status, "submitted");
+  nonce = 1n;
+  f.setReceipt({ success: true, actualGasCost: 200n, transactionHash: `0x${"cd".repeat(32)}`, blockNumber: 11n, blockHash: settledBlockHash });
+  assert.equal((await f.service.operation(transferId)).status, "confirmed");
+
+  // The initial reconciliation still sees the transfer's settlement. The spending read sees the rollback.
+  f.setReceipt(undefined);
+  reorgAfterSnapshot = true;
+  await assert.rejects(f.service.revokeAgentConsent(review, password),
+    error => error.code === "operation_pending" && error.detail.includes(transferId));
+  assert.equal(f.submissions.length, 1);
+  await f.store.session(async s => {
+    const records = (await Journal.open(s)).data.records;
+    assert.deepEqual(records.map(r => [r.requestId, r.status, r.nonce]), [[transferId, "submission_unknown", "0"]]);
+  });
+});
+
+test("revocation leaves a link reopened during revalidation as the only registry request", async t => {
+  const f = await signedLinkFixture(t), state = f.chain.state, settledBlockHash = `0x${"ab".repeat(32)}`;
+  let nonce = 0n, reorgAfterSnapshot = false;
+  f.chain.state = async () => {
+    const snapshot = { ...await state(), deployed: true, block: 12n, nonce };
+    if (reorgAfterSnapshot) { reorgAfterSnapshot = false; nonce = 0n; }
+    return snapshot;
+  };
+  f.chain.registryConsentNonce = async () => 4n;
+  f.chain.canonicalBlockHash = async () => settledBlockHash;
+
+  const review = await f.service.reviewAgentConsentRevocation();
+  const id = randomUUID();
+  // Another copy of the account used nonce 0.
+  nonce = 1n;
+  assert.equal((await f.service.send("link_agent", { request_id: id, approval: f.approval })).status, "submitted");
+  nonce = 2n;
+  f.setReceipt({ success: true, actualGasCost: 200n, transactionHash: `0x${"cd".repeat(32)}`, blockNumber: 11n, blockHash: settledBlockHash });
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+
+  // The initial reconciliation still sees the link's settlement. The spending read sees the rollback, which leaves the reviewed nonce unused.
+  f.setReceipt(undefined);
+  reorgAfterSnapshot = true;
+  await assert.rejects(f.service.revokeAgentConsent(review, password), { code: "operation_pending", message: new RegExp(`Registry request ${id} still holds a nonce`) });
+  assert.equal(f.submissions.length, 1);
+  await f.store.session(async s => {
+    const records = (await Journal.open(s)).data.records;
+    assert.deepEqual(records.map(r => [r.requestId, r.status, r.nonce]), [[id, "submission_unknown", "1"]]);
+  });
+});
+
+test("revocation rechecks balance and reopened reservations at the final signing snapshot", async t => {
+  for (const change of ["balance", "reopened transfer"]) await t.test(change, async t => {
+    const f = await signedLinkFixture(t), base = f.chain.state, build = f.chain.build;
+    const settledBlockHash = `0x${"ab".repeat(32)}`, newBlockHash = `0x${"cd".repeat(32)}`;
+    let nonce = 0n, moved = false, signatures = 0;
+    f.chain.state = async () => ({ ...await base(), deployed: true, block: moved ? 13n : 12n,
+      blockHash: moved ? newBlockHash : settledBlockHash, nonce });
+    f.chain.registryConsentNonce = async () => 4n;
+    f.chain.canonicalBlockHash = async () => moved && change === "reopened transfer" ? newBlockHash : settledBlockHash;
+    f.chain.build = async (wallet, intent, current) => intent.kind === "transfer"
+      ? unsigned(wallet, intent, current) : build(wallet, intent, current);
+
+    const id = randomUUID();
+    assert.equal((await f.service.send("transfer", transfer(id))).status, "submitted");
+    nonce = 1n;
+    f.setReceipt({ success: true, actualGasCost: 200n, transactionHash: newBlockHash, blockNumber: 11n, blockHash: settledBlockHash });
+    assert.equal((await f.service.operation(id)).status, "confirmed");
+
+    const review = await f.service.reviewAgentConsentRevocation();
+    const balances = f.chain.balances, sign = f.service.signRaw.bind(f.service);
+    f.chain.balances = async (wallet, tokens, block) => change === "balance" && block === 13n
+      ? { native: "0" } : balances(wallet, tokens, block);
+    f.service.signRaw = (...args) => { signatures++; return sign(...args); };
+    f.chain.simulate = async () => { moved = true; f.setReceipt(undefined); };
+
+    await assert.rejects(f.service.revokeAgentConsent(review, password), change === "balance"
+      ? { code: "policy_denied", message: /balance cannot cover.*Nothing was signed/ }
+      : { code: "operation_pending", message: new RegExp(id) });
+    assert.equal(signatures, 0);
+    assert.equal(f.submissions.length, 1);
+    await f.store.session(async session => {
+      const records = (await Journal.open(session)).data.records;
+      assert.deepEqual(records.map(r => [r.requestId, r.status]), [[id, change === "balance" ? "confirmed" : "submission_unknown"]]);
+    });
+  });
+});
+
+test("a deployment rollback during revocation simulation leaves no signed request", async t => {
+  const f = await signedLinkFixture(t), state = f.chain.state;
+  let deployed = true;
+  f.chain.state = async () => ({ ...await state(), deployed, nonce: 0n });
+  f.chain.registryConsentNonce = async () => 0n;
+  const review = await f.service.reviewAgentConsentRevocation();
+  f.chain.simulate = async () => { deployed = false; };
+
+  await assert.rejects(f.service.revokeAgentConsent(review, password),
+    error => error.code === "validation_failed" && /no longer deployed.*Nothing was signed/.test(error.detail));
+  assert.equal(f.submissions.length, 0);
+  assert.deepEqual(await f.store.session(async s => (await Journal.open(s)).data.records), []);
+});
+
+test("a base fee rise during revocation simulation prevents signing", async t => {
+  const f = await signedLinkFixture(t), state = f.chain.state;
+  let baseFeePerGas = 1n;
+  f.chain.state = async () => {
+    const snapshot = await state();
+    return { ...snapshot, deployed: true, fees: { ...snapshot.fees, baseFeePerGas } };
+  };
+  f.chain.registryConsentNonce = async () => 4n;
+  const review = await f.service.reviewAgentConsentRevocation();
+  f.chain.simulate = async () => { baseFeePerGas = 2n; };
+
+  await assert.rejects(f.service.revokeAgentConsent(review, password),
+    error => error.code === "validation_failed" && /base fee/.test(error.detail) && /Nothing was signed/.test(error.detail));
+  assert.equal(f.submissions.length, 0);
+  assert.deepEqual(await f.store.session(async s => (await Journal.open(s)).data.records), []);
+});
+
+test("consent at an earlier registry nonce stays in the review after a rollback", async t => {
+  const f = await signedLinkFixture(t), state = f.chain.state, consent = f.chain.agentLinkConsent;
+  f.chain.state = async () => ({ ...await state(), deployed: true });
+  let nonce = 4n;
+  f.chain.registryConsentNonce = async () => nonce;
+  f.chain.agentLinkConsent = async (...args) => {
+    const result = await consent(...args);
+    return { ...result, consent: { ...result.consent, nonce, digest: nonce === 4n ? digestToSign : digest("new consent") } };
+  };
+  assert.equal((await f.service.signAgentLink(parent)).agent_signed, true);
+  nonce = 5n;
+  assert.equal((await f.service.signAgentLink(parent)).agent_signed, true);
+  nonce = 4n;
+  const { outstanding } = await f.service.reviewAgentConsentRevocation();
+  assert.deepEqual(outstanding.map(item => item.digest), [digestToSign]);
+});
+
+test("wallet clock skew does not drop consent before it expires on chain", async t => {
+  const f = await signedLinkFixture(t), state = f.chain.state;
+  const now = Math.floor(Date.now() / 1000), deadline = now - 60;
+  let timestamp = now - 120;
+  f.chain.state = async () => ({ ...await state(), deployed: true, timestamp });
+  f.chain.registryConsentNonce = async () => 4n;
+  const earlier = {
+    registry: cap.proxy.address.toLowerCase(), parent: agent.toLowerCase(), nonce: "4",
+    deadline: String(deadline), digest: digest("earlier consent"),
+  };
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    journal.data.agentConsents = [earlier];
+    await journal.save();
+  });
+  assert.ok((await f.service.agentConsentsRemovedBy(limits)).includes(agent.toLowerCase()));
+  assert.equal((await f.service.signAgentLink(parent)).agent_signed, true);
+  assert.ok((await f.service.reviewAgentConsentRevocation()).outstanding.some(item => item.digest === earlier.digest));
+  timestamp = deadline + 1;
+  assert.ok(!(await f.service.reviewAgentConsentRevocation()).outstanding.some(item => item.digest === earlier.digest));
+});
+
+test("registry revocation verifies the voided nonce, registry, and agent in the receipt", () => {
+  const revocation = intentSchema.parse({ intentSchemaVersion: 1, kind: "revoke_agent_consent", token: "native",
+    amount: "0", gasToken: "native", slippageBps: 0, feeTier: 3000, registryNonce: "4" });
+  const log = (account, nonce) => ({
+    address: cap.proxy.address,
+    topics: encodeEventTopics({ abi: agentRegistryAbi, eventName: "NonceInvalidated", args: { account } }),
+    data: encodeAbiParameters([{ type: "uint256" }], [nonce]),
+  });
+  assert.equal(hasRegistryEvent(MAINNET, revocation, agent, [log(agent, 4n)]), true);
+  assert.equal(hasRegistryEvent(MAINNET, revocation, agent, [log(agent, 5n)]), false);
+  assert.equal(hasRegistryEvent(MAINNET, revocation, agent, [log(parent, 4n)]), false);
+  assert.equal(hasRegistryEvent(MAINNET, revocation, agent, [{ ...log(agent, 4n), address: parent }]), false);
+});
+
+test("a policy change requires fresh review if consent is issued for a removed parent", async t => {
+  const f = await signedLinkFixture(t);
+  const reviewed = await f.service.agentConsentsRemovedBy(limits);
+  assert.deepEqual(reviewed, []);
+  const pending = digest((await f.service.review()).records);
+  await f.service.signAgentLink(parent);
+
+  await assert.rejects(f.service.configure(limits, password, false, pending, true, reviewed), { code: "approval_required" });
+  const updated = await f.service.agentConsentsRemovedBy(limits);
+  assert.deepEqual(updated, [parent]);
+  await f.service.configure(limits, password, false, pending, true, updated);
+  assert.equal((await f.service.signAgentLink(parent)).link_blocked, "registry_parent_not_allowed");
+});
+
+test("consent revocation reads and verifies the nonce only at a fresh block", async () => {
+  const revocation = intentSchema.parse({ intentSchemaVersion: 1, kind: "revoke_agent_consent", token: "native",
+    amount: "0", gasToken: "native", slippageBps: 0, feeTier: 3000, registryNonce: "4" });
+  const chain = new WalletChain(new Ctx(MAINNET));
+  const rpc = client();
+  const read = rpc.readContract;
+  rpc.readContract = args => args.functionName === "nonces" ? Promise.resolve(4n) : read(args);
+  chain.clients.splice(0, chain.clients.length, rpc);
+  const wallet = { account: agent, approvedCapabilityManifestId: MAINNET.manifest.manifestId };
+  const fresh = { ...state(), deployed: true };
+  const stale = { ...fresh, timestamp: fresh.timestamp - 301 };
+  assert.equal(await chain.registryConsentNonce(wallet, fresh), 4n);
+  await verifyRegistryIntent(rpc, MAINNET, wallet, revocation, fresh);
+  await assert.rejects(chain.registryConsentNonce(wallet, stale), { code: "registry_rpc_unavailable" });
+  await assert.rejects(verifyRegistryIntent(rpc, MAINNET, wallet, revocation, stale), { code: "registry_rpc_unavailable" });
+});
+
+test("an unconfirmed consent revocation that holds the nonce points to the terminal resend", async t => {
+  const f = await signedLinkFixture(t), state = f.chain.state;
+  f.chain.state = async () => ({ ...await state(), deployed: true });
+  f.chain.registryConsentNonce = async () => 4n;
+  await f.service.signAgentLink(parent);
+  const review = await f.service.reviewAgentConsentRevocation();
+  f.chain.relay = async () => { throw new Error("lost response"); };
+  const revoked = await f.service.revokeAgentConsent(review, password);
+  assert.equal(revoked.status, "submission_unknown");
+  await assert.rejects(f.service.reviewAgentConsentRevocation(),
+    e => e.code === "operation_pending" && e.message.includes(`wallet operation resolve ${revoked.request_id} in your local terminal`));
+});
+
+test("a compacted link keeps counting against its Portal approval's attempt cap", async t => {
+  const f = await registryFixture(t), first = randomUUID();
+  assert.equal((await f.service.send("link_agent", { request_id: first, approval: f.approval })).status, "submitted");
+  f.setReceipt({ success: true, actualGasCost: 200n, transactionHash: `0x${"11".repeat(32)}` });
+  assert.equal((await f.service.operation(first)).status, "confirmed");
+  const approvalHash = await f.store.session(async s => {
+    const journal = await Journal.open(s), [record] = journal.data.records;
+    record.settlementFinal = true; record.operation.padding = "0".repeat(9 * 1024 * 1024);
+    journal.data.sequence++; await journal.save();
+    return digest(record.intent.registryApproval);
+  });
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    await journal.save();
+    assert.equal(journal.data.records.length, 0);
+    const [archived] = journal.data.mainArchive;
+    assert.equal(archived.registryApprovalHash, approvalHash);
+    // Seven more archived attempts under the same approval make eight, the cap.
+    for (let i = 0; i < 7; i++) journal.data.mainArchive.push({ ...archived, requestId: randomUUID() });
+    journal.data.sequence++; await journal.save();
+  });
+  assert.equal((await f.service.operation(first)).archived, true);
+  await assert.rejects(f.service.send("link_agent", { request_id: randomUUID(), approval: f.approval }),
+    error => error.code === "policy_denied" && /tried too many times/.test(error.message));
+  assert.equal(f.submissions.length, 1);
+});
+
+test("a new registry request is not journaled once the journal is nearly full", async t => {
+  const f = await registryFixture(t), first = randomUUID(), next = randomUUID();
+  assert.equal((await f.service.send("link_agent", { request_id: first, approval: f.approval })).status, "submitted");
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    journal.data.records[0].operation.padding = "0".repeat(13 * 1024 * 1024);
+    journal.data.sequence++; await journal.save();
+  });
+  // Settled but not yet final, so compaction cannot free its room.
+  f.setReceipt({ success: true, actualGasCost: 200n, transactionHash: `0x${"11".repeat(32)}` });
+  assert.equal((await f.service.operation(first)).status, "confirmed");
+  await assert.rejects(f.service.send("link_agent", { request_id: next, approval: f.approval }), error => error.code === "policy_denied" && /nearly full/.test(error.message));
+  await assert.rejects(f.service.operation(next), { code: "operation_not_found" });
+  await f.store.session(async s => assert.deepEqual((await Journal.open(s)).data.records.map(r => r.requestId), [first]));
+  assert.equal(f.submissions.length, 1);
+});
+
+test("a second agent link waits while a link a reorg reopened above an unused nonce still holds its own", async t => {
+  const f = await registryFixture(t), id = randomUUID(), base = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = true;
+  f.chain.state = async () => ({ ...await base(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled && record.requestId === id ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash: canonical } : undefined;
+  assert.equal((await f.service.send("link_agent", { request_id: id, approval: f.approval })).status, "submitted");
+  nonce = 2n;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+  const second = { ...f.approval, parent_nonce: "1" };
+  await assert.rejects(f.service.send("link_agent", { request_id: randomUUID(), approval: second }), { code: "operation_pending", message: new RegExp(`Registry request ${id} still holds a nonce`) });
+  assert.equal(f.submissions.length, 1);
+});
+
+test("a link awaiting review also waits while a reopened link holds a nonce above an unused one", async t => {
+  const f = await registryFixture(t), id = randomUUID(), queued = randomUUID(), base = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = true, down = false;
+  f.chain.state = async () => { if (down) { down = false; throw new WalletError("rpc_unavailable", "down"); } return { ...await base(), nonce, block: 12n, deployed: true }; };
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled && record.requestId === id ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash: canonical } : undefined;
+  // An outage sets the second link aside for a retry; it holds no nonce.
+  const second = { request_id: queued, approval: { ...f.approval, parent_nonce: "1" } };
+  down = true;
+  await assert.rejects(f.service.send("link_agent", second), { code: "rpc_unavailable" });
+  assert.equal((await f.service.operation(queued)).status, "approval_required");
+  assert.equal((await f.service.send("link_agent", { request_id: id, approval: f.approval })).status, "submitted");
+  nonce = 2n;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+  await assert.rejects(f.service.send("link_agent", second), { code: "operation_pending", message: new RegExp(`Registry request ${id} still holds a nonce`) });
+  assert.equal((await f.service.operation(queued)).status, "approval_required");
+  assert.equal(f.submissions.length, 1);
+});
+
+
+test("a link reopened by the balance recheck blocks another link before it is built", async t => {
+  const f = await registryFixture(t), first = randomUUID(), second = randomUUID(), state = f.chain.state;
+  let nonce = 1n, canonical = `0x${"11".repeat(32)}`;
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => record.requestId === first && nonce === 2n
+    ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash: canonical }
+    : undefined;
+  await f.service.send("link_agent", { request_id: first, approval: f.approval });
+  nonce = 2n;
+  assert.equal((await f.service.operation(first)).status, "confirmed");
+
+  // The early guard sees the settled request. The reorg happens before the balance snapshot.
+  f.chain.verifyRegistry = async () => { nonce = 0n; canonical = `0x${"33".repeat(32)}`; };
+  const build = f.chain.build;
+  let builds = 0;
+  f.chain.build = (...params) => { builds++; return build(...params); };
+  await assert.rejects(
+    f.service.send("link_agent", { request_id: second, approval: { ...f.approval, parent_nonce: "1" } }),
+    { code: "operation_pending", message: new RegExp(`Registry request ${first} still holds a nonce`) },
+  );
+  assert.equal(builds, 0);
+  assert.equal(f.submissions.length, 1);
+  assert.equal((await f.service.operation(first)).status, "submission_unknown");
+  assert.equal((await f.service.operation(second)).status, "approval_required");
+});
+
+test("a consent revocation a reorg reopened above an unused nonce sends a new link to the local terminal", async t => {
+  const f = await signedLinkFixture(t), base = f.chain.state, blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = true;
+  f.chain.state = async () => ({ ...await base(), nonce, block: 12n, deployed: true });
+  f.chain.registryConsentNonce = async () => 4n;
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async () => settled ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash: canonical } : undefined;
+  const review = await f.service.reviewAgentConsentRevocation();
+  const id = review.record.requestId;
+  assert.equal((await f.service.revokeAgentConsent(review, password)).status, "submitted");
+  nonce = 2n;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  // Another copy of the account used nonce 0 and a reorg removed both operations, leaving the revocation above it.
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+
+  // A revocation is never retried through this wallet, so the refusal names the terminal command instead.
+  const link = randomUUID();
+  await assert.rejects(f.service.send("link_agent", { request_id: link, approval: f.approval }), error =>
+    error.code === "operation_pending" && error.message.includes(`send request ${id} again with wallet operation resolve ${id} in your local terminal`)
+    && !/retry request/.test(error.message));
+  // The refusal comes before anything is journaled, so a rejected link consumes no capacity.
+  await f.store.session(async s => assert.ok(!(await Journal.open(s)).data.records.some(r => r.requestId === link)));
+  assert.equal(f.submissions.length, 1);
+});
+
+test("revocation uses an unused account nonce and keeps the reopened transfer's reservation", async t => {
+  const f = await signedLinkFixture(t), id = randomUUID(), base = f.chain.state, build = f.chain.build;
+  const blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = true, balance = "1000000", block = 12n;
+  f.chain.state = async () => ({ ...await base(), nonce, block, deployed: true });
+  f.chain.registryConsentNonce = async () => 4n;
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.balances = async () => ({ native: balance });
+  f.chain.build = async (wallet, intent, state) => intent.kind === "transfer" ? unsigned(wallet, intent, state) : build(wallet, intent, state);
+  f.chain.receipt = async record => settled && record.requestId === id
+    ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash }
+    : undefined;
+
+  assert.equal((await f.service.send("transfer", transfer(id))).status, "submitted");
+  nonce = 2n;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+
+  const review = await f.service.reviewAgentConsentRevocation();
+  assert.equal(review.record.nonce, "0");
+  // The review names the request this revocation lets be sent again.
+  assert.deepEqual(review.unblocks, [{ request_id: id, kind: "transfer", status: "submission_unknown", nonce: "1" }]);
+  // A head below the block the reopened request was signed at may lag, and then the gap is not trusted.
+  block = 11n;
+  for (const action of [() => f.service.reviewAgentConsentRevocation(), () => f.service.revokeAgentConsent(review, password)]) {
+    await assert.rejects(action(), { code: "operation_pending", message: new RegExp(`Request ${id} owns the account nonce`) });
+  }
+  block = 12n;
+  balance = review.record.reservation.native;
+  await assert.rejects(f.service.reviewAgentConsentRevocation(), { code: "policy_denied", message: /balance cannot cover/ });
+  await assert.rejects(f.service.revokeAgentConsent(review, password), { code: "policy_denied", message: /balance cannot cover/ });
+  assert.equal(f.submissions.length, 1);
+
+  balance = "1000000";
+  assert.equal((await f.service.revokeAgentConsent(review, password)).status, "submitted");
+  assert.equal(BigInt(f.submissions[1].nonce), 0n);
+  const [waiting, revocation] = await f.store.session(async session => (await Journal.open(session)).data.records);
+  assert.deepEqual([waiting.requestId, waiting.nonce, waiting.status], [id, "1", "submission_unknown"]);
+  assert.equal(revocation.intent.kind, "revoke_agent_consent");
+});
+
+test("a request reopened above the nonce after review needs a fresh revocation review", async t => {
+  const f = await signedLinkFixture(t), id = randomUUID(), base = f.chain.state, build = f.chain.build;
+  const blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 0n, canonical = blockHash, settled = true;
+  f.chain.state = async () => ({ ...await base(), nonce, block: 12n, deployed: true });
+  f.chain.registryConsentNonce = async () => 4n;
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.build = async (wallet, intent, state) => intent.kind === "transfer" ? unsigned(wallet, intent, state) : build(wallet, intent, state);
+  f.chain.receipt = async record => settled && record.requestId === id
+    ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash }
+    : undefined;
+
+  const review = await f.service.reviewAgentConsentRevocation();
+  assert.deepEqual(review.unblocks, []);
+  // While the user reads the notice, another signer uses nonce 0, a transfer settles at nonce 1, and a reorg reopens it.
+  nonce = 1n;
+  assert.equal((await f.service.send("transfer", transfer(id))).status, "submitted");
+  nonce = 2n;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+
+  await assert.rejects(f.service.revokeAgentConsent(review, password), { code: "approval_required", message: /waiting requests/ });
+  assert.equal(f.submissions.length, 1);
+  const fresh = await f.service.reviewAgentConsentRevocation();
+  assert.deepEqual(fresh.unblocks.map(o => o.request_id), [id]);
+  assert.equal((await f.service.revokeAgentConsent(fresh, password)).status, "submitted");
+});
+
+test("one request reopened above the nonce beside a reviewed one needs a fresh revocation review", async t => {
+  const f = await signedLinkFixture(t), first = randomUUID(), second = randomUUID(), base = f.chain.state, build = f.chain.build;
+  const hashes = { 10n: `0x${"11".repeat(32)}`, 11n: `0x${"22".repeat(32)}` };
+  let nonce = 1n, canonical = { ...hashes };
+  const settled = new Map();
+  f.chain.state = async () => ({ ...await base(), nonce, block: 12n, deployed: true });
+  f.chain.registryConsentNonce = async () => 4n;
+  f.chain.canonicalBlockHash = async block => canonical[block];
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.build = async (wallet, intent, state) => intent.kind === "transfer" ? unsigned(wallet, intent, state) : build(wallet, intent, state);
+  f.chain.receipt = async record => settled.get(record.requestId);
+  const settle = (id, block) => settled.set(id, { transactionHash: `0x${String(block).repeat(32).slice(0, 64)}`, success: true, actualGasCost: 200n, blockNumber: block, blockHash: hashes[block] });
+
+  // The first transfer settles at nonce 1, then a reorg reopens it above the unused nonce 0.
+  assert.equal((await f.service.send("transfer", transfer(first))).status, "submitted");
+  settle(first, 10n); nonce = 2n;
+  assert.equal((await f.service.operation(first)).status, "confirmed");
+  nonce = 0n; canonical = { ...canonical, 10n: `0x${"33".repeat(32)}` }; settled.clear();
+  assert.equal((await f.service.operation(first)).status, "submission_unknown");
+  const review = await f.service.reviewAgentConsentRevocation();
+  assert.deepEqual(review.unblocks.map(o => o.request_id), [first]);
+
+  // While the user reads the notice, the first transfer lands again, a second one settles at nonce 2, and a reorg reopens both.
+  nonce = 2n; canonical = { ...hashes }; settle(first, 10n);
+  assert.equal((await f.service.operation(first)).status, "confirmed");
+  assert.equal((await f.service.send("transfer", transfer(second))).status, "submitted");
+  settle(second, 11n); nonce = 3n;
+  assert.equal((await f.service.operation(second)).status, "confirmed");
+  nonce = 0n; canonical = { 10n: `0x${"33".repeat(32)}`, 11n: `0x${"44".repeat(32)}` }; settled.clear();
+  assert.equal((await f.service.operation(second)).status, "submission_unknown");
+
+  const submissions = f.submissions.length;
+  await assert.rejects(f.service.revokeAgentConsent(review, password), { code: "approval_required", message: /waiting requests/ });
+  assert.equal(f.submissions.length, submissions);
+  const fresh = await f.service.reviewAgentConsentRevocation();
+  assert.deepEqual(fresh.unblocks.map(o => o.request_id).sort(), [first, second].sort());
+});
+
+test("a request reopened above the nonce while revocation revalidates needs a fresh review", async t => {
+  const f = await signedLinkFixture(t), id = randomUUID(), base = f.chain.state, build = f.chain.build;
+  const blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 0n, rollback = false;
+  f.chain.state = async () => {
+    const snapshot = { ...await base(), nonce, block: 12n, deployed: true };
+    if (rollback) { rollback = false; nonce = 0n; }
+    return snapshot;
+  };
+  f.chain.registryConsentNonce = async () => 4n;
+  f.chain.canonicalBlockHash = async () => blockHash;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.build = async (wallet, intent, state) => intent.kind === "transfer" ? unsigned(wallet, intent, state) : build(wallet, intent, state);
+  let settled = true;
+  f.chain.receipt = async record => settled && record.requestId === id
+    ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash }
+    : undefined;
+
+  const review = await f.service.reviewAgentConsentRevocation();
+  assert.deepEqual(review.unblocks, []);
+  // Another signer uses nonce 0 and a transfer settles at nonce 1.
+  nonce = 1n;
+  assert.equal((await f.service.send("transfer", transfer(id))).status, "submitted");
+  nonce = 2n;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+
+  // The initial reconciliation still sees the settlement and the first review check passes at nonce 0.
+  // The spending read inside revalidation sees the rollback and reopens the transfer above the reviewed nonce.
+  settled = false; rollback = true;
+  await assert.rejects(f.service.revokeAgentConsent(review, password), { code: "approval_required", message: /waiting requests/ });
+  assert.equal(f.submissions.length, 1);
+  await f.store.session(async s => {
+    const records = (await Journal.open(s)).data.records;
+    assert.deepEqual(records.map(r => [r.requestId, r.status, r.nonce]), [[id, "submission_unknown", "1"]]);
+  });
+});
+
+test("a reopened registry request above an unused nonce blocks revocation", async t => {
+  for (const kind of ["link_agent", "unlink_agent"]) await t.test(kind, async t => {
+    const f = await signedLinkFixture(t), id = randomUUID(), base = f.chain.state, blockHash = `0x${"11".repeat(32)}`;
+    let nonce = 1n, canonical = blockHash, settled = true;
+    f.chain.state = async () => ({ ...await base(), nonce, block: 12n, deployed: true });
+    f.chain.registryConsentNonce = async () => 4n;
+    f.chain.canonicalBlockHash = async () => canonical;
+    f.chain.externalReceipt = async () => undefined;
+    f.chain.receipt = async record => settled && record.requestId === id
+      ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash }
+      : undefined;
+    const review = await f.service.reviewAgentConsentRevocation();
+    const request = kind === "link_agent"
+      ? await f.service.send("link_agent", { request_id: id, approval: f.approval })
+      : await legacyUnlink(f, id);
+    assert.equal(request.status, "submitted");
+    nonce = 2n;
+    assert.equal((await f.service.operation(id)).status, "confirmed");
+    nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
+    assert.equal((await f.service.operation(id)).status, "submission_unknown");
+
+    for (const action of [() => f.service.reviewAgentConsentRevocation(), () => f.service.revokeAgentConsent(review, password)]) {
+      await assert.rejects(action(), { code: "operation_pending", message: new RegExp(`Registry request ${id} still holds a nonce`) });
+    }
+    assert.equal(f.submissions.length, 1);
+  });
+});
+
+test("prepare_agent_link asks for a Portal approval while a transfer a reorg reopened waits above an unused nonce", async t => {
+  const f = await fixture(t), reopened = randomUUID(), base = f.chain.state, blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = true, block = 12n;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...s.envelope.policy.limits, agentRegistry: { parents: [parent], allowUnlink: false } } }));
+  f.chain.state = async () => ({ ...await base(), nonce, block, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.registryStatus = async () => ({ parent: zero, agent_is_parent: false, agent_eligible: false, factory_allowed: true, deployed: false });
+  f.chain.receipt = async record => settled && record.requestId === reopened ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash: canonical } : undefined;
+  assert.equal((await f.service.send("transfer", transfer(reopened))).status, "submitted");
+  nonce = 2n;
+  assert.equal((await f.service.operation(reopened)).status, "confirmed");
+  // Another copy of the account used nonce 0 and a reorg removed both operations.
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
+  assert.equal((await f.service.operation(reopened)).status, "submission_unknown");
+
+  // link_agent itself can fill the unused nonce, so a Portal approval is worth asking for.
+  const prepared = await f.service.prepareAgentLink();
+  assert.ok(prepared.portal_url); assert.equal(prepared.link_blocked, undefined);
+  // A head below the block the reopened request was signed at may lag, and then the gap is not trusted.
+  block = 11n;
+  const lagging = await f.service.prepareAgentLink();
+  assert.equal(lagging.link_blocked, "operation_pending"); assert.equal(lagging.portal_url, undefined);
+  assert.match(lagging.next_action, new RegExp(`Request ${reopened} owns the account nonce`));
+});
+
+test("prepare_agent_link refuses before any registry read while a reopened link waits above an unused nonce", async t => {
+  const f = await registryFixture(t), id = randomUUID(), base = f.chain.state, blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = true;
+  f.chain.state = async () => ({ ...await base(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.registryStatus = async () => assert.fail("a waiting registry request needs no registry read");
+  f.chain.receipt = async record => settled && record.requestId === id ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash: canonical } : undefined;
+  assert.equal((await f.service.send("link_agent", { request_id: id, approval: f.approval })).status, "submitted");
+  nonce = 2n;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+
+  // A second link would leave the reopened one unsendable, so no Portal approval is asked for.
+  const refused = await f.service.prepareAgentLink();
+  assert.equal(refused.link_blocked, "operation_pending"); assert.equal(refused.portal_url, undefined);
+  assert.match(refused.next_action, new RegExp(`Registry request ${id} still holds a nonce`));
+  assert.match(refused.next_action, /Then call prepare_agent_link again/);
+});
+
+test("an unlink a reorg reopened above an unused nonce is cleared by a replacement, never retried", async t => {
+  const f = await registryFixture(t), id = randomUUID(), base = f.chain.state, blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, canonical = blockHash, settled = true;
+  f.chain.state = async () => ({ ...await base(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled && record.requestId === id ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash: canonical } : undefined;
+  assert.equal((await legacyUnlink(f, id)).status, "submitted");
+  nonce = 2n;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+
+  // This wallet never sends an unlink from an earlier build again, so only a same-nonce replacement frees its nonce.
+  await assert.rejects(f.service.send("link_agent", { request_id: randomUUID(), approval: f.approval }), error =>
+    error.code === "operation_pending" && error.message.includes(`clear request ${id} with wallet operation resolve ${id} --replace in your local terminal`)
+    && !/retry request/.test(error.message));
 });

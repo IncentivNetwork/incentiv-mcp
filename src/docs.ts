@@ -105,7 +105,7 @@ export function renderMarkdown(cfg: Config, tools: ToolDoc[]): string {
     `Configure policy once in your own terminal. Permitted transfers and swaps then execute automatically within those limits. New and restored wallets start disabled. \`wallet disable\` stops new signing and rebroadcast.`,
     `Wallet sends require a stable request UUID. They enforce policy, validate locally, journal before submission, and retry identical signed bytes. Never ask the user for passwords in chat; the administration passphrase never enters MCP.`,
     ``,
-    `For a smart-account UserOperation from \`build_transfer\` or \`build_swap\`, sign the 32 bytes of \`sign_hash\` as an EIP-191 personal message with the account owner key. Submit the operation and signature with \`broadcast_user_operation\`. If the bundler returns an unexpected hash or leaves submission uncertain, check the expected operation hash from the error before retrying. By default the tool waits up to 90 seconds for confirmation against the canonical EntryPoint event across the configured RPCs. Use \`wait: false\` to return after submission.`,
+    `For a smart-account UserOperation from \`build_transfer\` or \`build_swap\`, sign the 32 bytes of \`sign_hash\` as an EIP-191 personal message with the account owner key. Submit the operation and signature with \`broadcast_user_operation\`. If the bundler returns an unexpected hash or leaves submission uncertain, check the expected operation hash from the error before retrying. By default the submission and the wait for confirmation against the canonical EntryPoint event across the configured RPCs share a 45-second budget. Use \`wait: false\` to return after submission.`,
     ``,
     `For \`build_transaction\`, sign the returned EIP-1559 transaction with the source EOA key and send its raw bytes with \`broadcast_transaction\`.`,
     ``,
@@ -225,7 +225,7 @@ ${cfg.manifest.bridge.enabled ? `<section>
     </div></div>
     <div class="si"><div class="n">2</div><div>
       <h3>Bridge funds to that address <span class="tag">server</span></h3>
-      <p><span class="tool">build_bridge_transfer</span> constructs the source-chain transactions in order. It includes approval when required and resets an insufficient positive Ethereum USDT allowance before approval. The destination is the address from step 1, even though nothing is deployed there yet.</p>
+      <p><span class="tool">build_bridge_transfer</span> constructs the source-chain transactions — an allowance reset for Ethereum USDT when required, an approval where the route escrows collateral, then the transfer. Wait for each confirmation before submitting the next step. The destination is the address from step 1, even though nothing is deployed there yet.</p>
     </div></div>
     <div class="si you"><div class="n">3</div><div>
       <h3>Sign and send on the source chain <span class="tag">you</span></h3>

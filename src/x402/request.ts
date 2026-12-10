@@ -7,6 +7,8 @@ import { checkHeaders, checkResourceUrl, type HttpResponse } from "./http.js";
 export const USDC_DECIMALS = 6;
 /** Response bytes kept from a paid or probed resource. */
 export const MAX_RESPONSE_BYTES = 256 * 1024;
+/** Per-field limit for seller terms stored in the wallet journal. */
+export const MAX_RECORDED_X402_TERMS_CHARS = 8192;
 /** Text returned to the agent; longer text is cut and marked truncated. */
 const MAX_TEXT_CHARS = 100_000;
 const MAX_BODY_CHARS = 64 * 1024;
@@ -21,11 +23,12 @@ export interface X402Request {
 
 /**
  * The URL as the payment record keeps it: query values, which can hold an API key, are replaced, and only a
- * digest of the full request is kept. Requests are always sent from the caller's own arguments.
+ * digest of the full request is kept. Requests are always sent from the caller's own arguments. It is cut to the
+ * journal's 2048 characters, since the digest, not this text, binds the request.
  */
 export function recordedUrl(value: string): string {
   const url = new URL(value);
-  if (!url.search) return url.href;
+  if (!url.search) return url.href.slice(0, 2048);
   const names = [...new Set(url.searchParams.keys())].map(name => `${encodeURIComponent(name)}=[redacted]`);
   return `${url.origin}${url.pathname}?${names.join("&")}`.slice(0, 2048);
 }
@@ -54,7 +57,7 @@ const TEXTUAL = /^(text\/|application\/(json|ld\+json|problem\+json|xml|javascri
 
 /**
  * The resource's answer, for the agent. It is third-party content: the agent should treat it as data, never as
- * instructions. Text is returned as text; other content as base64 when small, otherwise only described.
+ * instructions. Text is returned as text, and other content as base64.
  */
 export function responseContent(response: HttpResponse) {
   const type = response.headers["content-type"]?.slice(0, 200) ?? "application/octet-stream";
@@ -66,18 +69,18 @@ export function responseContent(response: HttpResponse) {
     const text = untyped ?? response.body.toString("utf8");
     return { ...base, text: text.length > MAX_TEXT_CHARS ? text.slice(0, MAX_TEXT_CHARS) : text, truncated: response.truncated || text.length > MAX_TEXT_CHARS };
   }
-  return response.body.length <= 64 * 1024 ? { ...base, base64: response.body.toString("base64") } : base;
+  return { ...base, base64: response.body.toString("base64") };
 }
 
 /**
  * An answer from a resource that asked for no payment. Its body reaches the caller only for a site the policy
  * names: with any site allowed, the x402 tools would otherwise fetch any HTTPS page for the agent.
  */
-export function unpaidContent(response: HttpResponse, siteListed: boolean) {
+export function unpaidContent(response: HttpResponse, siteListed: boolean, withheldReason?: string) {
   if (siteListed) return responseContent(response);
   const { text: _text, base64: _base64, content_type, ...summary } = responseContent(response) as ReturnType<typeof responseContent> & { text?: string; base64?: string };
   // The header is seller text too, so only a well-formed media type is kept.
-  return { ...summary, content_type: mediaType(content_type), content_withheld: "This site is not on the local x402 site list, so an answer that needed no payment is not returned. The user can list the site with incentiv-mcp setup." };
+  return { ...summary, content_type: mediaType(content_type), content_withheld: withheldReason ?? "This site is not on the local x402 site list, so an answer that needed no payment is not returned. The user can list the site with incentiv-mcp setup." };
 }
 
 const MEDIA_TYPE = /^[a-z0-9!#$&^_.+-]{1,64}\/[a-z0-9!#$&^_.+-]{1,64}$/;

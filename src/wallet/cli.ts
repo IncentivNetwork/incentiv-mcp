@@ -7,7 +7,7 @@ import { z } from "zod";
 import { loadConfig, MAINNET, parseConfig, withoutAgentRegistry, type Config } from "../config.js";
 import { Ctx } from "../context.js";
 import { publicWallet, WalletError } from "./keystore.js";
-import { assertNeedsApproval, WALLET_CANDIDATE_SIGNING_ENABLED, WalletService } from "./service.js";
+import { WALLET_CANDIDATE_SIGNING_ENABLED, WalletService } from "./service.js";
 import { NetworkError, verifyNetwork } from "../network.js";
 import { bundlerRpc } from "../userop.js";
 import { address, authorize, limitsSchema } from "./policy.js";
@@ -196,6 +196,18 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
     requireTerminal();
     await (args[1] === "clear-bindings" ? clearX402Bindings : clearX402Archive)(service, args[3]); return;
   }
+  if (args.join(" ") === "agent-consent revoke") {
+    requireTerminal();
+    const review = await service.reviewAgentConsentRevocation();
+    console.error("Revocation spends native gas and invalidates the registry nonce current at execution. If the nonce changes after submission, it can invalidate the newer nonce. Existing connections remain permanent.");
+    console.error(JSON.stringify({ registry: review.registry, outstanding: review.outstanding, unblocks: review.unblocks, operation: review.record }, null, 2));
+    if (review.unblocks.length) console.error(`This revocation uses the unused nonce below ${review.unblocks.map(o => `${o.kind} ${o.request_id} (${o.status})`).join(", ")}. Once every earlier nonce is used, a waiting request may go through, or the agent may retry it unless it is a swap past its deadline.`);
+    if (await textPrompt("Type REVOKE to authorize this registry operation: ") !== "REVOKE") throw new WalletError("policy_denied", "Revocation cancelled");
+    const administration = await secretPrompt("Existing wallet administration passphrase: ");
+    try { console.error(JSON.stringify(await service.revokeAgentConsent(review, administration), null, 2)); }
+    finally { administration.fill(0); }
+    return;
+  }
   if (args[0] === "migrate" && args.length <= 2) { console.error(JSON.stringify(await migrateWallet(service.store, Number(args[1] ?? 1)))); return; }
   const configure = args.join(" ") === "policy configure";
   const approve = args[0] === "approve" && args.length === 2;
@@ -209,7 +221,7 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
   const recover = args.length === 1 && args[0] === "recover";
   const capabilities = args[0] === "capabilities" && args[1] === "approve" && (args.length === 2 || (args.length === 4 && args[2] === "--previous"));
   const implementation = args.length === 1 && args[0] === "upgrade-implementation";
-  if (!configure && !approve && !resolveOperation && !backup && !restore && !initialize && !recover && !capabilities && !implementation) throw new WalletError("validation_failed", "Commands: wallet doctor | init | policy configure | test-transfer --request <file> | capabilities approve [--previous <config.json>] | upgrade-implementation | recover | approve <uuid> | disable | operation resolve <uuid> [--replace [--native-gas]] | backup --out <file> | restore --in <file> [--upgrade-implementation] | x402 clear-bindings [--older-than-days <n>] | x402 clear-archive [--older-than-days <n>] | migrate [1]");
+  if (!configure && !approve && !resolveOperation && !backup && !restore && !initialize && !recover && !capabilities && !implementation) throw new WalletError("validation_failed", "Commands: wallet doctor | init | policy configure | test-transfer --request <file> | capabilities approve [--previous <config.json>] | upgrade-implementation | recover | approve <uuid> | agent-consent revoke | disable | operation resolve <uuid> [--replace [--native-gas]] | backup --out <file> | restore --in <file> [--upgrade-implementation] | x402 clear-bindings [--older-than-days <n>] | x402 clear-archive [--older-than-days <n>] | migrate [1]");
   requireTerminal();
   if (initialize) {
     console.error(`Wallet profile: ${profile}; directory: ${walletProfile(profile).root}`);
@@ -280,24 +292,26 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
     return;
   }
   const id = approve ? args[1].toLowerCase() : resolveOperation ? args[2].toLowerCase() : undefined;
-  const review = resolveOperation && replacing ? await service.reviewReplacement(id!, nativeGas) : await service.review(id);
-  if (replacing) console.error("The displayed replacement sends zero value to this account at the SAME nonce and uses the displayed gas token and payment (native gas up to maxGasCost, or gasToken/gasCharge for token gas). Either the original or replacement can win, as can an earlier signed token-paid replacement this one follows; no reservation is released until a receipt is verified.");
+  const review = resolveOperation && replacing ? await service.reviewReplacement(id!, nativeGas) : await service.review(id, { forApproval: approve });
+  if (replacing) console.error("The displayed replacement sends zero value to this account at the SAME nonce and uses the displayed gas token and payment (native gas up to maxGasCost, or gasToken/gasCharge for token gas). The original and every signed replacement can win. Until a receipt is verified, the wallet reserves, for each asset, the most any one candidate can spend.");
   console.error(JSON.stringify(review, null, 2));
-  if (approve && review.records[0]) assertNeedsApproval(review.records[0]);
   if (configure) console.error(SAME_USER_LIMIT);
   let limits;
+  let outstanding: string[] = [];
   if (configure) {
     limits = await policyPrompt();
     console.error(JSON.stringify(limits, null, 2));
+    outstanding = await service.agentConsentsRemovedBy(limits);
+    if (outstanding.length) console.error(`Outstanding consent for ${outstanding.join(", ")} may remain usable until it expires or you run wallet agent-consent revoke.`);
   }
   if (await textPrompt("Type APPROVE to authorize the displayed policy/operation or encrypted backup: ") !== "APPROVE") throw new WalletError("policy_denied", "Action cancelled");
   const administration = review.wallet.policy.configured ? await secretPrompt("Existing wallet administration passphrase: ") : await confirmedSecret("Choose administration passphrase (at least 12 bytes): ");
   try {
     if (configure) {
       const acknowledged = await textPrompt("Type SINGLE ACTIVE INSTANCE to confirm every source/restored copy is disabled or destroyed: ") === "SINGLE ACTIVE INSTANCE";
-      await service.configure(limits!, administration, acknowledged, digest(review.records));
+      await service.configure(limits!, administration, acknowledged, digest(review.records), true, outstanding);
       console.error(WALLET_CANDIDATE_SIGNING_ENABLED ? "Policy saved. Permitted MCP transfers and swaps execute automatically within these limits." : "Policy saved. Candidate signing is disabled in this build.");
-    } else if (approve) { if (review.records.length !== 1) throw new WalletError("operation_not_found", "Unknown request ID"); await service.approve(id!, administration, digest(review.records[0])); console.error("Exact operation approved for at most five minutes. Retry the same request ID."); }
+    } else if (approve) { await service.approve(id!, administration, digest(review.records[0])); console.error("Exact operation approved for at most five minutes. Retry the same request ID."); }
     else if (resolveOperation) console.error(JSON.stringify(replacing ? await service.replace(id!, administration, digest(review.records[0])) : await service.resolve(id!, administration), null, 2));
     else if (backup) {
       // Fail before asking for a new recovery secret when administration does not

@@ -101,6 +101,21 @@ test("test retry retains exact signed bytes, needs fresh approval after expiry, 
   assert.equal(f.submissions.length, 2);
 });
 
+test("a signed funded test whose approval lapsed is approved again rather than replaced", async t => {
+  const f = await fixture(t), id = randomUUID(), relay = f.chain.relay;
+  assert.equal((await f.service.send("transfer", args(id), true)).status, "approval_required");
+  await approve(f, id);
+  f.chain.relay = async wire => { await relay(wire); throw new Error("lost response"); };
+  assert.equal((await f.service.send("transfer", args(id))).status, "submission_unknown");
+  await edit(f, records => { records[0].approval.expiresAt = 1; });
+  // With signing enabled the retry reaches the approval check, which names no replacement because wallet test-transfer can approve it again.
+  await assert.rejects(f.service.send("transfer", args(id)), { code: "approval_required", message: "approval_required: Exact-operation approval expired or policy changed; reservation preserved" });
+  await approve(f, id);
+  f.chain.relay = relay;
+  assert.equal((await f.service.send("transfer", args(id))).status, "submitted");
+  assert.deepEqual(f.submissions[0], f.submissions[1]);
+});
+
 test("live test fails closed when policy is tightened between approval and signing", async t => {
   const f = await fixture(t, { releaseApproved: false }), id = randomUUID();
   await f.service.send("transfer", args(id)); await approve(f, id);
@@ -110,4 +125,21 @@ test("live test fails closed when policy is tightened between approval and signi
   assert.ok(result.reasons.includes("gas_limit"));
   assert.equal(f.submissions.length, 0);
   assert.equal((await f.service.review(id)).records[0].approval, undefined);
+});
+
+test("a funded approval that expires at the release gate after its nonce was used is not left preparing", async t => {
+  const f = await fixture(t, { releaseApproved: false }), id = randomUUID(), now = Date.now;
+  await f.service.send("transfer", args(id)); await approve(f, id);
+  // Another request of this wallet was signed on this nonce and has since left the live journal.
+  await edit(f, records => { records[0].nonceTakenBy = randomUUID(); });
+  const canSubmit = f.service.canSubmit.bind(f.service);
+  // The approval lapses while the release gate reads the wallet state.
+  f.service.canSubmit = async (...input) => { Date.now = () => now() + 3_600_000; return canSubmit(...input); };
+  t.after(() => { Date.now = now; });
+  await assert.rejects(f.service.send("transfer", args(id)), { message: /new request ID/ });
+  Date.now = now;
+  const record = (await f.service.review(id)).records[0];
+  assert.notEqual(record.status, "preparing");
+  assert.equal(record.status, "failed");
+  assert.equal(f.submissions.length, 0);
 });

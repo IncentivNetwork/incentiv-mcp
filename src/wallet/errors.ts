@@ -1,6 +1,14 @@
 export class WalletError extends Error {
   /** `detail` is the message without its code, for an error that adds a next step to another one. */
-  constructor(readonly code: string, readonly detail: string) { super(`${code}: ${detail}`); }
+  constructor(readonly code: string, readonly detail: string, options?: ErrorOptions) { super(`${code}: ${detail}`, options); }
+}
+
+/**
+ * Timed out waiting to acquire the wallet lock because another operation or recovery held it.
+ * Distinct from other `wallet_locked` errors such as OS credential storage failures.
+ */
+export class WalletLockBusyError extends WalletError {
+  constructor(detail: string) { super("wallet_locked", detail); }
 }
 
 /**

@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { assertBridgeChainNames } from "./bridge.js";
 import { loadConfig } from "./config.js";
 import { Ctx } from "./context.js";
 import { verifyNetwork } from "./network.js";
@@ -92,6 +93,8 @@ export async function setupWallet(service: WalletService, root: string, io: Setu
   } else {
     ({ limits, tokens } = await promptPolicy(config, ref => service.chain.token(ref), ask, tell, !review || review.wallet.manifest_id === config.manifest.manifestId, review?.wallet.account));
   }
+  const outstanding = review ? await service.agentConsentsRemovedBy(limits) : [];
+  if (outstanding.length) tell(`Outstanding consent for ${outstanding.join(", ")} may remain usable until it expires or you run wallet agent-consent revoke.`);
   tell(policySummary(limits, tokens, config.identity.nativeSymbol));
   tell(SAME_USER_LIMIT);
   if (!await yesNo(ask, tell, review ? "Continue with these permissions and create an encrypted backup?" : "Create this wallet DISABLED and make an encrypted backup?")) {
@@ -133,7 +136,7 @@ export async function setupWallet(service: WalletService, root: string, io: Setu
       tell("Activation skipped. New wallets remain disabled. Rerun setup to continue.");
       return { account: review.wallet.account, configured: true, activated: false };
     }
-    await service.configure(limits, administration, true, digest(review.records));
+    await service.configure(limits, administration, true, digest(review.records), true, outstanding);
     tell(WALLET_CANDIDATE_SIGNING_ENABLED ? "Wallet enabled under the displayed policy. Your AI app may also request approval. No transaction was sent." : "Policy saved; this build's signing gate remains disabled.");
     return { account: review.wallet.account, configured: true, activated: true };
   } finally { administration.fill(0); }
@@ -141,6 +144,9 @@ export async function setupWallet(service: WalletService, root: string, io: Setu
 
 export async function runSetup(args: string[], profile = "default") {
   if (args.length) throw new WalletError("validation_failed", "Use incentiv-mcp [--wallet-profile NAME] setup without additional arguments");
+  // The server refuses this configuration too; refuse it before any prompt, wallet change or client update.
+  const config = loadConfig();
+  assertBridgeChainNames(config);
   requireTerminal(); checkRuntime();
   const io: SetupIO = { ask: textPrompt, tell: message => console.error(message), secret: secretPrompt, newSecret: confirmedSecret };
   const { ask, tell } = io;
@@ -150,7 +156,7 @@ export async function runSetup(args: string[], profile = "default") {
     if (!clients[value || "1"]) throw new Error();
     return clients[value || "1"];
   });
-  const config = loadConfig(), location = walletProfile(profile);
+  const location = walletProfile(profile);
   if (process.env.INCENTIV_ALLOW_FILE_KEY === "1") throw new WalletError("policy_denied", "Guided setup requires OS credential storage. Remove INCENTIV_ALLOW_FILE_KEY and rerun setup; existing wallets are preserved.");
   tell("Checking network identity and OS credential storage…");
   try { await verifyNetwork(config, undefined, "local"); }

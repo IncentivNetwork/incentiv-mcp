@@ -1,3 +1,4 @@
+import { isAddress, zeroAddress, type Address } from "viem";
 import type { Config } from "./config.js";
 
 type Rec = Record<string, unknown>;
@@ -35,7 +36,11 @@ function toBsType(v?: string): string | undefined {
 export class IndexerClient {
   constructor(private apiBase: string) {}
 
-  private async get(path: string, params?: Rec): Promise<Rec> {
+  private async get(
+    path: string,
+    params?: Rec,
+    { maxBytes, signal }: { maxBytes?: number; signal?: AbortSignal } = {},
+  ): Promise<Rec> {
     const url = new URL(this.apiBase.replace(/\/$/, "") + path);
     for (const [k, v] of Object.entries(params ?? {})) {
       // next_page_params includes null-valued keys. Dropping them makes the
@@ -43,11 +48,41 @@ export class IndexerClient {
       if (v === undefined) continue;
       url.searchParams.set(k, v === null ? "" : String(v));
     }
-    const res = await fetch(url, { redirect: "error", headers: { accept: "application/json" }, signal: AbortSignal.timeout(30_000) });
+    const timeout = AbortSignal.timeout(30_000);
+    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const res = await fetch(url, { redirect: "error", headers: { accept: "application/json" }, signal: requestSignal });
     if (!res.ok) {
+      if (maxBytes !== undefined) {
+        void res.body?.cancel().catch(() => {});
+        throw new Error(`Explorer API ${path} returned HTTP ${res.status}`);
+      }
       throw new Error(`Explorer API ${path} returned HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
     }
-    return (await res.json()) as Rec;
+    if (maxBytes === undefined) return (await res.json()) as Rec;
+    const reader = res.body?.getReader();
+    if (!reader) throw new Error("Explorer response has no body");
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    const cancelBody = () => { void reader.cancel().catch(() => {}); };
+    requestSignal.addEventListener("abort", cancelBody, { once: true });
+    try {
+      requestSignal.throwIfAborted();
+      for (;;) {
+        const { done, value } = await reader.read();
+        requestSignal.throwIfAborted();
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > maxBytes) throw new Error("Explorer response exceeds the byte limit");
+        chunks.push(value);
+      }
+    } catch (error) {
+      cancelBody();
+      throw error;
+    } finally {
+      requestSignal.removeEventListener("abort", cancelBody);
+      reader.releaseLock();
+    }
+    return JSON.parse(Buffer.concat(chunks, bytes).toString("utf8")) as Rec;
   }
 
   /** Follow cursor pagination up to `max` items. */
@@ -70,6 +105,33 @@ export class IndexerClient {
     const max = params.max ?? 50;
     const raw = await this.getPaged("/tokens", { type: toBsType(params.type), q: params.q }, max);
     return { total: undefined as number | undefined, items: raw.map(mapToken) };
+  }
+
+  /** Discover distinct token addresses from one ERC-20 page with a bounded decoded body. */
+  async sampleAssetAddresses(max: number, requestSignal?: AbortSignal) {
+    const timeout = AbortSignal.timeout(5_000);
+    const signal = requestSignal ? AbortSignal.any([requestSignal, timeout]) : timeout;
+    signal.throwIfAborted();
+    // Return control at the sample deadline even if a transport does not settle on abort.
+    let onAbort: () => void;
+    const stopped = new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    const page = await Promise.race([
+      this.get("/tokens", { type: "ERC-20" }, { maxBytes: 256 * 1024, signal }),
+      stopped,
+    ]).finally(() => signal.removeEventListener("abort", onAbort));
+    if (!Array.isArray(page?.items)) throw new Error("Explorer response has no token list");
+    const addresses = new Set<Address>();
+    for (const item of page.items) {
+      if (addresses.size > max) break;
+      const address: unknown = item?.address_hash;
+      if (typeof address === "string" && isAddress(address) && address !== zeroAddress) {
+        addresses.add(address.toLowerCase() as Address);
+      }
+    }
+    return { addresses: [...addresses].slice(0, max), truncated: addresses.size > max || !!page.next_page_params };
   }
 
   async getAsset(assetId: string) {
@@ -113,8 +175,8 @@ export class IndexerClient {
   }
 
   // User operations
-  async getUserOperation(hash: string) {
-    const o = await this.get(`/proxy/account-abstraction/operations/${hash}`);
+  async getUserOperation(hash: string, signal?: AbortSignal) {
+    const o = await this.get(`/proxy/account-abstraction/operations/${hash}`, undefined, { signal });
     return {
       hash: o.hash,
       sender: addr(o.sender),
