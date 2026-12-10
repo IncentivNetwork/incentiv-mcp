@@ -569,7 +569,7 @@ test("a duplicate ticker is refused with its candidates, even when one has far m
   ctx.indexer.sampleAssetAddresses = async () => ({ addresses: [], truncated: false });
   ctx.deadlineClient = () => ({ readContract: async ({ functionName }) => functionName === "decimals" ? 18 : "DUP" });
   ctx.client = ctx.deadlineClient();
-  await assert.rejects(ctx.resolveToken("DUP"), error => error.message.includes(popular) && error.message.includes(copycat) && /ambiguous/.test(error.message));
+  await assert.rejects(ctx.resolveToken("DUP"), error => error.message.includes(popular) && error.message.includes(copycat) && /ambiguous/.test(error.message) && /confirm the address with the user/.test(error.message));
   const response = await (await connect(t, ctx)).callTool({ name: "build_transfer", arguments: { account, to: recipient, token: "DUP", amount: "1" } });
   assert.equal(response.isError, true);
   assert.match(JSON.stringify(response.content), /ambiguous/);

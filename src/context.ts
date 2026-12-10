@@ -197,7 +197,7 @@ export class Ctx {
       throw new Error(
         `Token symbol "${ref}" is ambiguous on Incentiv: ${byHolders
           .map((m) => `${m.symbol} (${m.name}) at ${m.address}${m.holders !== undefined ? ` [${m.holders} holders]` : ""}`)
-          .join("; ")}. Pass the 0x address instead.`,
+          .join("; ")}. Holder counts can be inflated and do not show which token is genuine: confirm the address with the user, then pass it instead.`,
       );
     }
     return this.resolveToken(matches[0].address);
