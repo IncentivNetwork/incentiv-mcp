@@ -26,19 +26,20 @@ function context() {
       { contract: usdc, symbol: "USDC", name: "USD Coin", type: "ERC20", decimals: 18, price: 2 },
       { contract: indivisible, symbol: "WHOLE", name: "Indivisible", type: "ERC20", decimals: 6 },
     ] }),
-    accountAssets: async () => ({ items: [{ assetId: usdc }] }),
+    accountAssets: async () => ({ items: [{ assetId: usdc, symbol: "USDC", name: "USD Coin", price: 2 }] }),
   };
   ctx.client = {
     getBlock: async () => ({ baseFeePerGas: 1n }),
     getCode: async () => "0x6000",
     getBalance: async () => max,
+    getBlockNumber: async () => 42n,
     getTransactionCount: async () => 7,
     estimateGas: async () => 21000n,
-    readContract: async ({ address, functionName }) => {
+    readContract: async ({ address, functionName, args }) => {
       reads.push({ address, functionName });
       if (functionName === "decimals") return address.toLowerCase() === indivisible ? 0 : 6;
       if (functionName === "balanceOf") return max;
-      if (functionName === "readBalances") return [1000000n];
+      if (functionName === "readBalances") return args[1].map(token => token.toLowerCase() === usdc.toLowerCase() ? 1000000n : 0n);
       if (functionName === "checkApproval") return { reject: 0 };
       if (functionName === "getNonce") return 0n;
       if (functionName === "quoteExactInputSingle") return [10n ** 18n, 0n, 0, 100000n];
@@ -61,7 +62,8 @@ test("get_portfolio still reports canonical tokens, and says discovery failed, w
   const { ctx } = context();
   const weth = MAINNET.manifest.canonicalTokens.WETH.address;
   const down = async () => { throw new Error("explorer unavailable"); };
-  ctx.indexer.listAssets = down; ctx.indexer.accountAssets = down;
+  ctx.indexer.listAssets = async () => assert.fail("portfolio must not refresh the global catalog");
+  ctx.indexer.accountAssets = down;
   const requested = [];
   const readBalances = ctx => {
     const read = ctx.client.readContract;
@@ -89,24 +91,37 @@ test("get_portfolio still reports canonical tokens, and says discovery failed, w
 
 test("get_portfolio distinguishes truncated discovery from an invalid explorer response", async t => {
   const { ctx } = context();
+  await ctx.knownTokens();
   const indexer = new IndexerClient("https://explorer.example.test/api/v2");
   ctx.indexer.accountAssets = indexer.accountAssets.bind(indexer);
   const holdings = Array.from({ length: 201 }, (_, i) => ({
     token: { address_hash: "0x" + (1000 + i).toString(16).padStart(40, "0") },
   }));
-  let malformed = false;
-  t.mock.method(globalThis, "fetch", async url => {
+  let failure, observedAbort = false;
+  const deadline = new AbortController(), timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => ms === 10_000 ? deadline.signal : timeout(ms));
+  t.mock.method(globalThis, "fetch", async (url, { signal }) => {
     const next = new URL(url).searchParams.has("page");
-    if (malformed && next) return Response.json({ error: "busy" });
+    if (failure === "malformed" && next) return Response.json({ error: "busy" });
+    if (failure === "timeout" && next) {
+      deadline.abort(new DOMException("Discovery timed out", "TimeoutError"));
+      observedAbort = signal.aborted;
+      signal.throwIfAborted();
+    }
     return Response.json(next
       ? { items: holdings.slice(200), next_page_params: null }
       : { items: holdings.slice(0, 200), next_page_params: { page: 2 } });
   });
   const batches = [];
-  ctx.client.readContract = async ({ functionName, args }) => {
+  ctx.client.readContract = async ({ functionName, args, blockNumber }) => {
     assert.equal(functionName, "readBalances");
+    assert.equal(blockNumber, 42n);
     batches.push(args[1]);
     return args[1].map(() => 0n);
+  };
+  ctx.client.getBalance = async ({ blockNumber }) => {
+    assert.equal(blockNumber, 42n);
+    return 0n;
   };
   const client = await connect(t, ctx);
   const portfolio = async () => data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }));
@@ -118,10 +133,13 @@ test("get_portfolio distinguishes truncated discovery from an invalid explorer r
   assert.ok(batches.flat().includes(getAddress(holdings[199].token.address_hash)));
   assert.ok(batches.flat().includes(getAddress(indivisible)));
 
-  malformed = true;
-  const unavailable = await portfolio();
-  assert.equal(unavailable.discovery_available, false);
-  assert.match(unavailable.warning, /could not list/);
+  for (const outcome of ["malformed", "timeout"]) {
+    failure = outcome;
+    const unavailable = await portfolio();
+    assert.equal(unavailable.discovery_available, false);
+    assert.match(unavailable.warning, /could not list/);
+  }
+  assert.equal(observedAbort, true);
 });
 
 function data(response) {
@@ -714,7 +732,9 @@ test("public transfers, swaps and portfolio use authoritative units instead of e
   const swapBatch = decodeFunctionData({ abi: accountAbi, data: swap.user_operation.callData });
   assert.equal(decodeFunctionData({ abi: swapRouterAbi, data: swapBatch.args[2][1] }).args[0].amountIn, 1000000n);
   const portfolio = data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }));
-  assert.equal(portfolio.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase()).balance, "1");
+  const usdcPosition = portfolio.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase());
+  assert.equal(usdcPosition.balance, "1");
+  assert.equal(usdcPosition.value_usd, 2);
   const largest = data(await client.callTool({ name: "build_transfer", arguments: { account, to: recipient, token: "WHOLE", amount: max.toString() } }));
   const largestBatch = decodeFunctionData({ abi: accountAbi, data: largest.user_operation.callData });
   assert.equal(decodeFunctionData({ abi: erc20Abi, data: largestBatch.args[2][0] }).args[1], max);

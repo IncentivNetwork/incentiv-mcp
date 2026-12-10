@@ -124,7 +124,7 @@ The server reads from three first-party sources:
 - **Bundler** (`bundler.incentiv.io`): ERC-4337 user-operation submission and gas estimation.
 - **Explorer** (`explorer.incentiv.io/api/v2`, Blockscout v2 with its Account-Abstraction service): token list, transfers, transactions, blocks and user operations.
 
-Token balances are always re-read on-chain. The explorer is used only to discover which tokens an account holds and to serve history. The balances in `get_portfolio` come from an on-chain `BulkBalanceReader` call, so a lagging indexer cannot produce a wrong balance. `get_portfolio` always reads canonical tokens on chain. It returns `discovery_available: false` if the explorer cannot list an account's tokens. Failed and truncated discovery both include a warning that other holdings may be missing.
+Token balances are always re-read on-chain. The explorer is used only to discover which tokens an account holds and to serve history. The balances in `get_portfolio` come from an on-chain `BulkBalanceReader` call, so a lagging indexer cannot produce a wrong balance. `get_portfolio` always reads canonical tokens on chain. It returns `discovery_available: false` if the explorer fails to list an account's tokens within 10 seconds. Failed and truncated discovery both include a warning that other holdings may be missing.
 
 ## Development
 

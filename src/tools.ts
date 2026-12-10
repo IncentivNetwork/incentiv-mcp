@@ -365,32 +365,38 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       },
       annotations: { readOnlyHint: true },
     },
-    wrap(async (args: { address?: string }) => {
-      const address = await ctx.resolveAccount(args.address);
-      const [discovery, known] = await Promise.all([
-        ctx.indexer.accountAssets(address).catch(() => undefined),
-        ctx.knownTokens(),
-      ]);
-      const held = discovery?.items.map(item => item.assetId) ?? [];
+    wrap(async (args: { address?: string }, requestSignal) => {
+      const address = ctx.resolveAccount(args.address);
+      const deadline = AbortSignal.timeout(10_000);
+      const signal = requestSignal ? AbortSignal.any([deadline, requestSignal]) : deadline;
+      const batchSize = 200;
+      const discovery = await ctx.indexer.accountAssets(address, batchSize, signal).catch(() => undefined);
+      requestSignal?.throwIfAborted();
+      const listed = new Map(discovery?.items.map(item => [item.assetId.toLowerCase(), item]));
       const pinned = [
         ...Object.values(cfg.manifest.canonicalTokens).map(token => token.address),
         cfg.manifest.contracts.wcent.address,
       ];
       // Always check pinned holdings, including when the explorer is reachable but behind the chain.
-      const fallback = !discovery || discovery.truncated ? known.filter(token => token.address !== NATIVE).map(token => token.address) : [];
-      const tokens = [...new Set([...held, ...pinned, ...fallback].map(token => token.toLowerCase()))];
+      const fallback = !discovery || discovery.truncated
+        ? ctx.cachedTokens().filter(token => token.address !== NATIVE).map(token => token.address)
+        : [];
+      const tokens = [...new Set([...listed.keys(), ...pinned, ...fallback].map(token => token.toLowerCase()))];
       const balances: bigint[] = [];
-      const batchSize = 200;
+      const blockNumber = await ctx.client.getBlockNumber({ cacheTime: 0 });
       for (let start = 0; start < tokens.length; start += batchSize) {
         const batch = tokens.slice(start, start + batchSize);
-        balances.push(...await ctx.client.readContract({
+        const values = await ctx.client.readContract({
           address: cfg.manifest.contracts.bulkBalanceReader.address,
           abi: bulkBalanceReaderAbi,
           functionName: "readBalances",
           args: [address, batch.map(token => getAddress(token))],
-        }));
+          blockNumber,
+        });
+        if (values.length !== batch.length) throw new Error("Balance reader returned the wrong number of token balances");
+        balances.push(...values);
       }
-      const native = await ctx.client.getBalance({ address });
+      const native = await ctx.client.getBalance({ address, blockNumber });
 
       const positions: Record<string, unknown>[] = [];
       let totalUsd = 0;
@@ -402,29 +408,32 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         raw: native.toString(),
       });
       for (let i = 0; i < tokens.length; i++) {
-        const bal = balances[i] ?? 0n;
+        const bal = balances[i];
         if (bal === 0n) continue;
+        const address = getAddress(tokens[i]);
+        const holding = listed.get(tokens[i]);
         let info;
         try {
-          info = await ctx.resolveToken(tokens[i], { loadExplorer: false });
+          const metadata = ctx.readAddressToken(address);
+          info = await (holding?.symbol && holding.name ? metadata.token : metadata.withLabels());
         } catch {
-          // Not ERC-20 shaped; report the raw balance.
-          positions.push({ token: tokens[i], balance: bal.toString(), note: "non-ERC20 asset (raw balance)" });
+          positions.push({ token: address, address, balance: bal.toString(), note: "Token decimals unavailable (raw balance)" });
           continue;
         }
         const human = Number(formatUnits(bal, info.decimals));
-        const usd = info.price ? human * info.price : undefined;
+        const price = holding?.price && holding.price > 0 ? holding.price : info.price;
+        const usd = price ? human * price : undefined;
         if (usd) {
           totalUsd += usd;
           pricedCount++;
         }
         positions.push(screening.fields({
-          token: info.symbol,
-          name: info.name,
-          address: info.address,
+          token: holding?.symbol || info.symbol,
+          name: holding?.name || info.name,
+          address,
           balance: formatUnits(bal, info.decimals),
           raw: bal.toString(),
-          price_usd: info.price,
+          price_usd: price,
           value_usd: usd !== undefined ? Number(usd.toFixed(2)) : undefined,
         }, ["token", "name"]));
       }
@@ -436,7 +445,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         note:
           pricedCount > 0
             ? "USD values cover only tokens with a known price."
-            : "No USD prices are available for these tokens (the explorer reports no exchange rates on this chain); balances are exact, values are not shown.",
+            : "No USD prices were available for these holdings.",
         discovery_available: discovery !== undefined,
         warning: !discovery
           ? "The explorer could not list this account's tokens. Canonical and known tokens were checked. Other holdings may be missing."

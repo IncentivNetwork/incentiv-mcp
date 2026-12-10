@@ -209,6 +209,10 @@ export class Ctx {
   /** Token discovery metadata; resolve a token before using its units. */
   async knownTokens(): Promise<TokenInfo[]> {
     await this.loadTokenList();
+    return this.cachedTokens();
+  }
+
+  cachedTokens(): TokenInfo[] {
     return [...this.tokenCache.values()];
   }
 

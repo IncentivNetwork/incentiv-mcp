@@ -86,11 +86,11 @@ export class IndexerClient {
   }
 
   /** Follow cursor pagination up to `max` items. */
-  private async getPaged(path: string, params: Rec, max: number, requireCompletePages = false): Promise<Rec[]> {
+  private async getPaged(path: string, params: Rec, max: number, requireCompletePages = false, signal?: AbortSignal): Promise<Rec[]> {
     const out: Rec[] = [];
     let cursor: Rec | undefined;
     for (let page = 0; page < 200 && out.length < max; page++) {
-      const body = await this.get(path, { ...params, ...(cursor ?? {}) });
+      const body = await this.get(path, { ...params, ...(cursor ?? {}) }, { signal });
       const batch = Array.isArray(body?.items) ? (body.items as Rec[]) : undefined;
       const next = body?.next_page_params;
       if (requireCompletePages && (!batch || (next != null && (
@@ -144,9 +144,9 @@ export class IndexerClient {
   }
 
   // Accounts
-  async accountAssets(address: string, max = 200) {
+  async accountAssets(address: string, max = 200, signal?: AbortSignal) {
     // ERC-20 holdings only.
-    const raw = await this.getPaged(`/addresses/${address}/tokens`, { type: "ERC-20" }, max + 1, true);
+    const raw = await this.getPaged(`/addresses/${address}/tokens`, { type: "ERC-20" }, max + 1, true, signal);
     return {
       total: undefined as number | undefined,
       truncated: raw.length > max,
@@ -157,7 +157,9 @@ export class IndexerClient {
         }
         return {
           assetId: token.address_hash,
-          symbol: token.symbol,
+          symbol: typeof token.symbol === "string" ? token.symbol : undefined,
+          name: typeof token.name === "string" ? token.name : undefined,
+          price: num(token.exchange_rate),
           decimals: num(token.decimals),
           balance: r.value, // display-only; caller re-reads on-chain
         };
