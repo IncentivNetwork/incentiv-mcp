@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
-import { chmod, copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, chmod, copyFile, mkdir, open, readFile, truncate, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fixture, args, limits, password, unsigned } from "../scripts/wallet-pipeline-fixture.mjs";
+import { readBackupFile } from "../src/wallet/files.ts";
 import { Journal, digest } from "../src/wallet/journal.ts";
 import { backupWallet, restoreWallet, migrateWallet } from "../src/wallet/backup.ts";
 import { WalletStore } from "../src/wallet/store.ts";
@@ -1017,7 +1018,30 @@ test("a backup copied with ordinary permissions restores, and a non-file input i
   const restored = new WalletStore(MAINNET, { ...f.deps, root: join(f.parent, "restored") });
   await assert.rejects(restoreWallet(MAINNET, restored, copies, recovery), { code: "backup_authentication_failed" });
   await assert.rejects(restoreWallet(MAINNET, restored, join(copies, "missing.json"), recovery), { code: "backup_authentication_failed" });
+  const oversized = join(copies, "oversized.json");
+  await writeFile(oversized, "");
+  await truncate(oversized, 24 * 1024 * 1024 + 1);
+  await assert.rejects(restoreWallet(MAINNET, restored, oversized, recovery), { code: "backup_authentication_failed", message: /at most 24 MiB/ });
   assert.equal((await restoreWallet(MAINNET, restored, copy, recovery)).account, (await f.service.get()).account);
+});
+
+test("backup reading rejects a file that grows after the handle size check", async t => {
+  const f = await fixture(t), path = join(f.parent, "growing.json");
+  await writeFile(path, "{}");
+  const handle = await open(path, "r");
+  const prototype = Object.getPrototypeOf(handle);
+  const stat = prototype.stat;
+  const original = await handle.stat();
+  await handle.close();
+  t.mock.method(prototype, "stat", async function (...args) {
+    const info = await stat.apply(this, args);
+    if (info.ino === original.ino && info.dev === original.dev) await appendFile(path, " ");
+    return info;
+  });
+  await assert.rejects(readBackupFile(path, 2), {
+    code: "backup_authentication_failed",
+    message: /size changed while reading/,
+  });
 });
 
 test("encrypted backup restores identity, spend history and request IDs, starts disabled and refuses overwrite", async t => {

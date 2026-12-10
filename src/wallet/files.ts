@@ -164,19 +164,32 @@ export async function readPrivate(path: string, maxBytes = 65_536, permissionsCh
 export async function readBackupFile(path: string, maxBytes: number): Promise<Buffer> {
   const invalid = `Backup must be a regular file of at most ${Math.floor(maxBytes / 1_048_576)} MiB`;
   // Checked before opening, since opening a FIFO or device could block or read without end.
-  let found;
-  try { found = await stat(path); } catch (error) {
+  try {
+    const found = await stat(path);
+    if (!found.isFile() || found.size > maxBytes) throw new WalletError("backup_authentication_failed", invalid);
+    // A file can be replaced after stat. A FIFO must not block open on POSIX.
+    const handle = await open(path, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NONBLOCK));
+    try {
+      const opened = await handle.stat();
+      if (!opened.isFile() || opened.size > maxBytes) throw new WalletError("backup_authentication_failed", invalid);
+      // Read at most the observed size plus one byte to detect growth without an unbounded read.
+      const bytes = Buffer.allocUnsafe(opened.size + 1);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+        if (bytesRead === 0) break;
+        offset += bytesRead;
+      }
+      if (offset !== opened.size) {
+        bytes.fill(0);
+        throw new WalletError("backup_authentication_failed", "Backup file size changed while reading");
+      }
+      return bytes.subarray(0, offset);
+    } finally { await handle.close(); }
+  } catch (error) {
     if (isMissing(error)) throw new WalletError("backup_authentication_failed", "Backup file not found");
     throw error;
   }
-  if (!found.isFile() || found.size > maxBytes) throw new WalletError("backup_authentication_failed", invalid);
-  // Non-blocking, so a path swapped for a FIFO after the check above cannot hang the open; the handle is checked again.
-  const handle = await open(path, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NONBLOCK));
-  try {
-    const opened = await handle.stat();
-    if (!opened.isFile() || opened.size > maxBytes) throw new WalletError("backup_authentication_failed", invalid);
-    return await handle.readFile();
-  } finally { await handle.close(); }
 }
 
 export async function readJson(path: string, permissionsChecked = false): Promise<unknown> {
