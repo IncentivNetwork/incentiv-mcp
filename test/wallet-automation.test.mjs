@@ -1746,6 +1746,22 @@ test("a status that could not be saved is not reported, whatever change it was",
   assert.equal((await f.service.operation(id)).status, "submission_unknown");
 });
 
+test("a retry whose search progress could not be saved returns the request without sending it again", async t => {
+  const { f, control } = await failingWrites(t), id = randomUUID(), relay = f.chain.relay;
+  f.chain.relay = async () => { throw new Error("Submission outcome unknown"); };
+  assert.equal((await f.service.send("transfer", args(id))).status, "submission_unknown");
+  f.chain.relay = relay;
+  f.chain.receipt = async record => { record.searchedBlock = "10"; };
+  control.failing = () => true;
+  assert.equal((await f.service.send("transfer", args(id))).status, "submission_unknown");
+  assert.equal(control.failures, 1);
+  assert.equal(f.submissions.length, 0);
+
+  control.failing = () => false;
+  assert.equal((await f.service.send("transfer", args(id))).status, "submitted");
+  assert.equal(f.submissions.length, 1);
+});
+
 test("a send that waits for confirmation still returns when the settlement's write fails", async t => {
   const { f, control } = await failingWrites(t), id = randomUUID(), transactionHash = `0x${"22".repeat(32)}`;
   const operation = f.service.operation.bind(f.service);
