@@ -59,6 +59,8 @@ const recordSchema = z.strictObject({
   sequence: z.number().int().nonnegative(), attempts: z.number().int().nonnegative(),
   manifestId: hash.optional(),
   operation: z.record(z.string(), z.string()).optional(), userOpHash: hash.optional(), nonce: uint.optional(),
+  /** Another of this wallet's requests was signed on this unsigned request's nonce, so a stale approval is never rebuilt. */
+  nonceTakenBy: z.string().uuid().optional(),
   deadline: z.number().int().positive().optional(),
   reservation: z.record(tokenId, uint), consumed: z.record(tokenId, uint).optional(), consumedAt: z.number().int().optional(),
   reasons: z.array(z.string()).optional(), reviewDailyLimitAssets: z.array(tokenId).optional(),
@@ -325,6 +327,12 @@ export class Journal {
       this.data.records.push(record);
     }
     record.status = status; record.updatedAt = Date.now(); record.sequence = ++this.data.sequence;
+    // Kept on the waiting request, since the signed one may later be archived without its nonce or settle untracked.
+    if (status === "signed" && record.intent.kind !== "x402_payment" && record.nonce !== undefined) {
+      for (const other of this.data.records) {
+        if (other !== record && other.status === "approval_required" && other.nonce === record.nonce) other.nonceTakenBy = record.requestId;
+      }
+    }
     await this.save();
   }
   async create(requestId: string, intent: Intent): Promise<OperationRecord> {

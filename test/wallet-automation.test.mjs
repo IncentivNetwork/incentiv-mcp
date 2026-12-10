@@ -987,6 +987,40 @@ test("an expired approval whose nonce another request used ends as expired, neve
   assert.equal(f.submissions.length, 1);
 });
 
+test("an approval whose nonce another request used is never rebuilt once that request leaves the live journal", async t => {
+  for (const stage of ["approved", "expired"]) await t.test(stage, async t => {
+    const f = await fixture(t), approved = randomUUID(), other = randomUUID(), state = f.chain.state;
+    const blockHash = `0x${"11".repeat(32)}`;
+    let nonce = 1n, settled = false;
+    f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+    f.chain.canonicalBlockHash = async () => blockHash;
+    f.chain.externalReceipt = async () => undefined;
+    f.chain.receipt = async record => settled && record.requestId === other
+      ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash } : undefined;
+    const approvedArgs = { ...args(approved), to: "0x0000000000000000000000000000000000000003" };
+    assert.equal((await f.service.send("transfer", approvedArgs)).status, "approval_required");
+    await f.service.approve(approved, password, digest((await f.service.review(approved)).records[0]));
+    assert.equal((await f.service.send("transfer", args(other))).status, "submitted");
+    nonce = 2n; settled = true;
+    assert.equal((await f.service.operation(other)).status, "confirmed");
+    const exact = (await f.service.review(approved)).records[0];
+    assert.equal(exact.nonceTakenBy, other);
+    // Compaction moves the settled request to an archive that keeps no nonce, so only the marker remains.
+    await f.store.session(async s => {
+      const journal = await Journal.open(s);
+      journal.data.records = journal.data.records.filter(r => r.requestId !== other);
+      if (stage === "expired") journal.data.records.find(r => r.requestId === approved).approval.expiresAt = 1;
+      await journal.save();
+    });
+    if (stage === "expired") assert.equal((await f.service.send("transfer", approvedArgs)).status, "expired");
+    else {
+      await assert.rejects(f.service.send("transfer", approvedArgs), { code: "validation_failed" });
+      assert.equal((await f.service.review(approved)).records[0].userOpHash, exact.userOpHash);
+    }
+    assert.equal(f.submissions.length, 1);
+  });
+});
+
 test("a block a reorg removed under any snapshot read keeps the exact approval", async t => {
   // -32001 is neither a transport failure nor a disagreement, yet like them it says nothing about the request.
   for (const read of ["first state", "final state", "signing state", "balances"]) {

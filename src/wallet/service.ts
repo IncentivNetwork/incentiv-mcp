@@ -451,6 +451,7 @@ export class WalletService {
     if (record.intent.kind === "swap") record.deadline = Math.min(Math.floor(Date.now() / 1000), state.timestamp) + SWAP_DEADLINE_SECONDS;
     const built = await this.chain.build(s.envelope, record.intent, state, record.deadline);
     record.operation = userOpToJson(built.op); record.userOpHash = built.userOpHash; record.nonce = built.op.nonce.toString();
+    delete record.nonceTakenBy;
   }
 
   private async simulateUnsignedReview(
@@ -524,6 +525,9 @@ export class WalletService {
       // wait for a holder says instead that it can never be sent under this ID, as its status does. The journal is read
       // at the refusal, since a balance read can reopen a settlement on that nonce in between.
       const takenBy = () => r && approvedNonceTaker(journal, r, digest(s.envelope.policy));
+      // Rebuilding a stale approval also needs no request of this wallet ever to have been signed on its nonce: the one
+      // that was may since be archived, or settled untracked, where takenBy no longer finds it.
+      const nonceUsedHere = () => !!r?.nonceTakenBy || !!takenBy();
       const waitFor = (holder: OperationRecord) => { const taken = takenBy(); return taken ? nonceTakenError(taken) : mainNoncePending(holder, "retry this request"); };
       // Read the chain only when a request is pending: a main-lane one may wait above the account nonce, which this request then fills.
       if (journal.data.records.some(o => ownsNonce(o.status))) {
@@ -559,7 +563,7 @@ export class WalletService {
         if (r.approval && r.approval.expiresAt <= Date.now()) {
           const state = await this.chain.state(s.envelope).catch((error: unknown) => { throw rpcOutage(error); });
           // Rebuilding is for a stale review only: once another request held or used its nonce, it ends as before.
-          if (matchesAccountState(r.operation, state) || takenBy()) {
+          if (matchesAccountState(r.operation, state) || nonceUsedHere()) {
             await journal.transition(r, "expired");
             return result(r);
           }
@@ -627,7 +631,7 @@ export class WalletService {
         }
         if (!r.approval) {
           await this.prepareUnsignedOperation(s, r, state);
-        } else if (!matchesAccountState(r.operation, state) && !takenBy()) {
+        } else if (!matchesAccountState(r.operation, state) && !nonceUsedHere()) {
           // A stale approval is rebuilt for a fresh review, unless another request held or used its nonce: that one can
           // never be sent under this request ID, as its status says.
           clearUnsignedReview(r);
