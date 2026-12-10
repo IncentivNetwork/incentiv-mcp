@@ -1059,11 +1059,17 @@ export class WalletService {
         const unrecorded = await this.reconcile(journal, true);
         const flights = journal.data.x402Flights ?? [];
         if (flights.some(active => active.requestId === requestId)) throw new WalletError("operation_pending", "This x402 request is already in progress; retry with the same request ID");
+        const unsaved = [...unrecorded].find(r => r.requestId === requestId);
+        if (unsaved) {
+          assertX402Binding(unsaved, request);
+          // Its settlement was found but could not be written, so it is shown as journaled: nothing is claimed or sent.
+          return { ...x402Result(unsaved), content_delivered: false, next_action: `This payment's settlement was found on chain but could not be recorded yet; nothing was sent. Retry this request ID. ${X402_UNKNOWN_ACTION(requestId)}` };
+        }
         if (flights.length >= 64) throw new WalletError("operation_pending", "Too many x402 purchases in progress; retry with the same request ID");
         flight.startedAt = Date.now();
         journal.data.x402Flights = [...flights, flight];
         claimed = true; journal.data.sequence++; await journal.save();
-        return this.payX402In(s, journal, unrecorded, requestId, req, request, maxAmount, gasToken, signal);
+        return this.payX402In(s, journal, requestId, req, request, maxAmount, gasToken, signal);
       });
       while ("dispatch" in phase || "prepareOffers" in phase) {
         if ("prepareOffers" in phase) {
@@ -1148,7 +1154,7 @@ export class WalletService {
     }
   }
 
-  private async payX402In(s: WalletSession, journal: Journal, unrecorded: Set<OperationRecord>, requestId: string, req: X402Request, request: Hex, maxAmount: bigint, gasToken: string, signal?: AbortSignal): Promise<object> {
+  private async payX402In(s: WalletSession, journal: Journal, requestId: string, req: X402Request, request: Hex, maxAmount: bigint, gasToken: string, signal?: AbortSignal): Promise<object> {
     const limits = await this.enabled(s);
     const archived = journal.data.archived?.find(a => a.requestId === requestId);
     if (archived) {
@@ -1163,16 +1169,7 @@ export class WalletService {
     }
     const existing = journal.data.records.find(r => r.requestId === requestId);
     if (existing) {
-      if (existing.intent.kind !== "x402_payment" || existing.intent.x402!.request !== request) {
-        // A changed argument must not lead the agent to a new request ID while the bound payment can still settle.
-        // A signed payment never left this computer and expires unpaid.
-        const pending = existing.intent.kind === "x402_payment" && ownsNonce(existing.status) && existing.status !== "signed";
-        throw new WalletError("idempotency_conflict", pending
-          ? `This request ID is bound to a different request, whose payment is ${existing.status} and may still settle. Check get_agent_operation before buying again under a new request ID. ${X402_UNKNOWN_ACTION(existing.requestId)}`
-          : "This request ID is permanently bound to a different request");
-      }
-      // Its settlement was found but could not be written, so it is shown as journaled and nothing is sent.
-      if (unrecorded.has(existing)) return { ...x402Result(existing), content_delivered: false, next_action: `This payment's settlement was found on chain but could not be recorded yet; nothing was sent. Retry this request ID. ${X402_UNKNOWN_ACTION(existing.requestId)}` };
+      assertX402Binding(existing, request);
       // Any send needs current wallet policy (checked in deliverX402): even after an uncertain attempt, the seller
       // may never have received the signature. A payment the seller may hold is resent unchanged.
       if (existing.status === "signed") return this.deliverX402(s, journal, existing, req, limits, signal);
@@ -2193,6 +2190,16 @@ function assertApprovalReview(record: OperationRecord, policyDigest: Hex) {
   if (lacksDailyLimitScope(record)) throw new WalletError("approval_required", "This review does not identify which assets exceeded their daily limit. Retry with the same request ID to review the current operation");
 }
 
+/** Refuses a retry that does not repeat the x402 request its ID is bound to. */
+function assertX402Binding(r: OperationRecord, request: Hex) {
+  if (r.intent.kind === "x402_payment" && r.intent.x402!.request === request) return;
+  // A changed argument must not lead the agent to a new request ID while the bound payment can still settle.
+  // A signed payment never left this computer and expires unpaid.
+  const pending = r.intent.kind === "x402_payment" && ownsNonce(r.status) && r.status !== "signed";
+  throw new WalletError("idempotency_conflict", pending
+    ? `This request ID is bound to a different request, whose payment is ${r.status} and may still settle. Check get_agent_operation before buying again under a new request ID. ${X402_UNKNOWN_ACTION(r.requestId)}`
+    : "This request ID is permanently bound to a different request");
+}
 /** Whether a paid request may be sent again: a GET, or a POST the caller marked with an Idempotency-Key for the seller. */
 const replayable = (req: X402Request) => req.method === "GET" || !!req.headers["idempotency-key"]?.trim();
 /** What a retry can do for a paid answer: a POST without an Idempotency-Key is never sent again, even once paid. */

@@ -1870,8 +1870,9 @@ test("a confirmation the chain drops reopens the payment, which is not sent agai
 
 test("a payment retry whose settlement write fails returns the payment as journaled and sends nothing", async t => {
   let failing = false, failures = 0;
+  // Every write fails, so recording the purchase as in progress would fail too.
   const f = await x402Fixture(t, { checkpoint: async point => {
-    if (failing && point === "journal_confirmed:temporary_flushed") { failures++; throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC", errno: -28, syscall: "write" }); }
+    if (failing && /^journal_[a-z_]+:temporary_flushed$/.test(point)) { failures++; throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC", errno: -28, syscall: "write" }); }
   } });
   const id = randomUUID(), purchase = { url: URL_, max_amount: "0.05", request_id: id };
   f.seen.fail = 1;
@@ -1883,6 +1884,7 @@ test("a payment retry whose settlement write fails returns the payment as journa
   assert.equal(unrecorded.status, "submission_unknown");
   assert.equal(unrecorded.content_delivered, false);
   assert.match(unrecorded.next_action, /could not be recorded/);
+  await assert.rejects(f.service.payX402({ ...purchase, max_amount: "0.06" }), { code: "idempotency_conflict" });
   assert.equal(f.seen.payments.length, 1);
   failing = false;
   assert.equal((await f.service.operation(id)).status, "confirmed");
