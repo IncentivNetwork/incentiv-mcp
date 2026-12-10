@@ -1033,7 +1033,9 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
     assert.ok(result.rpc_error.startsWith(message), message);
     assert.equal(result.transaction_hash, keccak256(raw), message);
     assert.equal(result.explorer, new Ctx(MAINNET).explorerTx(keccak256(raw)), message);
-    assert.doesNotMatch(result.next_step, /will not be mined/, message);
+    assert.doesNotMatch(result.next_step, /will not be mined|Change the nonce/, message);
+    // A nonce refusal fills the lower nonces and resends the same bytes, never re-signs at another nonce.
+    assert.match(result.next_step, /Never sign a replacement with a different nonce.*missing lower nonces, then send these same bytes again/, message);
     assert.match(result.next_step, /check the transaction hash first.*keep the same nonce/, message);
   }
   // Bytes that cannot be parsed have no hash to report.

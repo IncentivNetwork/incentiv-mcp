@@ -1556,7 +1556,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           transaction_hash: expected,
           explorer: expected ? explorerTx(expected) : undefined,
           rpc_error: rpcError,
-          next_step: "The node refused this attempt. If these signed bytes were sent before, that send may still be mined, so check the transaction hash first. Before sending a replacement, fix the cause and keep the same nonce, so that only one of them can be mined. Change the nonce only if it caused the refusal.",
+          next_step: "The node refused this attempt. If these signed bytes were sent before, that send may still be mined, so check the transaction hash first. Never sign a replacement with a different nonce, since an earlier send of these bytes could then be mined as well. If the nonce is too high, send the transactions for the missing lower nonces, then send these same bytes again. Otherwise fix the cause and keep the same nonce, so that only one of them can be mined.",
         }, ["rpc_error"])), isError: true };
       }
       if (!hash) {
