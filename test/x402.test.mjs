@@ -121,8 +121,8 @@ function prepare(_chain, o) {
   return { op, userOpHash: computeUserOpHash(op, entryPoint, MAINNET.identity.chainId), gasFee: o.gas === "native" ? 0n : GAS_FEE, calls };
 }
 
-async function x402Fixture(t, { policy = x402Policy, usdcLimits = {}, extensions } = {}) {
-  const f = await fixture(t);
+async function x402Fixture(t, { policy = x402Policy, usdcLimits = {}, checkpoint, extensions } = {}) {
+  const f = await fixture(t, { checkpoint });
   const tokens = { ...limits.tokens, [usdc]: { perTransaction: "1000000", daily: "2000000", exposure: "100000000", gasPayment: "100000", ...usdcLimits } };
   await f.store.session(async s => s.savePolicy({ ...s.envelope.policy, limits: limitsSchema.parse({ ...limits, tokens, targets: { [usdc]: ["0xa9059cbb"] }, ...(policy ? { x402: policy } : {}) }) }));
   f.chain.balances = async (_wallet, list) => Object.fromEntries(list.map(token => [token.toLowerCase(), token === "native" ? "1000000" : token.toLowerCase() === usdc ? "5000000" : "0"]));
@@ -1866,6 +1866,121 @@ test("a confirmation the chain drops reopens the payment, which is not sent agai
   assert.match(retry.next_action, /no longer shows this payment's settlement/);
   assert.equal(f.seen.payments.length, 1);
   assert.equal((await f.used())[usdc], "80000");
+});
+
+test("a payment retry whose settlement write fails returns the payment as journaled and sends nothing", async t => {
+  let failing = false, failures = 0;
+  // Every write fails, so recording the purchase as in progress would fail too.
+  const f = await x402Fixture(t, { checkpoint: async point => {
+    if (failing && /^journal_[a-z_]+:temporary_flushed$/.test(point)) { failures++; throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC", errno: -28, syscall: "write" }); }
+  } });
+  const id = randomUUID(), purchase = { url: URL_, max_amount: "0.05", request_id: id };
+  f.seen.fail = 1;
+  assert.equal((await f.service.payX402(purchase)).status, "submission_unknown");
+  await f.settle({ success: true, actualGasCost: 1n, transactionHash: `0x${"ab".repeat(32)}` });
+  failing = true;
+  const unrecorded = await f.service.payX402(purchase);
+  assert.equal(failures, 1);
+  assert.equal(unrecorded.status, "submission_unknown");
+  assert.equal(unrecorded.content_delivered, false);
+  assert.match(unrecorded.next_action, /could not be recorded/);
+  // A cancellation would be refused until the status is recorded.
+  assert.doesNotMatch(unrecorded.next_action, /--replace/);
+  await assert.rejects(f.service.payX402({ ...purchase, max_amount: "0.06" }), { code: "idempotency_conflict" });
+  assert.equal(f.seen.payments.length, 1);
+  failing = false;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+});
+
+test("one payment's failed settlement write and another request's failed write still return the payment", async t => {
+  let failing = false, failures = 0;
+  const f = await x402Fixture(t, { checkpoint: async point => {
+    if (failing && /^journal_[a-z_]+:temporary_flushed$/.test(point)) { failures++; throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC", errno: -28, syscall: "write" }); }
+  } });
+  const state = f.chain.state, id = randomUUID(), other = randomUUID(), transactionHash = `0x${"ab".repeat(32)}`;
+  f.chain.state = async (...a) => ({ ...(await state(...a)), deployed: true });
+  f.seen.fail = 1;
+  assert.equal((await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: id })).status, "submission_unknown");
+  assert.equal((await f.service.send("transfer", args(other))).status, "submitted");
+  // The payment settles; the transfer's search only moves on, which is saved too.
+  f.chain.receipt = async record => {
+    if (record.requestId === id) return { success: true, actualGasCost: 1n, transactionHash };
+    record.searchedBlock = String(Number(record.searchedBlock ?? "0") + 1);
+  };
+  failing = true;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+  assert.equal((await f.service.operation(other)).status, "submitted");
+  assert.ok(failures >= 4);
+  failing = false;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  assert.equal((await f.service.operation(other)).status, "submission_unknown");
+});
+
+test("an interrupted payment whose new status cannot be saved is not offered a second purchase", async t => {
+  let failing = false;
+  const f = await x402Fixture(t, { checkpoint: async point => {
+    if (failing && point === "journal_submission_unknown:temporary_flushed") throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC", errno: -28, syscall: "write" });
+  } });
+  const id = randomUUID(), purchase = { url: URL_, max_amount: "0.05", request_id: id };
+  f.seen.fail = 1;
+  await f.service.payX402(purchase);
+  // The process stopped while the seller held the payment.
+  await f.store.session(async s => { const journal = await Journal.open(s); journal.data.records[0].status = "submitting"; journal.data.sequence++; await journal.save(); });
+  failing = true;
+  const retried = await f.service.payX402(purchase);
+  assert.equal(retried.status, "submitting");
+  assert.match(retried.next_action, /could not be recorded/);
+  assert.doesNotMatch(retried.next_action, /new request ID/);
+  assert.equal(f.seen.payments.length, 1);
+  failing = false;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+});
+
+/** A write fails before it replaces the journal while `failing(status)` holds for the journal's last record. */
+const failingCheckpoint = control => async point => {
+  const status = /^journal_([a-z_]+):temporary_flushed$/.exec(point)?.[1];
+  if (status && control.failing(status)) { control.failures++; throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC", errno: -28, syscall: "write" }); }
+};
+
+test("a signed payment whose spent-lane status cannot be written stays signed until it can", async t => {
+  const control = { failing: () => false, failures: 0 };
+  const f = await x402Fixture(t, { checkpoint: failingCheckpoint(control) }), id = randomUUID(), http = f.service.http;
+  const { NOT_SENT } = await import("../src/x402/http.ts");
+  f.service.http = async req => {
+    if (!req.headers?.["payment-signature"]) return http(req);
+    throw Object.defineProperty(new Error("connect failed"), NOT_SENT, { value: true });
+  };
+  await assert.rejects(f.service.payX402({ url: URL_, max_amount: "0.05", request_id: id }), { code: "x402_request_failed" });
+  await f.settle(undefined); // The lane is used, and no receipt is found yet.
+  control.failing = status => status === "submission_unknown";
+  assert.equal((await f.service.operation(id)).status, "signed");
+  assert.equal(control.failures, 1);
+  control.failing = () => false;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+});
+
+test("a failed write marking a settlement final is retried later and fails no call", async t => {
+  const control = { failing: () => false, failures: 0 };
+  const f = await x402Fixture(t, { checkpoint: failingCheckpoint(control) }), id = randomUUID(), state = f.chain.state;
+  let head = 100n;
+  f.chain.state = async (...args) => ({ ...(await state(...args)), deployed: true, block: head });
+  await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: id });
+  await f.settle({ success: true, actualGasCost: 1n, transactionHash: `0x${"ab".repeat(32)}`, blockNumber: 98n });
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  // An expired price-check binding gives x402 compaction something to write after the failed mark.
+  const probe = { requestId: randomUUID(), request: digest(id), outcome: "payment_required", at: Date.now() - 2 * 86_400_000 };
+  await f.store.session(async s => { const journal = await Journal.open(s); journal.data.probes = [probe]; await journal.save(); });
+  const probes = () => f.store.session(async s => (await Journal.open(s)).data.probes);
+  head = 226n;
+  control.failing = () => true;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  assert.equal(control.failures, 1);
+  assert.equal((await f.records())[0].settlementFinal, undefined);
+  assert.deepEqual(await probes(), [probe]);
+  control.failing = () => false;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  assert.equal((await f.records())[0].settlementFinal, true);
+  assert.deepEqual(await probes(), []);
 });
 
 test("ordinary reconciliation restores a rolled-back payment's reservation before any new spend", async t => {

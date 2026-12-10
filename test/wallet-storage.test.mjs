@@ -191,6 +191,16 @@ test("symlinks/junctions, hard links and permissive POSIX files are rejected", a
   }
 });
 
+test("a replacement whose temporary copy cannot be written keeps the file and leaves no copy", async t => {
+  const f = await fixture(t), path = join(f.root, "journal.json");
+  await privateDirectory(f.root);
+  await writeNew(path, "saved");
+  // Content Node cannot write fails the copy after its file exists, as a full disk does.
+  await assert.rejects(replacePrivate(path, 42), { code: "ERR_INVALID_ARG_TYPE" });
+  assert.equal(await readFile(path, "utf8"), "saved");
+  assert.deepEqual(await readdir(f.root), ["journal.json"]);
+});
+
 test("a stale timestamp does not authorize stealing a live process's creation lock", async (t) => {
   const f = await fixture(t);
   await privateDirectory(f.root);

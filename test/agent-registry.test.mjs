@@ -911,7 +911,7 @@ test("registry reverts expose actionable error and fresh-consent guidance throug
 // terminal, reconcile did not yet cancel unlinks awaiting approval, and submission did not yet refuse them.
 async function legacyUnlink(f, id, { approve = true } = {}) {
   const { reconcile, refuseUnlink } = f.service;
-  f.service.reconcile = async () => {};
+  f.service.reconcile = async () => new Set();
   f.service.refuseUnlink = () => {};
   try {
     assert.equal((await f.service.send("unlink_agent", { request_id: id, parent })).status, "approval_required");
