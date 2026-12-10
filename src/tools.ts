@@ -1425,9 +1425,34 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const signed = signedTransactionDetails(args.signed_transaction);
       const expected = signed?.hash;
       const explorerTx = (hash: Hex) => remote ? remote.explorerTx(hash) : ctx.explorerTx(hash);
+      // A transaction with a chain ID can be mined only on that chain, and a node of another chain may still answer with
+      // its hash, so bytes signed for another chain are never sent. An earlier send of them may have been mined where they
+      // were signed, so the reply names that chain, and links it only when exactly one configured network has its ID.
+      const selectedChainId = remote ? remote.chainId : cfg.identity.chainId;
+      if (signed?.chainId !== undefined && signed.chainId !== selectedChainId) {
+        const signedOn = signed.chainId;
+        const matches: [string, (hash: Hex) => string][] = [
+          ...(signedOn === cfg.identity.chainId ? [["incentiv", (hash: Hex) => ctx.explorerTx(hash)] as [string, (hash: Hex) => string]] : []),
+          ...Object.entries(REMOTE_CHAINS).filter(([, chain]) => chain.chainId === signedOn).map(([name, chain]): [string, (hash: Hex) => string] => [name, chain.explorerTx]),
+        ];
+        const only = matches.length === 1 ? matches[0] : undefined;
+        const where = `chain ${signedOn}`;
+        return { ...ok({
+          status: "Wrong chain: nothing was sent",
+          signed_chain_id: signedOn,
+          selected_chain: `${remote ? remote.name : cfg.identity.name} (chain ${selectedChainId})`,
+          transaction_hash: signed.hash,
+          explorer: only?.[1](signed.hash),
+          next_step: `These bytes were signed for ${where}, so this server did not send them to the selected chain. If they were sent before, check the transaction hash on ${where} first. ` + (only
+            ? `To send them, call broadcast_transaction with chain "${only[0]}".`
+            : matches.length
+              ? `More than one configured network has ${where}, so this server cannot tell which one to use; send them with a client for that chain.`
+              : `No configured network has ${where}; send them with a client for that chain.`),
+        }), isError: true };
+      }
       let attempted = false;
       let rpcError: string | undefined;
-      /** Set when the node explicitly refused the transaction, so it never reaches the chain. */
+      /** Set when the node explicitly refused this attempt. An earlier send of the same bytes may still be mined. */
       let rejected = false;
       let hash: Hex | undefined;
       /** A mined receipt of this transaction, or of the replacement viem saw. */
@@ -1550,11 +1575,16 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         return Promise.race([waitForReplacement(), pollReceipts()]);
       }, BROADCAST_TIMEOUT_MS, requestSignal);
       if (rejected) {
-        // The outcome is a local classification, so it stays visible when screening withholds the node's text.
+        // The outcome and the hash are local, so they stay visible when screening withholds the node's text.
         return { ...ok(screening.fields({
           status: "Broadcast rejected",
+          transaction_hash: expected,
+          explorer: expected ? explorerTx(expected) : undefined,
           rpc_error: rpcError,
-          next_step: "The node refused this signed transaction, so it will not be mined. Fix the cause, then sign and send a new transaction.",
+          next_step: expected
+            ? "The node refused this attempt. If these signed bytes were sent before, that send may still be mined, so check the transaction hash first. Never sign a replacement with a different nonce, since an earlier send of these bytes could then be mined as well. If the nonce is too high, send the transactions for the missing lower nonces, then send these same bytes again. Otherwise fix the cause and keep the same nonce, so that only one of them can be mined."
+            // Without a parsed signature there is no hash to check, and the bytes may not be what the signer produced.
+            : "The node refused these bytes, and they could not be decoded as a signed transaction, so there is no transaction hash to check. Before sending again, confirm the signed transaction with whoever signed it.",
         }, ["rpc_error"])), isError: true };
       }
       if (!hash) {

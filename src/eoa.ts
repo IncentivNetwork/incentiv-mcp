@@ -125,7 +125,8 @@ export function signedTransactionDetails(raw: string) {
     }
     const tx = parseTransaction(envelope);
     if (!tx.r || !tx.s) return;
-    return { envelope, hash: keccak256(envelope), nonce: tx.nonce };
+    // Absent for a legacy transaction signed without EIP-155 replay protection, which any chain can include.
+    return { envelope, hash: keccak256(envelope), nonce: tx.nonce, chainId: tx.chainId };
   } catch {
     return undefined;
   }

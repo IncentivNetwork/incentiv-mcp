@@ -963,7 +963,7 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
     maxFeePerGas: 10n, maxPriorityFeePerGas: 1n,
   }, signature);
   const blobTx = {
-    type: "eip4844", chainId: 1, nonce: 0, gas: 21_000n, to: recipient, maxFeePerGas: 10n,
+    type: "eip4844", chainId: MAINNET.identity.chainId, nonce: 0, gas: 21_000n, to: recipient, maxFeePerGas: 10n,
     maxPriorityFeePerGas: 1n, maxFeePerBlobGas: 10n, blobVersionedHashes: [`0x01${"00".repeat(31)}`],
   };
   const wrapper = serializeTransaction({
@@ -1020,7 +1020,7 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
     assert.equal(result.rpc_error, rpcError);
     assert.equal(result.explorer, new Ctx(MAINNET).explorerTx(expected));
   }
-  // The node turned these down with a generic -32000, so the transaction never reaches the chain.
+  // The node refused these attempts with a generic -32000, which says nothing about an earlier send of the same bytes.
   for (const message of ["insufficient funds for gas * price + value", "replacement transaction underpriced", "transaction underpriced", "nonce too high",
     "max fee per gas less than block base fee", "exceeds block gas limit", "only replay-protected (EIP-155) transactions allowed over RPC",
     "transaction type not supported", "max priority fee per gas higher than max fee per gas",
@@ -1031,13 +1031,100 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
     const result = JSON.parse(rejected.content[0].text);
     assert.equal(result.status, "Broadcast rejected", message);
     assert.ok(result.rpc_error.startsWith(message), message);
-    assert.equal(result.transaction_hash, undefined, message);
+    assert.equal(result.transaction_hash, keccak256(raw), message);
+    assert.equal(result.explorer, new Ctx(MAINNET).explorerTx(keccak256(raw)), message);
+    assert.doesNotMatch(result.next_step, /will not be mined|Change the nonce/, message);
+    // A nonce refusal fills the lower nonces and resends the same bytes, never re-signs at another nonce.
+    assert.match(result.next_step, /Never sign a replacement with a different nonce.*missing lower nonces, then send these same bytes again/, message);
+    assert.match(result.next_step, /check the transaction hash first.*keep the same nonce/, message);
   }
+  // Bytes that cannot be parsed have no hash to report.
+  answer = replyFor({ error: { code: -32000, message: "transaction type not supported" } });
+  const unparsed = await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: "0x01" } });
+  assert.equal(unparsed.isError, true);
+  const unparsedResult = JSON.parse(unparsed.content[0].text);
+  assert.equal(unparsedResult.status, "Broadcast rejected");
+  assert.ok(!("transaction_hash" in unparsedResult) && !("explorer" in unparsedResult));
+  // With no hash to check, the caller confirms the bytes with the signer instead.
+  assert.doesNotMatch(unparsedResult.next_step, /check the transaction hash|keep the same nonce/);
+  assert.match(unparsedResult.next_step, /no transaction hash to check.*confirm the signed transaction with whoever signed it/);
   // A node that already holds this exact transaction leaves its local hash to follow.
   answer = replyFor({ error: { code: -32602, message: "already known" } });
   const known = data(await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw, wait: false } }));
   assert.match(known.status, /submitted/);
   assert.equal(known.transaction_hash, keccak256(raw));
+});
+
+test("broadcast_transaction keeps the hash when the bytes of an unacknowledged send are refused", async t => {
+  const client = await connect(t, new Ctx(MAINNET));
+  const raw = serializeTransaction({
+    type: "eip1559", chainId: MAINNET.identity.chainId, nonce: 0, gas: 21_000n, to: recipient,
+    maxFeePerGas: 10n, maxPriorityFeePerGas: 1n,
+  }, { r: hash("11"), s: hash("22"), yParity: 0 });
+  const sent = [];
+  t.mock.method(globalThis, "fetch", async (_url, { body }) => {
+    const { method, params, id } = JSON.parse(body);
+    assert.equal(method, "eth_sendRawTransaction");
+    sent.push(params[0]);
+    // One node takes the bytes but its reply is lost. Another node behind the same URL then refuses them.
+    return sent.length === 1 ? new Response("Unavailable", { status: 503 })
+      : Response.json({ jsonrpc: "2.0", id, error: { code: -32000, message: "txpool is full" } });
+  });
+  const send = async () => {
+    const response = await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw } });
+    assert.equal(response.isError, true);
+    const result = JSON.parse(response.content[0].text);
+    assert.equal(result.transaction_hash, keccak256(raw));
+    assert.equal(result.explorer, new Ctx(MAINNET).explorerTx(keccak256(raw)));
+    return result;
+  };
+
+  assert.match((await send()).status, /submission unknown/);
+  const refused = await send();
+  assert.equal(refused.status, "Broadcast rejected");
+  assert.equal(refused.rpc_error, "txpool is full");
+  assert.doesNotMatch(refused.next_step, /will not be mined/);
+  assert.match(refused.next_step, /check the transaction hash first.*keep the same nonce/);
+  assert.deepEqual(sent, [raw, raw]);
+});
+
+test("broadcast_transaction never sends bytes signed for another chain, and names where to check them", async t => {
+  // A node of the selected chain may still answer with the expected hash, so nothing is sent at all.
+  t.mock.method(globalThis, "fetch", async () => assert.fail("nothing may be sent"));
+  const base = MAINNET.manifest.bridge.remoteChains.base;
+  const baseExplorer = h => `${MAINNET.endpoints.remoteChains.base.explorerUrl.replace(/\/$/, "")}/tx/${h}`;
+  const sign = chainId => serializeTransaction({
+    type: "eip1559", chainId, nonce: 0, gas: 21_000n, to: recipient, maxFeePerGas: 10n, maxPriorityFeePerGas: 1n,
+  }, { r: hash("11"), s: hash("22"), yParity: 0 });
+  const call = async (client, signed, chain) => {
+    const response = await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: signed, ...(chain ? { chain } : {}) } });
+    assert.equal(response.isError, true);
+    const result = JSON.parse(response.content[0].text);
+    assert.equal(result.status, "Wrong chain: nothing was sent");
+    assert.equal(result.transaction_hash, keccak256(signed));
+    assert.match(result.next_step, /check the transaction hash on chain \d+ first/);
+    return result;
+  };
+  const client = await connect(t, new Ctx(MAINNET));
+  const forBase = await call(client, sign(base.chainId));
+  assert.equal(forBase.signed_chain_id, base.chainId);
+  assert.equal(forBase.explorer, baseExplorer(keccak256(sign(base.chainId))));
+  assert.match(forBase.next_step, /chain "base"/);
+  const forIncentiv = await call(client, sign(MAINNET.identity.chainId), "base");
+  assert.equal(forIncentiv.explorer, new Ctx(MAINNET).explorerTx(keccak256(sign(MAINNET.identity.chainId))));
+  assert.match(forIncentiv.next_step, /chain "incentiv"/);
+  // No configured network has the chain, so there is no link and no chain to name.
+  const unknown = await call(client, sign(999_999));
+  assert.ok(!("explorer" in unknown));
+  assert.match(unknown.next_step, /No configured network has chain 999999/);
+
+  // Two networks share the chain ID, so neither the link nor the chain to use follows the manifest's order.
+  const shared = structuredClone(MAINNET);
+  shared.manifest.bridge.remoteChains = { mirror: { ...base, name: "Mirror" }, ...shared.manifest.bridge.remoteChains };
+  shared.endpoints.remoteChains = { mirror: { ...shared.endpoints.remoteChains.base, explorerUrl: "https://mirror.example" }, ...shared.endpoints.remoteChains };
+  const ambiguous = await call(await connect(t, new Ctx(shared)), sign(base.chainId));
+  assert.ok(!("explorer" in ambiguous));
+  assert.match(ambiguous.next_step, /More than one configured network has chain \d+/);
 });
 
 test("broadcast_transaction refuses malformed signed bytes without sending them", async t => {
@@ -1087,9 +1174,11 @@ test("broadcast_transaction keeps a node refusal visible when screening withhold
   assert.equal(response.isError, true);
   const result = JSON.parse(response.content[0].text);
   assert.equal(result.status, "Broadcast rejected");
-  assert.match(result.next_step, /will not be mined/);
+  assert.match(result.next_step, /check the transaction hash first.*keep the same nonce/);
   assert.equal(result.rpc_error, "[withheld: Wormhole unchecked]");
   assert.deepEqual(result.wormhole.withheld, ["rpc_error"]);
+  assert.equal(result.transaction_hash, keccak256(raw));
+  assert.equal(result.explorer, new Ctx(MAINNET).explorerTx(keccak256(raw)));
 });
 
 test("broadcast_transaction keeps waiting for the receipt after a failed read", { timeout: 10_000 }, async t => {

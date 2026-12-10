@@ -17,12 +17,13 @@ import { rpcOutage } from "./outage.js";
 
 /**
  * How a failed wallet session is reported. An RPC outage reached from any wallet call says nothing about storage,
- * so it is rpc_unavailable; an error of any other kind may mean damaged storage, whose evidence is preserved.
+ * so it is rpc_unavailable; an error of any other kind may mean damaged storage, whose evidence is preserved. It is
+ * kept as the cause, so a caller that already sent something can tell a failed system call from damaged storage.
  */
 function sessionFailure(error: unknown, message: string): never {
   const outage = rpcOutage(error);
   if (outage !== error || error instanceof WalletError || error instanceof NetworkError) throw outage;
-  throw new WalletError("wallet_recovery_required", message);
+  throw new WalletError("wallet_recovery_required", message, { cause: error });
 }
 
 export interface WalletSession {

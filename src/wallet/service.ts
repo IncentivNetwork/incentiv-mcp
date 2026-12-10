@@ -17,11 +17,11 @@ import { localWalletStore, type WalletSession, type WalletStore } from "./store.
 import { archivedSchema, Journal, digest, holdsMainNonce, intentSchema, ownsNonce, pendingReservation, signedReplacements, terminal, unsignedReviewLapsed, type ArchivedMainOperation, type Intent, type OperationRecord } from "./journal.js";
 import { addSpend, assessPolicy, authorize, limitsSchema, newAdministration, policyViolations, registryParentAllowed, x402QuoteViolations, x402Violations, type Limits, type PolicyAssessment, type Spend } from "./policy.js";
 import { MIN_SWAP_REMAINING_SECONDS, REORG_MARGIN_BLOCKS, SWAP_DEADLINE_SECONDS, WalletChain, isTransportFailure, type ChainState } from "./chain.js";
-import { hostIdentity } from "./files.js";
+import { hostIdentity, isCommittedWriteError } from "./files.js";
 import type { JournalData, Probe } from "./journal.js";
 import { validateOperation } from "./validate.js";
 import { httpsTransport, sentNothing, X402RequestCancelled, type HttpRequest, type HttpResponse, type HttpTransport } from "../x402/http.js";
-import { incentivX402, parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, PAYMENT_SIGNATURE_TEMPLATE, sizeRequirements, settlement, x402Config, X402_NETWORK, X402_SCHEME, type PaymentRequirements, type SettleResponse } from "../x402/protocol.js";
+import { incentivX402, listingExtensions, listingToSend, parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, PAYMENT_SIGNATURE_TEMPLATE, sizeRequirements, settlement, x402Config, X402_NETWORK, X402_SCHEME, type PaymentExtensions, type PaymentRequirements, type SettleResponse } from "../x402/protocol.js";
 import { MAX_RESPONSE_BYTES, recordedUrl, responseContent, unpaidContent, usdcAmount, USDC_DECIMALS, x402Request, type X402Request } from "../x402/request.js";
 
 // Source-controlled signing gate. When false, the wallet builds and reviews operations but never signs them.
@@ -244,13 +244,21 @@ export class WalletService {
       const balances = await (spend ? this.chain.balances(wallet, spend.tokens, block) : Promise.resolve({}))
         .catch(snapshotFault)
         .finally(() => read(this.chain.assertCanonicalSnapshot(snapshot)));
-      let finalized = false;
-      for (const { r, reopen, final } of checks) {
-        if (reopen) await this.reopenSettlement(journal, r);
-        // A reorg may have occurred while the wallet was idle. The settlement was verified above before its checks retire.
-        else if (final) { r.settlementFinal = true; r.sequence = ++journal.data.sequence; finalized = true; }
+      for (const { r, reopen } of checks) if (reopen) await this.reopenSettlement(journal, r);
+      // A reorg may have occurred while the wallet was idle. The settlement was verified above before its checks retire.
+      const finalized = checks.filter(({ reopen, final }) => !reopen && final).map(({ r }) => ({ r, sequence: r.sequence }));
+      if (finalized.length) {
+        const sequence = journal.data.sequence;
+        for (const { r } of finalized) { r.settlementFinal = true; r.sequence = ++journal.data.sequence; }
+        await journal.save().catch((error: unknown) => {
+          if (isCommittedWriteError(error) || !systemError(error)) throw error;
+          // The mark only retires rechecks, so a failed write is undone and a later call marks these settlements again.
+          for (const { r, sequence } of finalized) { delete r.settlementFinal; r.sequence = sequence; }
+          journal.data.sequence = sequence;
+          // Optional maintenance waits too, so the same disk error cannot fail this call through another write.
+          maintenanceDeferred.add(journal);
+        });
       }
-      if (finalized) await journal.save();
       return balances;
     } catch (error) {
       if (error !== outage) throw error;
@@ -279,7 +287,9 @@ export class WalletService {
     await journal.transition(r, status);
   }
 
-  private async reconcile(journal: Journal, forSpending = false, requestedOperation?: string): Promise<void> {
+  /** Returns the requests whose new status could not be written, which the caller must not act on. */
+  private async reconcile(journal: Journal, forSpending = false, requestedOperation?: string): Promise<Set<OperationRecord>> {
+    const unrecorded = new Set<OperationRecord>();
     await this.reconcileSettlements(journal, forSpending);
     // Connections are permanent: an unlink an earlier build left awaiting approval can never be approved, so it is cancelled.
     for (const r of journal.data.records) if (r.intent.kind === "unlink_agent" && (r.status === "preparing" || r.status === "approval_required")) {
@@ -307,7 +317,30 @@ export class WalletService {
       // skip that lookup, and a missing receipt leaves the live delivery in submitting.
       if (delivering && (requestedOperation === undefined ||
         (requestedOperation !== r.requestId && requestedOperation !== r.userOpHash))) continue;
-      if (r.status === "signed" && r.intent.kind === "x402_payment") await this.reconcileSignedX402(journal, r, state);
+      // A status is reported only once the journal holds it. If its write fails, the record returns to the copy last
+      // written, which also drops search progress past a settlement, and the next reconciliation writes it again.
+      let journaled = structuredClone(r);
+      // A save that fails other than as a system error is a defect, not a failed lookup, so it ends the call.
+      let writeFailed = false;
+      const write = async (change: () => Promise<unknown>): Promise<boolean> => {
+        const sequence = journal.data.sequence;
+        try { await change(); } catch (error) {
+          // A write that failed once the replaced journal was flushed left it holding the change.
+          if (!isCommittedWriteError(error)) {
+            restoreRecord(r, journaled);
+            journal.data.sequence = sequence;
+            // Only a system error (errno) is absorbed, so a full disk stops neither this call nor the other requests.
+            if (!systemError(error)) { writeFailed = true; throw error; }
+            unrecorded.add(r);
+            return false;
+          }
+          if (error instanceof WalletError) throw error;
+        }
+        journaled = structuredClone(r);
+        return true;
+      };
+      const submissionUnknown = () => journal.transition(r, "submission_unknown");
+      if (r.status === "signed" && r.intent.kind === "x402_payment" && !await write(() => this.reconcileSignedX402(journal, r, state))) continue;
       if (!ownsNonce(r.status)) continue;
       if (r.status === "signed") {
         if (r.intent.kind === "x402_payment") continue;
@@ -316,9 +349,9 @@ export class WalletService {
           return undefined;
         });
         if (!current || current.nonce <= BigInt(r.nonce!)) continue;
-        await journal.transition(r, "submission_unknown");
+        if (!await write(submissionUnknown)) continue;
       }
-      if (r.status === "submitting" && !delivering) await journal.transition(r, "submission_unknown");
+      if (r.status === "submitting" && !delivering && !await write(submissionUnknown)) continue;
       try {
         const searched = searchProgress(r);
         // Search each signed candidate independently. Report lookup failures only if none yields a receipt.
@@ -329,9 +362,8 @@ export class WalletService {
           return undefined;
         });
         const receipt = await findReceipt(r);
-        // Search progress is kept, so a payment settled long ago is reached over several reconciliations.
-        if (!receipt && searchProgress(r) !== searched) { r.sequence = ++journal.data.sequence; await journal.save(); }
-        let superseded = false;
+        let progressChanged = searchProgress(r) !== searched;
+        let settled = false;
         // Each signed replacement is looked up, including a token-paid one a native replacement was reviewed over.
         for (const candidate of receipt ? [] : signedReplacements(r)) {
           // A replacement has its own search start and progress: the payment's say nothing about it.
@@ -341,71 +373,82 @@ export class WalletService {
             for (const key of ["searchedBlock", "discoveredBlock", "retryLogs"] as const) {
               if (lookup[key] === undefined) delete candidate[key]; else Object.assign(candidate, { [key]: lookup[key] });
             }
-            r.sequence = ++journal.data.sequence; await journal.save();
+            progressChanged = true;
           }
           if (!replaced) continue;
-          const gasToken = candidate.gasToken ?? "native";
-          const blockHash = replaced.blockHash?.toLowerCase() as Hex | undefined;
-          r.consumed = gasToken === "native" ? { native: replaced.actualGasCost.toString() } : { [gasToken]: candidate.gasCharge! };
-          r.consumedAt = sameSettlement(r, blockHash) ? r.consumedAt : Date.now(); r.transactionHash = replaced.transactionHash;
-          if (replaced.blockNumber !== undefined) r.settledBlock = replaced.blockNumber.toString();
-          if (blockHash) r.settledBlockHash = blockHash; else delete r.settledBlockHash;
-          // A mined replacement consumes the nonce even if its execution reverted.
-          r.settledReplacementHash = candidate.userOpHash;
-          await journal.transition(r, "superseded"); superseded = true; break;
+          await write(async () => {
+            const gasToken = candidate.gasToken ?? "native";
+            const blockHash = replaced.blockHash?.toLowerCase() as Hex | undefined;
+            r.consumed = gasToken === "native" ? { native: replaced.actualGasCost.toString() } : { [gasToken]: candidate.gasCharge! };
+            r.consumedAt = sameSettlement(r, blockHash) ? r.consumedAt : Date.now(); r.transactionHash = replaced.transactionHash;
+            if (replaced.blockNumber !== undefined) r.settledBlock = replaced.blockNumber.toString();
+            if (blockHash) r.settledBlockHash = blockHash; else delete r.settledBlockHash;
+            // A mined replacement consumes the nonce even if its execution reverted.
+            r.settledReplacementHash = candidate.userOpHash;
+            await journal.transition(r, "superseded");
+          });
+          settled = true; break;
         }
-        if (superseded) continue;
-        if (!receipt && r.intent.kind !== "x402_payment" && await this.reconcileExternalNonce(journal, r, state)) continue;
+        if (settled) continue;
+        if (!receipt && r.intent.kind !== "x402_payment" && await this.reconcileExternalNonce(journal, r, state, write)) continue;
+        // Save progress only after checking all candidates. If one settles, its write also keeps the progress.
+        if (!receipt && (progressChanged || digest(r.externalSearch ?? {}) !== digest(journaled.externalSearch ?? {}))) {
+          if (!await write(async () => { r.sequence = ++journal.data.sequence; await journal.save(); })) continue;
+        }
         if (lookupFailure) throw lookupFailure.error;
         // For an x402 payment, submitted means the seller reported its settlement; keep that until the receipt shows.
         const settledBySeller = r.intent.kind === "x402_payment" && r.status === "submitted";
-        if (!receipt) { if (r.status === "submitted" && !settledBySeller) await journal.transition(r, "submission_unknown"); continue; }
-        const spend: Spend = {};
-        if (receipt.success) addSpend(spend, r.intent.token, BigInt(r.intent.amount));
-        // Token-paymaster refunds are not inferred from an untrusted relay. Retain the
-        // full authorized token payment conservatively, including reverted operations.
-        const input = r.intent.token === r.intent.gasToken ? BigInt(r.intent.amount) : 0n;
-        // If the original wins, release the unused replacements' gas reservations.
-        const replacementGas = signedReplacements(r).filter(x => (x.gasToken ?? "native") === r.intent.gasToken)
-          .reduce((sum, x) => sum + BigInt(x.gasCharge ?? x.maxGasCost), 0n);
-        const gas = r.intent.gasToken === "native" ? receipt.actualGasCost : BigInt(r.reservation[r.intent.gasToken] ?? "0") - input - replacementGas;
-        if (gas < 0n) throw new WalletError("wallet_recovery_required", "Invalid persisted gas reservation");
-        addSpend(spend, r.intent.gasToken, gas);
-        if (receipt.registryError) r.lastError = receipt.registryError;
-        else if (r.lastError === "main_settlement_rolled_back") delete r.lastError;
-        const blockHash = receipt.blockHash?.toLowerCase() as Hex | undefined;
-        r.consumed = spend; r.consumedAt = sameSettlement(r, blockHash) ? r.consumedAt : Date.now(); r.transactionHash = receipt.transactionHash;
-        if (receipt.blockNumber !== undefined) r.settledBlock = receipt.blockNumber.toString();
-        if (blockHash) r.settledBlockHash = blockHash; else delete r.settledBlockHash;
-        await journal.transition(r, receipt.success ? "confirmed" : "reverted");
+        if (!receipt) { if (r.status === "submitted" && !settledBySeller) await write(submissionUnknown); continue; }
+        await write(async () => {
+          const spend: Spend = {};
+          if (receipt.success) addSpend(spend, r.intent.token, BigInt(r.intent.amount));
+          // Token-paymaster refunds are not inferred from an untrusted relay. Retain the
+          // full authorized token payment conservatively, including reverted operations.
+          const input = r.intent.token === r.intent.gasToken ? BigInt(r.intent.amount) : 0n;
+          // If the original wins, release the unused replacements' gas reservations.
+          const replacementGas = signedReplacements(r).filter(x => (x.gasToken ?? "native") === r.intent.gasToken)
+            .reduce((sum, x) => sum + BigInt(x.gasCharge ?? x.maxGasCost), 0n);
+          const gas = r.intent.gasToken === "native" ? receipt.actualGasCost : BigInt(r.reservation[r.intent.gasToken] ?? "0") - input - replacementGas;
+          if (gas < 0n) throw new WalletError("wallet_recovery_required", "Invalid persisted gas reservation");
+          addSpend(spend, r.intent.gasToken, gas);
+          if (receipt.registryError) r.lastError = receipt.registryError;
+          else if (r.lastError === "main_settlement_rolled_back") delete r.lastError;
+          const blockHash = receipt.blockHash?.toLowerCase() as Hex | undefined;
+          r.consumed = spend; r.consumedAt = sameSettlement(r, blockHash) ? r.consumedAt : Date.now(); r.transactionHash = receipt.transactionHash;
+          if (receipt.blockNumber !== undefined) r.settledBlock = receipt.blockNumber.toString();
+          if (blockHash) r.settledBlockHash = blockHash; else delete r.settledBlockHash;
+          await journal.transition(r, receipt.success ? "confirmed" : "reverted");
+        });
       } catch (error) {
-        if (error instanceof WalletError && !(error instanceof RpcDisagreementError)) throw error;
-        if (r.status === "submitted" && r.intent.kind !== "x402_payment") await journal.transition(r, "submission_unknown");
+        if (writeFailed || (error instanceof WalletError && !(error instanceof RpcDisagreementError))) throw error;
+        if (r.status === "submitted" && r.intent.kind !== "x402_payment") await write(submissionUnknown);
       }
     }
-    await compactX402(journal);
+    // When a status could not be written, defer optional maintenance so another write failure cannot hide
+    // the journaled result. A later reconciliation can write the status and compact the journal.
+    if (!unrecorded.size && !maintenanceDeferred.has(journal)) await compactX402(journal);
+    return unrecorded;
   }
   /** Only a canonical event for this account and full nonce can settle a request using a different hash. */
-  private async reconcileExternalNonce(journal: Journal, r: OperationRecord, state: () => Promise<ChainState>): Promise<boolean> {
+  private async reconcileExternalNonce(journal: Journal, r: OperationRecord, state: () => Promise<ChainState>, write: (change: () => Promise<void>) => Promise<boolean>): Promise<boolean> {
     const current = await state().catch(() => undefined);
     if (!current || current.nonce <= BigInt(r.nonce!)) return false;
-    const progress = digest(r.externalSearch ?? {});
     const receipt = await this.chain.externalReceipt(r).catch(() => undefined);
-    if (!receipt?.externalUserOpHash || receipt.blockNumber === undefined || !receipt.blockHash) {
-      if (digest(r.externalSearch ?? {}) !== progress) { r.sequence = ++journal.data.sequence; await journal.save(); }
-      return false;
-    }
+    if (!receipt?.externalUserOpHash || receipt.blockNumber === undefined || !receipt.blockHash) return false;
     const blockHash = receipt.blockHash.toLowerCase() as Hex;
-    r.transactionHash = receipt.transactionHash;
-    r.settledBlock = receipt.blockNumber.toString();
-    r.consumedAt = sameSettlement(r, blockHash) ? r.consumedAt : Date.now();
-    r.settledBlockHash = blockHash;
-    r.externalUserOpHash = receipt.externalUserOpHash;
-    // The other operation's authorization is unknown. Keep what this request held in the daily budget: the most any
-    // one signed candidate could spend, not the historical sum of every replacement's gas.
-    r.consumed = { ...pendingReservation(r) };
-    delete r.lastError;
-    await journal.transition(r, "superseded");
+    // Without the write the request stays as the journal holds it, so a lookup by the other hash finds nothing yet.
+    await write(async () => {
+      r.transactionHash = receipt.transactionHash;
+      r.settledBlock = receipt.blockNumber!.toString();
+      r.consumedAt = sameSettlement(r, blockHash) ? r.consumedAt : Date.now();
+      r.settledBlockHash = blockHash;
+      r.externalUserOpHash = receipt.externalUserOpHash;
+      // The other operation's authorization is unknown. Keep what this request held in the daily budget: the most any
+      // one signed candidate could spend, not the historical sum of every replacement's gas.
+      r.consumed = { ...pendingReservation(r) };
+      delete r.lastError;
+      await journal.transition(r, "superseded");
+    });
     return true;
   }
   /**
@@ -475,9 +518,10 @@ export class WalletService {
         if (r.settledBlockHash !== undefined && !r.settlementFinal) await this.reconcileSettlements(journal, false, undefined, true);
         if (terminal(r.status)) return result(r);
       }
-      await this.reconcile(journal, true);
-      // Reconciliation may have just settled it, so it is returned rather than prepared again.
-      if (r && terminal(r.status)) return result(r);
+      const unrecorded = await this.reconcile(journal, true);
+      // Reconciliation may have just settled it, so it is returned rather than prepared again. One whose new
+      // status could not be written is not sent again either: the request is returned as the journal holds it.
+      if (r && (terminal(r.status) || unrecorded.has(r))) return result(r);
       if (r && ownsNonce(r.status)) {
         if (prepareOnly) return result(r);
         if (r.status === "superseding") await this.submitReplacement(s, journal, r);
@@ -1034,9 +1078,15 @@ export class WalletService {
       let phase: object = await this.store.session(async s => {
         await this.enabled(s);
         const journal = await Journal.open(s);
-        await this.reconcile(journal, true);
+        const unrecorded = await this.reconcile(journal, true);
         const flights = journal.data.x402Flights ?? [];
         if (flights.some(active => active.requestId === requestId)) throw new WalletError("operation_pending", "This x402 request is already in progress; retry with the same request ID");
+        const unsaved = [...unrecorded].find(r => r.requestId === requestId);
+        if (unsaved) {
+          assertX402Binding(unsaved, request);
+          // Its new status could not be written, so it is shown as journaled: nothing is claimed or sent.
+          return { ...x402Result(unsaved), content_delivered: false, next_action: "This payment's latest status could not be recorded yet; nothing was sent. Retry this request ID, or check get_agent_operation, once the wallet can write to its disk." };
+        }
         if (flights.length >= 64) throw new WalletError("operation_pending", "Too many x402 purchases in progress; retry with the same request ID");
         flight.startedAt = Date.now();
         journal.data.x402Flights = [...flights, flight];
@@ -1141,14 +1191,7 @@ export class WalletService {
     }
     const existing = journal.data.records.find(r => r.requestId === requestId);
     if (existing) {
-      if (existing.intent.kind !== "x402_payment" || existing.intent.x402!.request !== request) {
-        // A changed argument must not lead the agent to a new request ID while the bound payment can still settle.
-        // A signed payment never left this computer and expires unpaid.
-        const pending = existing.intent.kind === "x402_payment" && ownsNonce(existing.status) && existing.status !== "signed";
-        throw new WalletError("idempotency_conflict", pending
-          ? `This request ID is bound to a different request, whose payment is ${existing.status} and may still settle. Check get_agent_operation before buying again under a new request ID. ${X402_UNKNOWN_ACTION(existing.requestId)}`
-          : "This request ID is permanently bound to a different request");
-      }
+      assertX402Binding(existing, request);
       // Any send needs current wallet policy (checked in deliverX402): even after an uncertain attempt, the seller
       // may never have received the signature. A payment the seller may hold is resent unchanged.
       if (existing.status === "signed") return this.deliverX402(s, journal, existing, req, limits, signal);
@@ -1373,8 +1416,11 @@ export class WalletService {
         try { x402.checkPaysRequirements(x402.decodePaymentOp(prepared.op as Parameters<typeof x402.decodePaymentOp>[0], xcfg), accepted); }
         catch { throw new WalletError("validation_failed", "The prepared payment does not pay exactly what the resource asked"); }
         const wire = userOpToJson(prepared.op);
-        // EIP-191 signatures are 65 bytes. Check the full wire size before producing one.
-        const template = paymentHeader(accepted, required.resource, { ...wire, signature: PAYMENT_SIGNATURE_TEMPLATE }, prepared.userOpHash, paymentId, validUntil);
+        // EIP-191 signatures are 65 bytes. Check the full wire size before producing one. The seller's Bazaar
+        // extensions go so that the facilitator can list the resource, but only when the built payment fits with them.
+        const headerWith = (listed?: PaymentExtensions) => paymentHeader(accepted, required.resource, { ...wire, signature: PAYMENT_SIGNATURE_TEMPLATE }, prepared.userOpHash, paymentId, validUntil, listed);
+        const extensions = listingToSend(listingExtensions(required), req, headerWith);
+        const template = headerWith(extensions ? JSON.parse(extensions) : undefined);
         if (!paymentHeadersFit(req, Buffer.byteLength(template))) continue;
         assertX402Active(signal);
         const validated = validateOperation(cfg, s.envelope, intent, wire, { nonce: laneNonce, deployed: state.deployed, hash: prepared.userOpHash });
@@ -1388,7 +1434,7 @@ export class WalletService {
           firstRefusal ??= { record: r, error: new WalletError("policy_denied", detail) };
           continue;
         }
-        r.operation = wire; r.userOpHash = validated.hash; r.nonce = laneNonce.toString(); r.deadline = validUntil; r.reservation = validated.spend; r.fromBlock = state.block.toString();
+        r.operation = wire; if (extensions) r.x402Extensions = extensions; else delete r.x402Extensions; r.userOpHash = validated.hash; r.nonce = laneNonce.toString(); r.deadline = validUntil; r.reservation = validated.spend; r.fromBlock = state.block.toString();
         try {
           await this.chain.simulate(validated);
         } catch (error) {
@@ -1503,7 +1549,7 @@ export class WalletService {
         : x402Violations(limits, req.origin, ZERO_ADDRESS, "0").includes("x402_origin_not_allowed") ? "local wallet policy no longer allows this site"
         : limits.expiresAt && Date.now() >= limits.expiresAt ? "local wallet policy expired" : undefined;
       if (refused) return { ...x402Result(r), content_delivered: false, next_action: `This payment ${r.status === "confirmed" ? "settled" : "was reported settled by the seller"}, but ${refused}, so this wallet did not ask the seller for its answer again. Nothing more was paid. To retrieve the answer, the user can allow it again with incentiv-mcp setup and you retry this request ID; buying again with a new request ID pays again.` };
-      const header = paymentHeader(JSON.parse(x.accepted), x.resource ? JSON.parse(x.resource) : undefined, r.operation!, r.userOpHash as Hex, x.paymentId as Hex, x.validUntil);
+      const header = paymentHeader(JSON.parse(x.accepted), x.resource ? JSON.parse(x.resource) : undefined, r.operation!, r.userOpHash as Hex, x.paymentId as Hex, x.validUntil, r.x402Extensions ? JSON.parse(r.x402Extensions) : undefined);
       assertX402Active(signal);
       return dispatch({
         request: { ...req, signal, headers: { ...req.headers, "payment-signature": header }, maxBytes: MAX_RESPONSE_BYTES, timeoutMs: PAID_REQUEST_TIMEOUT_MS },
@@ -1605,7 +1651,7 @@ export class WalletService {
     }
     catch (error) { await unsent(); throw error; }
     if (x.validUntil <= Math.floor(Date.now() / 1000)) { await unsent(); return this.pastDeadlineX402(journal, r); }
-    const header = paymentHeader(JSON.parse(x.accepted), x.resource ? JSON.parse(x.resource) : undefined, r.operation!, r.userOpHash as Hex, x.paymentId as Hex, x.validUntil);
+    const header = paymentHeader(JSON.parse(x.accepted), x.resource ? JSON.parse(x.resource) : undefined, r.operation!, r.userOpHash as Hex, x.paymentId as Hex, x.validUntil, r.x402Extensions ? JSON.parse(r.x402Extensions) : undefined);
     return dispatch({
       request: { ...req, signal, headers: { ...req.headers, "payment-signature": header }, maxBytes: MAX_RESPONSE_BYTES, timeoutMs: PAID_REQUEST_TIMEOUT_MS },
       authorize: async (current, history) => {
@@ -1825,7 +1871,7 @@ export class WalletService {
   async resolve(id: string, passphrase: Buffer) {
     return this.store.session(async s => {
       await authorize(s.envelope.policy, passphrase);
-      const journal = await Journal.open(s); await this.reconcile(journal, true);
+      const journal = await Journal.open(s); const unrecorded = await this.reconcile(journal, true);
       const r = journal.data.records.find(r => r.requestId === id);
       // Reconciliation archives a payment that ended without reaching a seller, possibly in this same pass.
       const archived = r ? undefined : journal.data.archived?.find(a => a.requestId === id);
@@ -1833,6 +1879,8 @@ export class WalletService {
       const main = r ? undefined : journal.archivedMainOperation(id);
       if (main) return archivedMainResult(main);
       if (!r) throw new WalletError("operation_not_found", "Unknown request ID");
+      // A status not yet written is shown as journaled rather than resent.
+      if (unrecorded.has(r)) return operationResult(r);
       if (r.status === "superseding") await this.submitReplacement(s, journal, r);
       // Only the seller submits an x402 payment; this wallet never relays it, and cancels it only by replacement.
       else if (r.intent.kind !== "x402_payment" && (r.status === "signed" || r.status === "submission_unknown")) await this.submit(s, journal, r, true);
@@ -1895,10 +1943,11 @@ export class WalletService {
   async reviewReplacement(id: string, nativeGas = false) {
     return this.store.session(async s => {
       await this.enabled(s);
-      const journal = await Journal.open(s); await this.reconcile(journal);
+      const journal = await Journal.open(s); const unrecorded = await this.reconcile(journal);
       const main = journal.archivedMainOperation(id);
       if (main) throw new WalletError("operation_pending", `Request ${id} already ended as ${main.status} and holds no nonce to replace`);
       const r = journal.data.records.find(r => r.requestId === id);
+      if (r && unrecorded.has(r)) throw new WalletError("operation_pending", UNRECORDED_STATUS);
       const archived = r ? undefined : journal.data.archived?.find(a => a.requestId === id);
       if (archived) throw new WalletError("operation_pending", `Request ${id} already ended as ${archived.status} and is archived; it holds no nonce, so there is nothing to replace`);
       if (!r || !ownsNonce(r.status)) throw new WalletError("operation_pending", "Replacement requires an unresolved original operation");
@@ -1942,8 +1991,9 @@ export class WalletService {
   async replace(id: string, passphrase: Buffer, reviewedDigest: Hex) {
     return this.store.session(async s => {
       await authorize(s.envelope.policy, passphrase); await this.canSubmit(s);
-      const journal = await Journal.open(s); await this.reconcile(journal, true);
+      const journal = await Journal.open(s); const unrecorded = await this.reconcile(journal, true);
       const r = journal.data.records.find(r => r.requestId === id);
+      if (r && unrecorded.has(r)) throw new WalletError("operation_pending", UNRECORDED_STATUS);
       if (!r || !ownsNonce(r.status) || !r.replacement || r.replacement.signed || r.replacement.expiresAt <= Date.now() || digest(r) !== reviewedDigest) throw new WalletError("approval_required", "Replacement changed or expired; review it again");
       const state = await this.chain.stateFor(s.envelope, r).catch((error: unknown) => { throw rpcOutage(error); });
       assertCurrentNonce(journal, r, state, "retry this replacement");
@@ -2003,8 +2053,7 @@ export class WalletService {
     if (refusal) throw refusal.error;
   }
 }
-/** Main-lane requests holding a nonce above `nonce`, which a revocation signed at `nonce` lets go through. */
-const waitingAbove = (journal: Journal, nonce: bigint) => journal.data.records.filter(o => holdsMainNonce(o) && BigInt(o.nonce!) > nonce);
+const UNRECORDED_STATUS = "This request's latest status could not be saved. Retry the same request ID after the journal can be written.";
 const httpSucceeded = (status: number) => status >= 200 && status < 300;
 
 /** An unpaid error body is seller-written text the tool screens. A non-text body can't be screened, so it is only described. */
@@ -2030,6 +2079,15 @@ function unpaidHttpFailure(response: HttpResponse, siteListed: boolean, withheld
  * spend keeps its original time instead of counting against the daily limit for another day.
  */
 const sameSettlement = (r: OperationRecord, blockHash: Hex | undefined) => r.consumedAt !== undefined && blockHash !== undefined && blockHash === r.settledBlockHash;
+/** Sessions whose optional journal maintenance waits for a later call, after a write that could not be made. */
+const maintenanceDeferred = new WeakSet<Journal>();
+/** A failed system call (errno), such as a write to a full disk, rather than a refusal or a defect. */
+const systemError = (error: unknown) => !(error instanceof WalletError) && typeof (error as { errno?: unknown } | undefined)?.errno === "number";
+/** Puts `r` back as `copy` holds it, in place, so every reference to the record sees the journaled state. */
+function restoreRecord(r: OperationRecord, copy: OperationRecord) {
+  for (const key of Object.keys(r) as (keyof OperationRecord)[]) if (!(key in copy)) delete r[key];
+  Object.assign(r, structuredClone(copy));
+}
 /** A receipt search's saved progress, compared to see whether a pass moved it. */
 const searchProgress = (x: Pick<OperationRecord, "searchedBlock" | "discoveredBlock" | "retryLogs">) => JSON.stringify([x.searchedBlock, x.discoveredBlock, x.retryLogs]);
 /** A failed read, or configured RPCs that disagree (one lagging behind, say): neither says anything about the wallet. */
@@ -2046,12 +2104,13 @@ function rethrowX402RecheckError(error: unknown): never {
 
 /**
  * A confirmation read after the operation was sent. The send already happened and is journaled, so a failed read
- * (an outage, or RPCs that disagree) must not report the call as failed: the result as journaled is returned, and
- * get_agent_operation reconciles it later. Returns undefined when the read failed that way.
+ * (an outage, RPCs that disagree, or a system error such as a full disk) must not report the call as failed: the
+ * result as journaled is returned, and get_agent_operation reconciles it later. Returns undefined when the read
+ * failed that way.
  */
 async function confirmationRead<T>(read: () => Promise<T>): Promise<T | undefined> {
   try { return await read(); } catch (error) {
-    if (rpcFault(error) || (error instanceof WalletError && error.code === "rpc_unavailable")) return undefined;
+    if (rpcFault(error) || (error instanceof WalletError && (error.code === "rpc_unavailable" || systemError(error.cause)))) return undefined;
     throw error;
   }
 }
@@ -2158,6 +2217,16 @@ function assertApprovalReview(record: OperationRecord, policyDigest: Hex) {
   if (lacksDailyLimitScope(record)) throw new WalletError("approval_required", "This review does not identify which assets exceeded their daily limit. Retry with the same request ID to review the current operation");
 }
 
+/** Refuses a retry that does not repeat the x402 request its ID is bound to. */
+function assertX402Binding(r: OperationRecord, request: Hex) {
+  if (r.intent.kind === "x402_payment" && r.intent.x402!.request === request) return;
+  // A changed argument must not lead the agent to a new request ID while the bound payment can still settle.
+  // A signed payment never left this computer and expires unpaid.
+  const pending = r.intent.kind === "x402_payment" && ownsNonce(r.status) && r.status !== "signed";
+  throw new WalletError("idempotency_conflict", pending
+    ? `This request ID is bound to a different request, whose payment is ${r.status} and may still settle. Check get_agent_operation before buying again under a new request ID. ${X402_UNKNOWN_ACTION(r.requestId)}`
+    : "This request ID is permanently bound to a different request");
+}
 /** Whether a paid request may be sent again: a GET, or a POST the caller marked with an Idempotency-Key for the seller. */
 const replayable = (req: X402Request) => req.method === "GET" || !!req.headers["idempotency-key"]?.trim();
 /** What a retry can do for a paid answer: a POST without an Idempotency-Key is never sent again, even once paid. */
@@ -2329,6 +2398,9 @@ function mainNonceHolder(journal: Journal, state: Pick<ChainState, "nonce" | "bl
   if (!earliest) return undefined;
   return BigInt(earliest.nonce!) <= state.nonce || anyLagging(journal, state) ? earliest : undefined;
 }
+
+/** Main-lane requests holding a nonce above `nonce`, which a revocation signed at `nonce` lets go through. */
+const waitingAbove = (journal: Journal, nonce: bigint) => journal.data.records.filter(o => holdsMainNonce(o) && BigInt(o.nonce!) > nonce);
 
 /** Whether a head is below where any pending main-lane request was signed, so it may lag: a gap below them is then not trusted. */
 function anyLagging(journal: Journal, state: Pick<ChainState, "block">): boolean {

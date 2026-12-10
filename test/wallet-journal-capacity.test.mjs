@@ -362,3 +362,40 @@ test("compacted history keeps native replacements, superseded gas, external supe
   assert.deepEqual(view(archivedExternal), live.external);
   await assert.rejects(f.service.reviewReplacement(id), e => e.code === "operation_pending" && /already ended as confirmed and holds no nonce/.test(e.message));
 });
+
+test("a compaction whose write fails leaves the session's journal as the disk holds it", async t => {
+  let failing = false;
+  const f = await fixture(t, { checkpoint: async point => {
+    if (failing && /^journal_[a-z_]+:temporary_flushed$/.test(point)) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC", errno: -28, syscall: "write" });
+  } });
+  const id = randomUUID();
+  await f.service.send("transfer", args(id));
+  f.setReceipt({ success: true, actualGasCost: 1n, transactionHash: `0x${"55".repeat(32)}` });
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    journal.data.records[0].settlementFinal = true;
+    await journal.save();
+    const before = structuredClone(journal.data);
+    journal.bytes = 8 * 1024 * 1024;
+    failing = true;
+    await assert.rejects(journal.save(), { code: "ENOSPC" });
+    assert.deepEqual(journal.data, before);
+
+    // A journal refused as full before its write is not compacted in the session either.
+    failing = false;
+    const [settled] = journal.data.records;
+    // A settlement not yet final stays in the journal, so its padding keeps the journal over the limit after compaction.
+    const recent = structuredClone(settled);
+    delete recent.settlementFinal;
+    recent.requestId = randomUUID(); recent.operation.padding = "0".repeat(16 * 1024 * 1024);
+    journal.data.records.push(recent);
+    const full = structuredClone(journal.data);
+    await assert.rejects(journal.save(), { code: "wallet_recovery_required", message: /journal is full/ });
+    assert.deepEqual(journal.data, full);
+    journal.data.records.pop();
+
+    await journal.save();
+    assert.equal(journal.archivedMainOperation(id)?.status, "confirmed");
+  });
+});

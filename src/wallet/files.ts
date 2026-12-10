@@ -131,13 +131,18 @@ export async function syncDirectory(path: string): Promise<void> {
   } finally { await handle.close(); }
 }
 
-export async function writeNew(path: string, bytes: Buffer | string): Promise<void> {
+export async function writeNew(path: string, bytes: Buffer | string, { discardOnError = false } = {}): Promise<void> {
   const handle = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW), 0o600);
   try {
-    if (process.platform === "win32") await windows("protect", [path]);
-    await handle.writeFile(bytes); await handle.sync();
-  } finally { await handle.close(); }
-  await syncDirectory(dirname(path));
+    try {
+      if (process.platform === "win32") await windows("protect", [path]);
+      await handle.writeFile(bytes); await handle.sync();
+    } finally { await handle.close(); }
+    await syncDirectory(dirname(path));
+  } catch (error) {
+    if (discardOnError) await unlink(path).catch(() => {});
+    throw error;
+  }
 }
 
 export async function readPrivate(path: string, maxBytes = 65_536, permissionsChecked = false): Promise<Buffer> {
@@ -186,10 +191,32 @@ export async function replacePrivate(path: string, content: string | Buffer, {
 }: { checkpoint?: (point: string) => Promise<void>; beforeRetry?: () => Promise<void> } = {}): Promise<void> {
   if (await exists(path)) await verifyPaths([path]);
   const temporary = join(dirname(path), `.commit-${randomUUID()}.tmp`);
-  await writeNew(temporary, content);
-  await checkpoint?.("temporary_flushed");
-  await renameWalletPath(temporary, path, beforeRetry); await checkpoint?.("renamed");
-  await syncDirectory(dirname(path)); await checkpoint?.("directory_flushed");
+  await writeNew(temporary, content, { discardOnError: true });
+  try {
+    await checkpoint?.("temporary_flushed");
+    await renameWalletPath(temporary, path, beforeRetry);
+  } catch (error) {
+    await unlink(temporary).catch(() => {});
+    throw error;
+  }
+  // Until the directory is flushed a crash can bring back the old file, so a failure up to then is not a completed write.
+  await checkpoint?.("renamed");
+  await syncDirectory(dirname(path));
+  try { await checkpoint?.("directory_flushed"); } catch (error) { throw committedError(error); }
+}
+
+const committedErrors = new WeakSet<object>();
+
+/** Preserve an error's identity and type when it is raised after the replaced file is durable. */
+export function committedError(error: unknown): object {
+  const marked = error !== null && typeof error === "object"
+    ? error : new Error("The write completed, then a later step failed", { cause: error });
+  committedErrors.add(marked);
+  return marked;
+}
+
+export function isCommittedWriteError(error: unknown): boolean {
+  return error !== null && typeof error === "object" && committedErrors.has(error);
 }
 
 export const replacePublic = replacePrivate;

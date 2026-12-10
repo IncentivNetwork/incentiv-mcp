@@ -7,7 +7,8 @@ import { keccak256, toHex } from "viem";
 import { canonicalJson } from "../config.js";
 import { CURRENT_ACCOUNT_NETWORK_ID, PREVIOUS_ACCOUNT_NETWORK_ID } from "../account-upgrade.js";
 import { WalletError } from "./keystore.js";
-import { exists, readPrivate, replacePrivate } from "./files.js";
+import { X402_EXTENSIONS_MAX_CHARS } from "../x402/protocol.js";
+import { committedError, exists, isCommittedWriteError, readPrivate, replacePrivate } from "./files.js";
 import { address, tokenId, uint, addSpend, type Spend } from "./policy.js";
 import type { WalletSession } from "./store.js";
 
@@ -60,6 +61,9 @@ const recordSchema = z.strictObject({
   manifestId: hash.optional(),
   operation: z.record(z.string(), z.string()).optional(), userOpHash: hash.optional(), nonce: uint.optional(),
   deadline: z.number().int().positive().optional(),
+  // x402 only: the seller's Bazaar listing extensions as the signed payment repeats them, kept exactly so every send
+  // carries the same payload. Chosen once the operation is built, so they never cost a payment that fits without them.
+  x402Extensions: z.string().max(X402_EXTENSIONS_MAX_CHARS).optional(),
   reservation: z.record(tokenId, uint), consumed: z.record(tokenId, uint).optional(), consumedAt: z.number().int().optional(),
   reasons: z.array(z.string()).optional(), reviewDailyLimitAssets: z.array(tokenId).optional(),
   reviewPolicyDigest: hash.optional(), lastError: z.string().optional(),
@@ -276,16 +280,33 @@ export class Journal {
   }
   async save(): Promise<void> {
     await this.session.assertOwned();
-    if (this.bytes >= JOURNAL_COMPACTION_BYTES) this.compactMainHistory();
-    journalSchema.parse(this.data);
-    const content = canonicalJson({ data: this.data, mac: Journal.mac(this.session, this.data) });
-    this.bytes = Buffer.byteLength(content);
-    if (this.bytes > JOURNAL_MAX_BYTES) throw new WalletError("wallet_recovery_required", "Operation journal is full; existing history was preserved");
-    await replacePrivate(join(this.session.directory, "operations", "journal.json"), content, {
-      beforeRetry: () => this.session.assertOwned(),
-      checkpoint: point => this.session.checkpoint?.(`journal_${this.data.records.at(-1)?.status ?? "empty"}:${point}`) ?? Promise.resolve(),
-    });
-    await this.session.checkpoint?.(`journal_${this.data.sequence}_${this.data.records.at(-1)?.status ?? "empty"}`);
+    const { records, mainArchive, sequence } = this.data;
+    let bytes = this.bytes;
+    try {
+      if (this.bytes >= JOURNAL_COMPACTION_BYTES) this.compactMainHistory();
+      journalSchema.parse(this.data);
+      const content = canonicalJson({ data: this.data, mac: Journal.mac(this.session, this.data) });
+      bytes = Buffer.byteLength(content);
+      if (bytes > JOURNAL_MAX_BYTES) throw new WalletError("wallet_recovery_required", "Operation journal is full; existing history was preserved");
+      await replacePrivate(join(this.session.directory, "operations", "journal.json"), content, {
+        beforeRetry: () => this.session.assertOwned(),
+        checkpoint: point => this.session.checkpoint?.(`journal_${this.data.records.at(-1)?.status ?? "empty"}:${point}`) ?? Promise.resolve(),
+      });
+    } catch (error) {
+      if (isCommittedWriteError(error)) this.bytes = bytes;
+      else {
+        // The journal does not hold the compaction above, so the session does not either.
+        this.data.records = records;
+        this.data.sequence = sequence;
+        if (mainArchive) this.data.mainArchive = mainArchive;
+        else delete this.data.mainArchive;
+      }
+      throw error;
+    }
+    this.bytes = bytes;
+    // The journal already holds this content, so a failure from here on is marked as after the write.
+    try { await this.session.checkpoint?.(`journal_${this.data.sequence}_${this.data.records.at(-1)?.status ?? "empty"}`); }
+    catch (error) { throw committedError(error); }
   }
   private compactMainHistory(): boolean {
     const history: ArchivedMainOperation[] = [];
