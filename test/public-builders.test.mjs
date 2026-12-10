@@ -57,6 +57,30 @@ async function connect(t, ctx, screening) {
   return client;
 }
 
+test("get_portfolio still reports canonical tokens, and says discovery failed, when the explorer is down", async t => {
+  const { ctx } = context();
+  const weth = MAINNET.manifest.canonicalTokens.WETH.address;
+  const down = async () => { throw new Error("explorer unavailable"); };
+  ctx.indexer.listAssets = down; ctx.indexer.accountAssets = down;
+  let requested = [];
+  const read = ctx.client.readContract;
+  ctx.client.readContract = async call => {
+    if (call.functionName !== "readBalances") return read(call);
+    requested = call.args[1];
+    return requested.map(token => token.toLowerCase() === weth.toLowerCase() ? 5n * 10n ** 18n : 0n);
+  };
+  const portfolio = data(await (await connect(t, ctx)).callTool({ name: "get_portfolio", arguments: { address: account } }));
+  assert.equal(portfolio.discovery_available, false);
+  assert.match(portfolio.warning, /could not list/);
+  for (const pin of Object.values(MAINNET.manifest.canonicalTokens)) assert.ok(requested.some(token => token.toLowerCase() === pin.address.toLowerCase()), pin.address);
+  assert.ok(portfolio.positions.some(p => p.address?.toLowerCase() === weth.toLowerCase()));
+  // With the explorer up, the result says nothing is missing.
+  const { ctx: healthy } = context();
+  const complete = data(await (await connect(t, healthy)).callTool({ name: "get_portfolio", arguments: { address: account } }));
+  assert.equal(complete.discovery_available, true);
+  assert.equal(complete.warning, undefined);
+});
+
 function data(response) {
   assert.ok(!response.isError, JSON.stringify(response));
   return JSON.parse(response.content[0].text);

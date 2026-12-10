@@ -371,13 +371,21 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
 
       // The explorer lists which tokens are held; balances come from chain.
       let held: string[] = [];
+      let discoveryAvailable = true;
       try {
         const { items } = await ctx.indexer.accountAssets(address);
         held = items
           .map((i) => String((i as Record<string, unknown>).assetId ?? ""))
           .filter((a) => isAddress(a));
       } catch {
-        held = known.filter(t => t.address !== NATIVE).map(t => t.address);
+        // The cached token list also comes from the explorer and can be empty during the same outage,
+        // so always check the canonical tokens and WCENT, which are read from chain alone.
+        discoveryAvailable = false;
+        held = [
+          ...Object.values(cfg.manifest.canonicalTokens).map(t => t.address),
+          cfg.manifest.contracts.wcent.address,
+          ...known.filter(t => t.address !== NATIVE).map(t => t.address),
+        ];
       }
       const tokens = [...new Set(held.map((h) => h.toLowerCase()))];
       const balances = tokens.length
@@ -436,6 +444,10 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           pricedCount > 0
             ? "USD values cover only tokens with a known price."
             : "No USD prices are available for these tokens (the explorer reports no exchange rates on this chain); balances are exact, values are not shown.",
+        discovery_available: discoveryAvailable,
+        warning: discoveryAvailable
+          ? undefined
+          : "The explorer could not list this account's tokens, so only the canonical tokens and tokens already known to this server were checked. Other tokens the account holds may be missing; do not treat their absence as a zero balance.",
         explorer: ctx.explorerAddress(address),
       });
     }),
