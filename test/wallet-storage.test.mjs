@@ -258,6 +258,94 @@ test("creation lock retries Windows sharing errors during acquisition only on Wi
   }
 });
 
+test("wallet commits retry Windows rename sharing errors with a bounded backoff", async t => {
+  const f = await fixture(t);
+  const wallet = join(f.root, "wallet");
+  const { rename } = fs;
+  const windows = process.platform === "win32";
+  const sharingErrors = ["EPERM", "EACCES", "EBUSY"];
+  const attempts = new Map();
+  let persistentError;
+  const renameMock = t.mock.method(fs, "rename", async (source, destination) => {
+    const count = (attempts.get(destination) ?? 0) + 1;
+    attempts.set(destination, count);
+    const code = persistentError ?? sharingErrors[count - 1];
+    if (code) throw Object.assign(new Error("Injected rename error"), { code });
+    return rename(source, destination);
+  });
+  syncBuiltinESMExports();
+  try {
+    if (windows) {
+      await f.store().createOrLoad();
+      assert.equal(attempts.get(wallet), 4);
+      assert.equal(attempts.get(join(wallet, "public.json")), 4);
+    } else {
+      await assert.rejects(f.store().createOrLoad(), { code: "wallet_recovery_required" });
+      assert.equal(attempts.get(wallet), 1);
+      assert.equal(await exists(wallet), false);
+    }
+
+    const path = join(f.root, "journal.json");
+    await writeNew(path, "original");
+    for (const code of ["ENOENT", "EBUSY"]) {
+      persistentError = code;
+      attempts.delete(path);
+      await assert.rejects(replacePrivate(path, "replacement"), { code });
+      assert.equal(attempts.get(path), windows && code === "EBUSY" ? 6 : 1);
+      assert.equal(await readFile(path, "utf8"), "original");
+    }
+
+    persistentError = "EPERM";
+    attempts.delete(path);
+    const ownershipLost = new WalletError("wallet_recovery_required", "Creation lock ownership was lost");
+    let checks = 0;
+    await assert.rejects(replacePrivate(path, "replacement", {
+      beforeRetry: async () => { checks++; throw ownershipLost; },
+    }), windows ? ownershipLost : { code: "EPERM" });
+    assert.equal(checks, windows ? 1 : 0);
+    assert.equal(attempts.get(path), 1);
+    assert.equal(await readFile(path, "utf8"), "original");
+
+    // A sharing error from the last ownership check does not hide the rename's own failure.
+    attempts.delete(path);
+    checks = 0;
+    await assert.rejects(replacePrivate(path, "replacement", {
+      beforeRetry: async () => {
+        if (++checks === 5) throw Object.assign(new Error("Sharing error checking the lock"), { code: "EBUSY" });
+      },
+    }), { code: "EPERM", message: "Injected rename error" });
+    assert.equal(checks, windows ? 5 : 0);
+    assert.equal(attempts.get(path), windows ? 5 : 1);
+    assert.equal(await readFile(path, "utf8"), "original");
+
+    persistentError = undefined;
+    attempts.delete(path);
+    checks = 0;
+    const replace = () => replacePrivate(path, "replacement", {
+      beforeRetry: async () => {
+        if (++checks === 1) {
+          assert.equal(attempts.get(path), 1);
+          throw Object.assign(new Error("Sharing error checking the lock"), { code: "EACCES" });
+        }
+        if (checks === 2) assert.equal(attempts.get(path), 1);
+      },
+    });
+    if (windows) {
+      await replace();
+      assert.equal(attempts.get(path), 4);
+      assert.equal(checks, 4);
+    } else {
+      await assert.rejects(replace(), { code: "EPERM" });
+      assert.equal(attempts.get(path), 1);
+      assert.equal(checks, 0);
+    }
+    assert.equal(await readFile(path, "utf8"), windows ? "replacement" : "original");
+  } finally {
+    renameMock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 function worker(root, crashAt = "") {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ["--import", "tsx", fileURLToPath(new URL("../scripts/wallet-test-worker.mjs", import.meta.url)), root, crashAt], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });

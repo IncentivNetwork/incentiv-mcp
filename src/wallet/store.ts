@@ -1,12 +1,12 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { readdir, rename } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { canonicalJson, parseConfig, type Config } from "../config.js";
 import { assertWalletNetwork, NetworkError, verifyWalletSession, type NetworkScope } from "../network.js";
 import { walletProfile } from "../wallet-profile.js";
 import { assertImplementationUpgrade } from "../account-upgrade.js";
 import { nativeCredentials, type CredentialStore } from "./credentials.js";
-import { exists, isMissing, prepareRoot, privateDirectory, readJson, readPrivate, replacePublic, syncDirectory, verifyTree, writeNew } from "./files.js";
+import { exists, isMissing, prepareRoot, privateDirectory, readJson, readPrivate, renameWalletPath, replacePublic, syncDirectory, verifyTree, writeNew } from "./files.js";
 import { creationLock } from "./lock.js";
 import { authenticateWallet, bindingSchema, generateOwnerKey, manifestApproval, parseEnvelope, publicWallet, sealWallet, unlockWallet, WalletError, type WalletBinding, type WalletEnvelope } from "./keystore.js";
 import { replacePrivate, removeOwned } from "./files.js";
@@ -273,9 +273,12 @@ export class WalletStore {
         }
         if (!committed) {
           await privateDirectory(join(directory, "operations")); await syncDirectory(directory);
-          await lock.assertOwned();
-          if (await exists(target)) throw new WalletError("wallet_recovery_required", "Refusing to overwrite an existing wallet");
-          await rename(staging, target); await syncDirectory(root);
+          const assertUncommitted = async () => {
+            await lock.assertOwned();
+            if (await exists(target)) throw new WalletError("wallet_recovery_required", "Refusing to overwrite an existing wallet");
+          };
+          await assertUncommitted();
+          await renameWalletPath(staging, target, assertUncommitted); await syncDirectory(root);
           await checkpoint("wallet_committed");
         }
         if (binding.storage === "credential-store") {
@@ -302,7 +305,7 @@ export class WalletStore {
           await checkpoint("committed_wallet_verified");
         }
         const result = publicWallet(envelope);
-        await replacePublic(join(target, "public.json"), canonicalJson(result));
+        await replacePublic(join(target, "public.json"), canonicalJson(result), { beforeRetry: lock.assertOwned });
         await checkpoint("public_cache_written");
         if (work) {
           const disabledPath = join(target, "disabled");
@@ -315,7 +318,7 @@ export class WalletStore {
               try {
                 const updated = sealWallet(this.config, binding, owner, key, policy, previous ? undefined : manifestApproval(session.envelope));
                 if (updated.account !== session.envelope.account || updated.owner !== session.envelope.owner || updated.walletId !== session.envelope.walletId) throw new WalletError("wallet_recovery_required", "Wallet update would change its owner or account");
-                await replacePrivate(join(target, "wallet.json"), canonicalJson(updated));
+                await replacePrivate(join(target, "wallet.json"), canonicalJson(updated), { beforeRetry: lock.assertOwned });
                 authenticateWallet(this.config, parseEnvelope(await readJson(join(target, "wallet.json"))), key);
                 session.envelope = updated;
                 authenticationConfig = this.config;

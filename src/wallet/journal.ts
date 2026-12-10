@@ -282,7 +282,10 @@ export class Journal {
     const bytes = Buffer.byteLength(content);
     if (bytes > JOURNAL_MAX_BYTES) throw new WalletError("wallet_recovery_required", "Operation journal is full; existing history was preserved");
     try {
-      await replacePrivate(join(this.session.directory, "operations", "journal.json"), content, point => this.session.checkpoint?.(`journal_${this.data.records.at(-1)?.status ?? "empty"}:${point}`) ?? Promise.resolve());
+      await replacePrivate(join(this.session.directory, "operations", "journal.json"), content, {
+        beforeRetry: () => this.session.assertOwned(),
+        checkpoint: point => this.session.checkpoint?.(`journal_${this.data.records.at(-1)?.status ?? "empty"}:${point}`) ?? Promise.resolve(),
+      });
     } catch (error) {
       if (isCommittedWriteError(error)) this.bytes = bytes;
       throw error;
