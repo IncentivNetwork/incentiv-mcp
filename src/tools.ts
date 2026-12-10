@@ -1424,7 +1424,13 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       }
       const signed = signedTransactionDetails(args.signed_transaction);
       const expected = signed?.hash;
-      const explorerTx = (hash: Hex) => remote ? remote.explorerTx(hash) : ctx.explorerTx(hash);
+      // A transaction with a chain ID can be mined only on that chain, even when it was sent to another one, so its link
+      // follows the signature. A chain this server has no explorer for gets no link; an unprotected one follows the request.
+      const signedOn = signed?.chainId;
+      const signedRemote = signedOn === undefined ? undefined : Object.values(REMOTE_CHAINS).find(chain => chain.chainId === signedOn);
+      const explorerTx = (hash: Hex): string | undefined => signedOn === undefined
+        ? (remote ? remote.explorerTx(hash) : ctx.explorerTx(hash))
+        : signedOn === cfg.identity.chainId ? ctx.explorerTx(hash) : signedRemote?.explorerTx(hash);
       let attempted = false;
       let rpcError: string | undefined;
       /** Set when the node explicitly refused this attempt. An earlier send of the same bytes may still be mined. */
@@ -1556,7 +1562,10 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           transaction_hash: expected,
           explorer: expected ? explorerTx(expected) : undefined,
           rpc_error: rpcError,
-          next_step: "The node refused this attempt. If these signed bytes were sent before, that send may still be mined, so check the transaction hash first. Never sign a replacement with a different nonce, since an earlier send of these bytes could then be mined as well. If the nonce is too high, send the transactions for the missing lower nonces, then send these same bytes again. Otherwise fix the cause and keep the same nonce, so that only one of them can be mined.",
+          next_step: expected
+            ? "The node refused this attempt. If these signed bytes were sent before, that send may still be mined, so check the transaction hash first. Never sign a replacement with a different nonce, since an earlier send of these bytes could then be mined as well. If the nonce is too high, send the transactions for the missing lower nonces, then send these same bytes again. Otherwise fix the cause and keep the same nonce, so that only one of them can be mined."
+            // Without a parsed signature there is no hash to check, and the bytes may not be what the signer produced.
+            : "The node refused these bytes, and they could not be decoded as a signed transaction, so there is no transaction hash to check. Before sending again, confirm the signed transaction with whoever signed it.",
         }, ["rpc_error"])), isError: true };
       }
       if (!hash) {

@@ -970,6 +970,8 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
     ...blobTx, sidecars: [{ blob: "0x00", commitment: "0x00", proof: "0x00" }],
   }, signature);
   const blobEnvelope = serializeTransaction(blobTx, signature);
+  const [ethereum] = Object.entries(MAINNET.manifest.bridge.remoteChains).find(([, chain]) => chain.chainId === 1);
+  const ethereumExplorer = h => `${MAINNET.endpoints.remoteChains[ethereum].explorerUrl.replace(/\/$/, "")}/tx/${h}`;
   const blobHash = keccak256(blobEnvelope);
   const versionedWrapper = concatHex(["0x03", toRlp([
     fromRlp(`0x${blobEnvelope.slice(4)}`), "0x01", ["0x00"], ["0x00"], ["0x00"],
@@ -1018,7 +1020,8 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
     assert.match(result.status, /submission unknown/);
     assert.equal(result.transaction_hash, expected);
     assert.equal(result.rpc_error, rpcError);
-    assert.equal(result.explorer, new Ctx(MAINNET).explorerTx(expected));
+    // The blob transactions are signed for chain 1, so their link follows that chain, not the one they were sent to.
+    assert.equal(result.explorer, expected === blobHash ? ethereumExplorer(expected) : new Ctx(MAINNET).explorerTx(expected));
   }
   // The node refused these attempts with a generic -32000, which says nothing about an earlier send of the same bytes.
   for (const message of ["insufficient funds for gas * price + value", "replacement transaction underpriced", "transaction underpriced", "nonce too high",
@@ -1045,6 +1048,22 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
   const unparsedResult = JSON.parse(unparsed.content[0].text);
   assert.equal(unparsedResult.status, "Broadcast rejected");
   assert.ok(!("transaction_hash" in unparsedResult) && !("explorer" in unparsedResult));
+  // With no hash to check, the caller confirms the bytes with the signer instead.
+  assert.doesNotMatch(unparsedResult.next_step, /check the transaction hash|keep the same nonce/);
+  assert.match(unparsedResult.next_step, /no transaction hash to check.*confirm the signed transaction with whoever signed it/);
+  // A transaction signed for another chain and sent here without that chain is refused, yet may be mined where it was
+  // signed, so its link follows the signature: the bridge chain's explorer, or none for a chain without one.
+  answer = replyFor({ error: { code: -32000, message: "invalid chain id" } });
+  const base = MAINNET.manifest.bridge.remoteChains.base;
+  for (const [chainId, explorer] of [[base.chainId, h => `${MAINNET.endpoints.remoteChains.base.explorerUrl.replace(/\/$/, "")}/tx/${h}`], [999_999, () => undefined]]) {
+    const foreign = serializeTransaction({
+      type: "eip1559", chainId, nonce: 0, gas: 21_000n, to: recipient, maxFeePerGas: 10n, maxPriorityFeePerGas: 1n,
+    }, { r: hash("11"), s: hash("22"), yParity: 0 });
+    const refused = JSON.parse((await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: foreign } })).content[0].text);
+    assert.equal(refused.status, "Broadcast rejected", String(chainId));
+    assert.equal(refused.transaction_hash, keccak256(foreign), String(chainId));
+    assert.equal(refused.explorer, explorer(keccak256(foreign)), String(chainId));
+  }
   // A node that already holds this exact transaction leaves its local hash to follow.
   answer = replyFor({ error: { code: -32602, message: "already known" } });
   const known = data(await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw, wait: false } }));
