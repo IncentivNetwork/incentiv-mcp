@@ -402,6 +402,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const positions: Record<string, unknown>[] = [];
       let totalUsd = 0;
       let pricedCount = 0;
+      let outOfRangeValuations = false;
       positions.push({
         token: cfg.identity.nativeSymbol,
         type: "native",
@@ -431,10 +432,13 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         }
         const human = Number(formatUnits(bal, info.decimals));
         const price = holding?.price && holding.price > 0 ? holding.price : info.price;
-        const usd = price ? human * price : undefined;
-        if (usd) {
-          totalUsd += usd;
+        const usd = price === undefined ? undefined : human * price;
+        const valueUsd = usd !== undefined && Number.isFinite(usd) ? usd : undefined;
+        if (valueUsd !== undefined) {
+          totalUsd += valueUsd;
           pricedCount++;
+        } else if (usd !== undefined) {
+          outOfRangeValuations = true;
         }
         positions.push(screening.fields({
           token: symbol || info.symbol,
@@ -443,20 +447,25 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           balance: formatUnits(bal, info.decimals),
           raw: bal.toString(),
           price_usd: price,
-          value_usd: usd !== undefined ? Number(usd.toFixed(2)) : undefined,
+          value_usd: valueUsd === undefined ? undefined : Number(valueUsd.toFixed(2)),
         }, ["token", "name"]));
       }
       const canonical = await ctx.client.getBlock({ blockNumber });
       if (canonical.hash !== blockHash) throw new Error("The portfolio balance snapshot changed during the read. Retry get_portfolio");
+      const totalInRange = Number.isFinite(totalUsd);
       return ok({
         account: address,
         positions,
         // A zero total would read as a valuation rather than missing prices.
-        total_value_usd_excl_native: pricedCount > 0 ? Number(totalUsd.toFixed(2)) : undefined,
-        note:
-          pricedCount > 0
-            ? "USD values cover only tokens with a known price."
-            : "No USD prices were available for these holdings.",
+        total_value_usd_excl_native: pricedCount > 0 && totalInRange ? Number(totalUsd.toFixed(2)) : undefined,
+        note: pricedCount > 0
+          ? "USD values cover only tokens with a known price."
+          : "No USD valuations are available for these holdings.",
+        valuation_warning: !totalInRange
+          ? "The USD subtotal exceeds the supported numeric range."
+          : outOfRangeValuations
+            ? "USD values omit holdings whose valuation exceeds the supported numeric range."
+            : undefined,
         discovery_available: discovery !== undefined,
         warning: !discovery
           ? "The explorer could not list this account's tokens. Canonical and known tokens were checked. Other holdings may be missing."

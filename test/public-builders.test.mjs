@@ -203,6 +203,33 @@ test("get_portfolio reads snapshot decimals in parallel and never shows base uni
   assert.equal(portfolio.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase()).balance, "0.000005");
 });
 
+test("get_portfolio preserves finite valuations when explorer prices overflow", async t => {
+  const { ctx } = context();
+  let usdcPrice = 2, otherBalance = 2n;
+  ctx.indexer.accountAssets = async () => ({ items: [
+    { assetId: usdc, price: usdcPrice },
+    { assetId: indivisible, price: 1e308 },
+  ] });
+  const read = ctx.client.readContract;
+  ctx.client.readContract = async call => call.functionName === "readBalances"
+    ? call.args[1].map(address => address.toLowerCase() === usdc.toLowerCase() ? 1000000n : address === indivisible ? otherBalance : 0n)
+    : read(call);
+  const client = await connect(t, ctx);
+  const portfolio = async () => data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }));
+
+  const partial = await portfolio();
+  assert.equal(partial.total_value_usd_excl_native, 2);
+  assert.equal(partial.positions.find(p => p.address === indivisible).value_usd, undefined);
+  assert.match(partial.valuation_warning, /omit holdings/);
+
+  usdcPrice = 1e308;
+  otherBalance = 1n;
+  const overflow = await portfolio();
+  assert.equal(overflow.positions.find(p => p.address === indivisible).value_usd, 1e308);
+  assert.equal(overflow.total_value_usd_excl_native, undefined);
+  assert.match(overflow.valuation_warning, /subtotal exceeds/);
+});
+
 function data(response) {
   assert.ok(!response.isError, JSON.stringify(response));
   return JSON.parse(response.content[0].text);
