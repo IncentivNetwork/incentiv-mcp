@@ -408,20 +408,25 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         balance: formatUnits(native, 18),
         raw: native.toString(),
       });
-      for (let i = 0; i < tokens.length; i++) {
-        const bal = balances[i];
-        if (bal === 0n) continue;
-        const address = getAddress(tokens[i]);
-        const holding = listed.get(tokens[i]);
-        const pinnedSymbol = pinned.get(tokens[i]);
+      const nonzero = tokens.flatMap((token, i) => balances[i] === 0n ? [] : [{
+        token, bal: balances[i], holding: listed.get(token), pinnedSymbol: pinned.get(token),
+      }]);
+      // Snapshot decimals are not cached, so read metadata in bounded parallel groups.
+      const metadata: (TokenInfo | undefined)[] = [];
+      for (let start = 0; start < nonzero.length; start += 16) {
+        metadata.push(...await Promise.all(nonzero.slice(start, start + 16).map(({ token, holding, pinnedSymbol }) => {
+          const read = ctx.readAddressToken(getAddress(token), ctx.client, blockNumber);
+          return (pinnedSymbol ?? holding?.symbol) && (holding?.name || pinnedSymbol) ? read.token : read.withLabels();
+        }).map(read => read.catch(() => undefined))));
+      }
+      for (const [i, { token, bal, holding, pinnedSymbol }] of nonzero.entries()) {
+        const address = getAddress(token);
         const symbol = pinnedSymbol ?? holding?.symbol;
         const name = holding?.name || pinnedSymbol;
-        let info;
-        try {
-          const metadata = ctx.readAddressToken(address, ctx.client, blockNumber);
-          info = await (symbol && name ? metadata.token : metadata.withLabels());
-        } catch {
-          positions.push({ token: pinnedSymbol ?? address, address, raw: bal.toString(), balance: bal.toString(), note: "Token decimals unavailable (raw balance)" });
+        const info = metadata[i];
+        if (!info) {
+          // Without decimals the integer is not a display balance, so only `raw` carries it.
+          positions.push({ token: pinnedSymbol ?? address, address, raw: bal.toString(), note: "Token decimals unavailable; raw is in base units and the balance could not be formatted." });
           continue;
         }
         const human = Number(formatUnits(bal, info.decimals));

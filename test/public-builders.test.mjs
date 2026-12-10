@@ -176,6 +176,33 @@ test("get_portfolio refuses balances when the block hash changes at the same hei
   assert.match(result.content[0].text, /snapshot changed/);
 });
 
+test("get_portfolio reads snapshot decimals in parallel and never shows base units as a balance", async t => {
+  const { ctx } = context();
+  const weth = MAINNET.manifest.canonicalTokens.WETH.address.toLowerCase();
+  const read = ctx.client.readContract;
+  let inFlight = 0, peak = 0;
+  ctx.client.readContract = async call => {
+    if (call.functionName === "readBalances") return call.args[1].map(() => 5n);
+    if (call.functionName !== "decimals") return read(call);
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    await sleep(5);
+    inFlight--;
+    if (call.address.toLowerCase() === weth) throw new Error("RPC unavailable");
+    return read(call);
+  };
+  const portfolio = data(await (await connect(t, ctx)).callTool({ name: "get_portfolio", arguments: { address: account } }));
+  const pinnedCount = new Set([...Object.values(MAINNET.manifest.canonicalTokens), MAINNET.manifest.contracts.wcent].map(pin => pin.address.toLowerCase())).size;
+  assert.ok(pinnedCount > 1);
+  assert.ok(peak > 1 && peak <= 16, `peak ${peak}`);
+  const failed = portfolio.positions.find(p => p.address?.toLowerCase() === weth);
+  assert.equal(failed.token, "WETH");
+  assert.equal(failed.raw, "5");
+  assert.equal(failed.balance, undefined);
+  assert.match(failed.note, /decimals unavailable/i);
+  assert.equal(portfolio.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase()).balance, "0.000005");
+});
+
 function data(response) {
   assert.ok(!response.isError, JSON.stringify(response));
   return JSON.parse(response.content[0].text);
