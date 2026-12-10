@@ -1018,6 +1018,7 @@ test("a backup copied with ordinary permissions restores, and a non-file input i
   const restored = new WalletStore(MAINNET, { ...f.deps, root: join(f.parent, "restored") });
   await assert.rejects(restoreWallet(MAINNET, restored, copies, recovery), { code: "backup_authentication_failed" });
   await assert.rejects(restoreWallet(MAINNET, restored, join(copies, "missing.json"), recovery), { code: "backup_authentication_failed" });
+  await assert.rejects(restoreWallet(MAINNET, restored, join(copy, "missing.json"), recovery), { code: "backup_authentication_failed" });
   const oversized = join(copies, "oversized.json");
   await writeFile(oversized, "");
   await truncate(oversized, 24 * 1024 * 1024 + 1);

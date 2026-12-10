@@ -187,7 +187,12 @@ export async function readBackupFile(path: string, maxBytes: number): Promise<Bu
       return bytes.subarray(0, offset);
     } finally { await handle.close(); }
   } catch (error) {
-    if (isMissing(error)) throw new WalletError("backup_authentication_failed", "Backup file not found");
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") throw new WalletError("backup_authentication_failed", "Backup file not found");
+    if (code === "ELOOP") throw new WalletError("backup_authentication_failed", invalid);
+    if (code === "EACCES" || code === "EPERM") {
+      throw new WalletError("backup_authentication_failed", "Cannot read the backup file. Check that your user has read access");
+    }
     throw error;
   }
 }
