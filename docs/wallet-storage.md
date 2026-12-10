@@ -206,7 +206,6 @@ incentiv-mcp wallet agent-consent revoke
 incentiv-mcp wallet upgrade-implementation
 incentiv-mcp wallet recover
 incentiv-mcp wallet approve <request-id>
-incentiv-mcp wallet agent-consent revoke
 incentiv-mcp wallet disable
 incentiv-mcp wallet operation resolve <request-id>
 incentiv-mcp wallet operation resolve <request-id> --replace [--native-gas]
