@@ -1,7 +1,7 @@
 import { AGENT_LINK_MIN_SECONDS, MAX_BLOCK_AGE_SECONDS, assertRegistryApproved, isRegistryIntent, registryCapability, linkBlocker } from "../agent-registry.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { formatUnits, getAddress } from "viem";
+import { BaseError, formatUnits, getAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { type Hex } from "viem";
 import { z } from "zod";
@@ -9,7 +9,7 @@ import { X402_MIN_USDC_GAS } from "../setup-policy.js";
 import { type Config } from "../config.js";
 import { Ctx } from "../context.js";
 import { NetworkError } from "../network.js";
-import { BundlerUnavailableError, userOpToJson } from "../userop.js";
+import { BundlerEstimateRejectedError, BundlerUnavailableError, userOpToJson } from "../userop.js";
 import { publicWallet, unlockWallet, WalletError } from "./keystore.js";
 import { RpcDisagreementError, WalletLockBusyError } from "./errors.js";
 import { rpcOutage } from "./outage.js";
@@ -21,7 +21,7 @@ import { hostIdentity } from "./files.js";
 import type { JournalData, Probe } from "./journal.js";
 import { validateOperation } from "./validate.js";
 import { httpsTransport, sentNothing, X402RequestCancelled, type HttpRequest, type HttpResponse, type HttpTransport } from "../x402/http.js";
-import { incentivX402, parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, selectRequirements, settlement, x402Config, X402_NETWORK, X402_SCHEME, type PaymentRequirements, type SettleResponse } from "../x402/protocol.js";
+import { incentivX402, parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, PAYMENT_SIGNATURE_TEMPLATE, sizeRequirements, settlement, x402Config, X402_NETWORK, X402_SCHEME, type PaymentRequirements, type SettleResponse } from "../x402/protocol.js";
 import { MAX_RESPONSE_BYTES, recordedUrl, responseContent, unpaidContent, usdcAmount, USDC_DECIMALS, x402Request, type X402Request } from "../x402/request.js";
 
 // Source-controlled signing gate. When false, the wallet builds and reviews operations but never signs them.
@@ -47,6 +47,19 @@ type X402Dispatch = {
   complete: (session: WalletSession, journal: Journal, outcome: HttpOutcome) => Promise<object>;
   /** What the caller learns if the wallet stays busy after the answer; by default, to look up the payment. */
   busy?: string;
+};
+type X402Prepare = (session: WalletSession, journal: Journal) => Promise<object>;
+type X402OfferSearch = {
+  required: ReturnType<typeof parsePaymentRequired>;
+  sized?: ReturnType<typeof sizeRequirements>;
+  listedAtSend: boolean;
+  paymentId: Hex;
+  nextOffer: number;
+  contextDigest?: Hex;
+  restarts: number;
+  /** New builds in every batch and restart of this purchase. */
+  builds: number;
+  firstRefusal?: { record: OperationRecord; error: WalletError };
 };
 // This also lets the same process recover a flight if a lock timeout interrupted its final cleanup.
 const localFlightOwner = randomUUID();
@@ -189,7 +202,7 @@ export class WalletService {
     const settled = journal.data.records.filter(r => !r.settlementFinal
       && (r.intent.kind === "x402_payment"
         ? !mainOnly && (r.settledBlock !== undefined || (r.consumedAt ?? 0) > recent)
-        : r.settledBlock !== undefined && r.settledBlockHash !== undefined)
+        : settlementTracked(r))
       && r.nonce !== undefined && (r.status === "confirmed" || r.status === "reverted" || r.status === "superseded"));
     if (!settled.length && !spend) return {};
     const wallet = journal.session.envelope;
@@ -226,7 +239,7 @@ export class WalletService {
       // Use the same height for balances and nonce reads. Discard the whole read if its block changed,
       // before changing any reservation or marking a settlement final.
       const balances = await (spend ? this.chain.balances(wallet, spend.tokens, block) : Promise.resolve({}))
-        .catch((error: unknown) => { throw rpcOutage(error); })
+        .catch(snapshotFault)
         .finally(() => read(this.chain.assertCanonicalSnapshot(snapshot)));
       let finalized = false;
       for (const { r, reopen, final } of checks) {
@@ -470,9 +483,17 @@ export class WalletService {
         return result(r);
       }
       assertSpendPolicyLive(limits, r);
+      // A retry never rebuilds an exact approval, so once another request holds or used its nonce, a refusal that would
+      // wait for a holder says instead that it can never be sent under this ID, as its status does. The journal is read
+      // at the refusal, since a balance read can reopen a settlement on that nonce in between.
+      const takenBy = () => r && approvedNonceTaker(journal, r, digest(s.envelope.policy));
+      const waitFor = (holder: OperationRecord) => { const taken = takenBy(); return taken ? nonceTakenError(taken) : mainNoncePending(holder, "retry this request"); };
       // Read the chain only when a request is pending: a main-lane one may wait above the account nonce, which this request then fills.
       if (journal.data.records.some(o => ownsNonce(o.status))) {
-        const current = await this.pendingMainNonce(s, journal, "retry this request");
+        const current = await this.pendingMainNonce(s, journal, "retry this request").catch((error: unknown) => {
+          const taken = takenBy();
+          throw taken && error instanceof WalletError && error.code === "operation_pending" ? nonceTakenError(taken) : error;
+        });
         assertDeploysOnce(current.deployed, journal);
       }
       // Rejected new registry requests must not consume journal capacity. An existing record is checked below, where a failure closes it.
@@ -496,7 +517,7 @@ export class WalletService {
       if (r?.status === "approval_required") {
         if (r.lastError === "policy_expired" || TEMPORARY_ERRORS.includes(r.lastError ?? "")) delete r.lastError;
         const policyDigest = digest(s.envelope.policy);
-        if (r.approval && (r.approval.policyDigest !== policyDigest || r.reviewPolicyDigest !== policyDigest || lacksDailyLimitScope(r))) delete r.approval;
+        if (r.approval && !approvalCoveredByPolicy(r, policyDigest)) delete r.approval;
         if (r.approval && r.approval.expiresAt <= Date.now()) { await journal.transition(r, "expired"); return result(r); }
         await journal.transition(r, "preparing");
       }
@@ -524,10 +545,10 @@ export class WalletService {
           assertNoPendingRegistry(journal);
           await this.chain.verifyRegistry(s.envelope, intent);
         }
-        const state = await this.chain.state(s.envelope);
+        const state = await this.chain.state(s.envelope).catch(snapshotFault);
         const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state);
         const previous = mainNonceHolder(journal, state);
-        if (previous) throw mainNoncePending(previous, "retry this request");
+        if (previous) throw waitFor(previous);
         if (isRegistryIntent(intent)) assertNoPendingRegistry(journal);
         assertDeploysOnce(state.deployed, journal);
         const used = journal.used();
@@ -560,8 +581,9 @@ export class WalletService {
         await this.chain.simulate(validated).catch(async (error: unknown) => {
           // A rollback under the built nonce makes the bundler refuse it, so an exact approval stays usable once that nonce is current again.
           if (!r.approval || !(error instanceof WalletError) || error.code !== "simulation_failed") throw error;
-          // RPCs disagree or fail most often during the very reorg that rolls a nonce back, so such a read keeps the request too.
-          const rolled = await this.chain.state(s.envelope).catch((read: unknown) => { if (rpcOutage(read) !== read) throw read; return undefined; });
+          // RPCs disagree, fail or lose the block they were asked about most often during the very reorg that rolls a nonce
+          // back, so such a read keeps the request too, as on the other snapshot reads.
+          const rolled = await this.chain.state(s.envelope).catch((read: unknown) => { if (snapshotFailure(read)) snapshotFault(read); return undefined; });
           if (rolled && rolled.nonce < state.nonce) await rolledBack(rolled);
           throw error;
         });
@@ -572,7 +594,7 @@ export class WalletService {
         }
         if (r.approval && (r.approval.intentHash !== r.intentHash || r.approval.userOpHash !== validated.hash || r.approval.operationDigest !== digest(r.operation) || r.approval.expiresAt <= Date.now())) throw new WalletError("approval_required", "Approval no longer matches the exact operation");
         // Cross-check nonce again immediately before the signature, after asynchronous simulation.
-        const fresh = await this.chain.state(s.envelope);
+        const fresh = await this.chain.state(s.envelope).catch(snapshotFault);
         // A rollback during simulation leaves the same exact approval usable once its nonce is current again.
         if (r.approval && fresh.nonce < state.nonce) await rolledBack(fresh);
         if (fresh.nonce !== state.nonce || fresh.deployed !== state.deployed) throw new WalletError("validation_failed", "Account state changed during build; use a new request ID after review");
@@ -581,7 +603,7 @@ export class WalletService {
         if (kind === "swap") await this.chain.verifySwap(s.envelope, intent, limits, fresh);
         const freshBalances = await this.spendingBalances(journal, this.balanceTokens(limits), fresh);
         const reopened = mainNonceHolder(journal, fresh);
-        if (reopened) throw mainNoncePending(reopened, "retry this request");
+        if (reopened) throw waitFor(reopened);
         if (isRegistryIntent(intent)) assertNoPendingRegistry(journal);
         assertDeploysOnce(fresh.deployed, journal);
         assertSpendPolicyLive(limits, r);
@@ -952,8 +974,15 @@ export class WalletService {
     const usdc = x402Config(this.ctx.config).usdc;
     const violations = (o: PaymentRequirements) => current.limits ? x402QuoteViolations(current.limits, usdc, req.origin, o.payTo, o.amount) : [];
     let accepted: PaymentRequirements | undefined, unsupported: string | undefined;
-    try { accepted = selectRequirements(required, this.ctx.config, o => !violations(o).length, listed, req); }
-    catch (error) { if (!(error instanceof WalletError)) throw error; unsupported = error.detail; }
+    let exactSizeAtPurchase = false;
+    try {
+      const sized = sizeRequirements(required, this.ctx.config, listed, req);
+      const permitted = sized.filter(({ option }) => !violations(option).length);
+      const eligible = permitted.length ? permitted : sized;
+      const quote = eligible.find(({ estimatedFit }) => estimatedFit) ?? eligible[0];
+      accepted = quote.option;
+      exactSizeAtPurchase = current.reasons.length === 0 && permitted.length > 0 && !permitted[0].estimatedFit;
+    } catch (error) { if (!(error instanceof WalletError)) throw error; unsupported = error.detail; }
     const reasons = accepted ? [...current.reasons, ...violations(accepted)] : undefined;
     return {
       url: req.url, payment_required: true, payable: !!accepted, ...(unsupported ? { unsupported } : {}),
@@ -962,7 +991,8 @@ export class WalletService {
       // Seller prose reaches the agent unpaid, so only a listed site's description is returned.
       description: listed && typeof required.resource?.description === "string" ? required.resource.description.slice(0, 1024) : undefined,
       ...(reasons ? { policy: { allowed: reasons.length === 0, reasons } } : {}),
-      next_action: !accepted ? "This wallet cannot pay this resource." : reasons?.length ? "Local wallet policy would refuse this payment; the user can change it with incentiv-mcp setup." : "To pay, call pay_x402_resource with the same request and max_amount set to at most the price you accept.",
+      ...(exactSizeAtPurchase ? { exact_size_checked_at_purchase: true } : {}),
+      next_action: !accepted ? "This wallet cannot pay this resource." : reasons?.length ? "Local wallet policy would refuse this payment; the user can change it with incentiv-mcp setup." : "To pay, call pay_x402_resource with the same request and max_amount set to at most the price you accept." + (exactSizeAtPurchase ? " The wallet checks the exact header size at purchase." : ""),
     };
   }
 
@@ -1004,7 +1034,12 @@ export class WalletService {
         claimed = true; journal.data.sequence++; await journal.save();
         return this.payX402In(s, journal, requestId, req, request, maxAmount, gasToken, signal);
       });
-      while ("dispatch" in phase) {
+      while ("dispatch" in phase || "prepareOffers" in phase) {
+        if ("prepareOffers" in phase) {
+          assertX402Active(signal);
+          phase = await authenticated(phase.prepareOffers as X402Prepare);
+          continue;
+        }
         const { request, authorize, complete, busy } = phase.dispatch as X402Dispatch;
         let writeSession: Promise<void> | undefined;
         const outcome = await this.http({
@@ -1173,7 +1208,6 @@ export class WalletService {
   }
 
   private async finishUnpaidX402(s: WalletSession, journal: Journal, requestId: string, req: X402Request, request: Hex, maxAmount: bigint, gasToken: string, listedAtSend: boolean, probe: Probe | undefined, outcome: HttpOutcome, signal?: AbortSignal): Promise<object> {
-    const cfg = this.ctx.config, xcfg = x402Config(cfg);
     const bind = (status: Probe["outcome"]) => this.bindX402Probe(journal, req, requestId, request, status);
     const restoreProbe = () => this.bindX402Probe(journal, req, requestId, probe?.request ?? request, probe?.outcome, probe?.at);
     const policy = s.envelope.policy;
@@ -1208,18 +1242,34 @@ export class WalletService {
       throw new WalletError("x402_request_uncertain", "The seller asked for payment on this retry, but it may have acted on the earlier unpaid POST. Nothing was paid. Check the seller's result before making a new request.");
     }
     await bind("payment_required");
-    // Re-read the current envelope and journal after waiting on the seller, before planning any payment.
+    const search = {
+      required, listedAtSend,
+      paymentId: `0x${randomBytes(32).toString("hex")}` as Hex, nextOffer: 0, restarts: 0, builds: 0,
+    };
+    return this.prepareX402Offers(s, journal, requestId, req, request, maxAmount, gasToken, search, signal);
+  }
+
+  private async prepareX402Offers(s: WalletSession, journal: Journal, requestId: string, req: X402Request, request: Hex,
+    maxAmount: bigint, gasToken: string, search: X402OfferSearch, signal?: AbortSignal): Promise<object> {
+    // Each batch acquires the wallet again and uses its current policy, reservations, and chain state.
+    const cfg = this.ctx.config, xcfg = x402Config(cfg);
     const limits = await this.enabled(s);
     assertX402Active(signal);
     assertPolicyLive(limits, "nothing was paid");
     await this.reconcile(journal, true);
-    // The cheapest option within max_amount that local policy allows; failing that, the cheapest, whose refusal says why.
-    const accepted = selectRequirements(required, cfg, o => BigInt(o.amount) <= maxAmount && !x402QuoteViolations(limits, xcfg.usdc, req.origin, o.payTo, o.amount).length, await mayReturnContent(), req);
-    const amount = BigInt(accepted.amount);
-    if (amount > maxAmount) throw new WalletError("x402_price_above_max", `The resource asks ${formatUnits(amount, USDC_DECIMALS)} USDC, above max_amount ${formatUnits(maxAmount, USDC_DECIMALS)}; nothing was paid`);
-    const payTo = getAddress(accepted.payTo).toLowerCase();
-    const refused = x402Violations(limits, req.origin, payTo, accepted.amount);
-    if (refused.length) throw new WalletError("policy_denied", `Local wallet policy refuses this payment: ${refused.join(", ")}; nothing was paid`);
+    const { required, paymentId } = search;
+    const sized = search.sized ??= sizeRequirements(required, cfg,
+      search.listedAtSend && originListed(limits, req.origin) && !await latchDisabled(s), req);
+    const allowed = sized.filter(({ option }) => BigInt(option.amount) <= maxAmount
+      && !x402QuoteViolations(limits, xcfg.usdc, req.origin, option.payTo, option.amount).length);
+    if (!allowed.length) {
+      const { option } = sized[0];
+      const amount = BigInt(option.amount);
+      if (amount > maxAmount) throw new WalletError("x402_price_above_max", `The resource asks ${formatUnits(amount, USDC_DECIMALS)} USDC, above max_amount ${formatUnits(maxAmount, USDC_DECIMALS)}; nothing was paid`);
+      const reasons = x402Violations(limits, req.origin, option.payTo, option.amount);
+      if (reasons.length) throw new WalletError("policy_denied", `Local wallet policy refuses this payment: ${reasons.join(", ")}; nothing was paid`);
+      // Report the full spend-policy refusal for the cheapest price below.
+    }
     // Refusals that need no built operation (the price against USDC limits, exposure and the balance) come before
     // anything is journaled, so an agent retrying a refused purchase under new request IDs cannot fill the journal.
     // The unpaid request can take a while; a settlement rolled back meanwhile must hold its reservation again
@@ -1227,75 +1277,167 @@ export class WalletService {
     const state = await this.chain.state(s.envelope).catch(rethrowSnapshotError);
     const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state);
     assertDeploysOnce(state.deployed, journal);
-    const price: Spend = { [xcfg.usdc.toLowerCase()]: accepted.amount };
-    const priced = policyViolations(limits, { token: xcfg.usdc.toLowerCase(), amount: accepted.amount, swap: false, slippage: 0, spend: price, used: journal.used(), balances, gasCost: 0n, fee: 0n, gasUnits: 0n, gasToken, gasCharge: 0n, calls: [], x402: { origin: req.origin, payTo } });
-    if (priced.length) throw new WalletError("policy_denied", `Local wallet policy refuses this payment: ${priced.join(", ")}; nothing was paid`);
-    if (!covers(balances, journal, price)) throw new WalletError("policy_denied", "Balance cannot cover the price beside other pending operations; nothing was paid");
-
-    const paymentId = `0x${randomBytes(32).toString("hex")}` as Hex;
-    const validUntil = Math.floor(Date.now() / 1000) + accepted.maxTimeoutSeconds;
-    // The seller chooses the size of its terms; terms too large to journal are its error, not this wallet's.
-    const parsed = intentSchema.safeParse({
-      intentSchemaVersion: 1, kind: "x402_payment", token: xcfg.usdc.toLowerCase(), amount: accepted.amount, gasToken, to: payTo, slippageBps: 0, feeTier: 3000,
-      x402: { url: recordedUrl(req.url), origin: req.origin, method: req.method, request, maxAmount: maxAmount.toString(), accepted: JSON.stringify(accepted), ...(required.resource ? { resource: JSON.stringify(required.resource) } : {}), paymentId, validUntil },
+    // Deployment and fees can change the encoded header. Spend state can make a refused offer affordable.
+    const { baseFeePerGas, maxFeePerGas, maxPriorityFeePerGas } = state.fees;
+    const contextDigest = digest({
+      policy: s.envelope.policy, deployed: state.deployed,
+      fees: [baseFeePerGas, maxFeePerGas, maxPriorityFeePerGas].map(String),
+      balances, reserved: reservedSpend(journal), used: journal.used(),
     });
-    if (!parsed.success) throw new WalletError("x402_invalid_response", "The resource's payment terms or URL are too large to record; nothing was paid");
-    const intent = parsed.data;
-    // The unpaid request has already reached the resource here, so the refusal must not say nothing was sent.
-    await journal.reserveNewOperation(Date.now(), "Nothing was paid");
-    assertX402Active(signal);
-    // Save the payment and remove its probe in the same journal write.
-    if (journal.data.probes) journal.data.probes = journal.data.probes.filter(p => p.requestId !== requestId);
-    const r = await journal.create(requestId, intent);
-    try {
-      const key = paymentNonceKey(paymentId, validUntil);
-      const [laneNonce, x402] = await Promise.all([this.chain.laneNonce(s.envelope, key, state.block), this.x402Loader()]);
-      // Built like a transfer, so the USDC gas fee follows the pinned paymaster's fee schedule (the reference
-      // client in @incentiv/x402 0.2.0 prices it from a CENT quote instead). It then has to pass that package's
-      // own check of the SPEC 4.3 shape, and this wallet's validator.
-      const prepared = await this.chain.build(s.envelope, intent, { ...state, nonce: laneNonce }).catch((error: unknown) => {
-        if (error instanceof WalletError || isTransportFailure(error) || error instanceof BundlerUnavailableError) throw error;
-        throw new WalletError("validation_failed", `Could not prepare the payment: ${error instanceof Error ? error.message.slice(0, 300) : "unknown error"}`);
-      });
-      try { x402.checkPaysRequirements(x402.decodePaymentOp(prepared.op as Parameters<typeof x402.decodePaymentOp>[0], xcfg), accepted); }
-      catch { throw new WalletError("validation_failed", "The prepared payment does not pay exactly what the resource asked"); }
-      const wire = userOpToJson(prepared.op);
-      // EIP-191 signatures are 65 bytes. Check the full wire size before producing one.
-      const template = paymentHeader(accepted, required.resource, { ...wire, signature: `0x${"0".repeat(130)}` }, prepared.userOpHash, paymentId, validUntil);
-      if (!paymentHeadersFit(req, Buffer.byteLength(template))) throw new WalletError("x402_invalid_response", "The prepared payment is too large to send with these request headers; nothing was paid. Retry with a new request ID and fewer or shorter headers");
-      const validated = validateOperation(cfg, s.envelope, intent, wire, { nonce: laneNonce, deployed: state.deployed, hash: prepared.userOpHash });
-      const used = journal.used();
-      const violations = policyViolations(limits, { token: intent.token, amount: intent.amount, swap: false, slippage: 0, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken, gasCharge: validated.gasCharge, calls: validated.calls, x402: { origin: req.origin, payTo } });
-      if (violations.length) { r.reasons = violations; throw new WalletError("policy_denied", `Local wallet policy refuses this payment: ${violations.join(", ")}; nothing was paid`); }
-      if (!covers(balances, journal, validated.spend)) throw new WalletError("policy_denied", "Balance cannot cover the price plus the maximum gas payment beside other pending operations; nothing was paid");
-      r.operation = wire; r.userOpHash = validated.hash; r.nonce = laneNonce.toString(); r.deadline = validUntil; r.reservation = validated.spend; r.fromBlock = state.block.toString();
-      await this.chain.simulate(validated);
-      await this.chain.assertCanonicalSnapshot(state).catch(rethrowSnapshotError);
-      if (validUntil <= Math.floor(Date.now() / 1000) + 5) throw new WalletError("validation_failed", "The seller's payment window closed while the payment was prepared; retry with a new request ID");
-      assertPolicyLive(limits, "it expired while the payment was prepared; nothing was paid");
-      await this.canSubmit(s, r);
-      assertX402Active(signal);
-      const signature = await this.signRaw(s, validated.hash);
-      await this.canSubmit(s, r);
-      assertX402Active(signal);
-      r.operation.signature = signature;
-      await journal.transition(r, "signed"); // fsync completes before the payment leaves this computer.
-    } catch (error) {
-      if (error instanceof X402RequestCancelled && r.status === "preparing") {
-        journal.data.records = journal.data.records.filter(record => record !== r);
-        if (req.method === "POST") await bind("payment_required");
-        else await journal.save();
-        throw error;
+    if (search.contextDigest !== undefined && search.contextDigest !== contextDigest) {
+      if (search.restarts >= MAX_X402_SEARCH_RESTARTS) {
+        throw new WalletError("operation_pending", "Wallet or fee conditions kept changing while comparing payment offers; nothing was paid. Retry with the same request ID");
       }
-      // The record is closed below, so an outage, here or in the simulation, is retried under a new request ID.
-      const mapped = rpcOutage(error);
-      const failure = mapped instanceof WalletError && mapped.code === "rpc_unavailable" ? new WalletError("rpc_unavailable", "Could not reach the RPC or bundler while preparing the payment, so nothing was paid; retry with a new request ID")
-        : mapped instanceof WalletError ? mapped : undefined;
-      if (r.status === "preparing") { r.lastError = failure?.code ?? "validation_failed"; await journal.transition(r, "failed"); }
-      if (failure) throw failure;
-      throw new WalletError("validation_failed", "Local x402 payment preparation failed");
+      search.restarts++;
+      search.nextOffer = 0;
+      delete search.firstRefusal;
     }
-    return this.deliverX402(s, journal, r, req, limits, signal, true);
+    search.contextDigest = contextDigest;
+    const preparedOffers = new Map<string, {
+      validUntil: number; laneNonce: bigint; prepared: Awaited<ReturnType<WalletChain["build"]>>;
+    }>();
+    const rejectedOffers = new Map<string, number>();
+    let firstRefusal = search.firstRefusal, built = 0, untried = false;
+    const clearProbe = () => {
+      if (journal.data.probes) journal.data.probes = journal.data.probes.filter(p => p.requestId !== requestId);
+    };
+    const offers = allowed.length ? allowed : sized.slice(0, 1);
+    for (let index = search.nextOffer; index < offers.length; index++) {
+      const { option: accepted } = offers[index];
+      assertX402Active(signal);
+      assertPolicyLive(limits, "nothing was paid");
+      const payTo = getAddress(accepted.payTo).toLowerCase();
+      const price: Spend = { [xcfg.usdc.toLowerCase()]: accepted.amount };
+      const priced = policyViolations(limits, { token: xcfg.usdc.toLowerCase(), amount: accepted.amount, swap: false, slippage: 0, spend: price, used: journal.used(), balances, gasCost: 0n, fee: 0n, gasUnits: 0n, gasToken, gasCharge: 0n, calls: [], x402: { origin: req.origin, payTo } });
+      const coversPrice = covers(balances, journal, price);
+      if (firstRefusal && (priced.length || !coversPrice)) break;
+      if (priced.length) throw new WalletError("policy_denied", `Local wallet policy refuses this payment: ${priced.join(", ")}; nothing was paid`);
+      if (!coversPrice) throw new WalletError("policy_denied", "Balance cannot cover the price beside other pending operations; nothing was paid");
+      // The unpaid request reached the resource, so a capacity refusal only rules out payment.
+      if (index === search.nextOffer) await journal.reserveNewOperation(Date.now(), "Nothing was paid");
+
+      const buildKey = JSON.stringify([payTo, accepted.amount, accepted.maxTimeoutSeconds]);
+      const now = Math.floor(Date.now() / 1000);
+      const previous = preparedOffers.get(buildKey);
+      // A build is shared only while half its window is left, so the checks after it cannot run it out.
+      const reuseUntil = now + Math.max(5, Math.ceil(accepted.maxTimeoutSeconds / 2));
+      const cached = previous && previous.validUntil > reuseUntil ? previous : undefined;
+      // Offers sharing a current estimate or simulation rejection would try the same operation again.
+      if ((rejectedOffers.get(buildKey) ?? 0) > reuseUntil) continue;
+      const validUntil = cached?.validUntil ?? now + accepted.maxTimeoutSeconds;
+      // The seller chooses the size of its terms; terms too large to journal are its error, not this wallet's.
+      const parsed = intentSchema.safeParse({
+        intentSchemaVersion: 1, kind: "x402_payment", token: xcfg.usdc.toLowerCase(), amount: accepted.amount, gasToken, to: payTo, slippageBps: 0, feeTier: 3000,
+        x402: { url: recordedUrl(req.url), origin: req.origin, method: req.method, request, maxAmount: maxAmount.toString(), accepted: JSON.stringify(accepted), ...(required.resource ? { resource: JSON.stringify(required.resource) } : {}), paymentId, validUntil },
+      });
+      // Every offer's terms were sized above, so a record that cannot be kept is the request's, not this offer's.
+      if (!parsed.success) throw new WalletError("x402_invalid_response", "The resource's payment terms or URL are too large to record; nothing was paid");
+      const intent = parsed.data;
+      if (!cached) {
+        // The seller sets how many offers there are, so one purchase builds a bounded number of operations.
+        if (search.builds >= MAX_X402_BUILDS_PER_PURCHASE) { untried = true; break; }
+        // Release the wallet between batches while keeping the same authenticated purchase flight and price order.
+        if (++built > MAX_X402_BUILDS_PER_BATCH) {
+          search.nextOffer = index;
+          search.firstRefusal = firstRefusal;
+          const prepareOffers: X402Prepare = (current, history) =>
+            this.prepareX402Offers(current, history, requestId, req, request, maxAmount, gasToken, search, signal);
+          return { prepareOffers };
+        }
+        search.builds++;
+      }
+      const r = journal.draft(requestId, intent);
+      try {
+        const build = async () => {
+          const key = paymentNonceKey(paymentId, validUntil);
+          const laneNonce = await this.chain.laneNonce(s.envelope, key, state.block);
+          // Only the recipient, amount and nonce lane vary between offers. Seller metadata still gets checked for each header.
+          const prepared = await this.chain.build(s.envelope, intent, { ...state, nonce: laneNonce }).catch((error: unknown) => {
+            if (error instanceof WalletError || isTransportFailure(error) || error instanceof BundlerUnavailableError || error instanceof BundlerEstimateRejectedError) throw error;
+            throw new WalletError("validation_failed", `Could not prepare the payment: ${error instanceof Error ? error.message.slice(0, 300) : "unknown error"}`);
+          });
+          preparedOffers.set(buildKey, { validUntil, laneNonce, prepared });
+          return preparedOffers.get(buildKey)!;
+        };
+        const [candidate, x402] = await Promise.all([cached ?? build(), this.x402Loader()]);
+        const { laneNonce, prepared } = candidate;
+        try { x402.checkPaysRequirements(x402.decodePaymentOp(prepared.op as Parameters<typeof x402.decodePaymentOp>[0], xcfg), accepted); }
+        catch { throw new WalletError("validation_failed", "The prepared payment does not pay exactly what the resource asked"); }
+        const wire = userOpToJson(prepared.op);
+        // EIP-191 signatures are 65 bytes. Check the full wire size before producing one.
+        const template = paymentHeader(accepted, required.resource, { ...wire, signature: PAYMENT_SIGNATURE_TEMPLATE }, prepared.userOpHash, paymentId, validUntil);
+        if (!paymentHeadersFit(req, Buffer.byteLength(template))) continue;
+        assertX402Active(signal);
+        const validated = validateOperation(cfg, s.envelope, intent, wire, { nonce: laneNonce, deployed: state.deployed, hash: prepared.userOpHash });
+        const used = journal.used();
+        const violations = policyViolations(limits, { token: intent.token, amount: intent.amount, swap: false, slippage: 0, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken, gasCharge: validated.gasCharge, calls: validated.calls, x402: { origin: req.origin, payTo } });
+        if (violations.length || !covers(balances, journal, validated.spend)) {
+          if (violations.length) r.reasons = violations;
+          const detail = violations.length
+            ? `Local wallet policy refuses this payment: ${violations.join(", ")}; nothing was paid`
+            : "Balance cannot cover the price plus the maximum gas payment beside other pending operations; nothing was paid";
+          firstRefusal ??= { record: r, error: new WalletError("policy_denied", detail) };
+          continue;
+        }
+        r.operation = wire; r.userOpHash = validated.hash; r.nonce = laneNonce.toString(); r.deadline = validUntil; r.reservation = validated.spend; r.fromBlock = state.block.toString();
+        try {
+          await this.chain.simulate(validated);
+        } catch (error) {
+          if (!(error instanceof WalletError) || error.code !== "simulation_failed") throw error;
+          assertX402Active(signal);
+          rejectedOffers.set(buildKey, validUntil);
+          firstRefusal ??= { record: r, error };
+          continue;
+        }
+        await this.chain.assertCanonicalSnapshot(state).catch(rethrowSnapshotError);
+        assertPolicyLive(limits, "it expired while the payment was prepared; nothing was paid");
+        await this.canSubmit(s, r);
+        assertX402Active(signal);
+        const hasPaymentTime = () => validUntil > Math.floor(Date.now() / 1000) + 5;
+        const signature = hasPaymentTime() ? await this.signRaw(s, validated.hash) : undefined;
+        if (signature) {
+          await this.canSubmit(s, r);
+          assertX402Active(signal);
+        }
+        if (!signature || !hasPaymentTime()) {
+          firstRefusal ??= { record: r, error: new WalletError("validation_failed", "The seller's payment window closed while the payment was prepared; retry with a new request ID") };
+          continue;
+        }
+        r.operation.signature = signature;
+        // The payment record now binds the request ID, so its probe is no longer needed.
+        clearProbe();
+        await journal.transition(r, "signed"); // fsync completes before the payment leaves this computer.
+      } catch (error) {
+        if (error instanceof X402RequestCancelled && r.status === "preparing") throw error;
+        if (error instanceof BundlerEstimateRejectedError) {
+          assertX402Active(signal);
+          rejectedOffers.set(buildKey, validUntil);
+          firstRefusal ??= { record: r, error: new WalletError("validation_failed", `The bundler rejected the payment during gas estimation (${error.message.slice(0, 300)}); nothing was paid`) };
+          continue;
+        }
+        // A failure after choosing this candidate closes its request ID, as before. A size refusal skips it above.
+        const mapped = rpcOutage(error);
+        const failure = mapped instanceof WalletError && mapped.code === "rpc_unavailable" ? new WalletError("rpc_unavailable", "Could not reach the RPC or bundler while preparing the payment, so nothing was paid; retry with a new request ID")
+          : mapped instanceof WalletError ? mapped : undefined;
+        if (r.status === "preparing") {
+          r.lastError = failure?.code ?? "validation_failed";
+          clearProbe();
+          await journal.transition(r, "failed");
+        }
+        if (failure) throw failure;
+        throw new WalletError("validation_failed", "Local x402 payment preparation failed");
+      }
+      return this.deliverX402(s, journal, r, req, limits, signal, true);
+    }
+    if (firstRefusal) {
+      const { record, error } = firstRefusal;
+      record.lastError = error.code;
+      clearProbe();
+      await journal.transition(record, "failed");
+      throw error;
+    }
+    const checked = untried ? `the cheapest eligible offers, and costlier offers were left untried after ${MAX_X402_BUILDS_PER_PURCHASE} payment builds` : "the eligible offers";
+    throw new WalletError("x402_invalid_response", `The prepared payment terms and request headers are too large to send for ${checked}; nothing was paid. Retry with the same request ID and fewer or shorter headers`);
   }
 
   /**
@@ -1555,7 +1697,7 @@ export class WalletService {
       const disabled = latched || !policy.enabled || await latchDisabled(s);
       // release_approved is retained as a legacy alias for the local signing gate.
       // It never attests to public release review or npm publication.
-      return { ...publicWallet(s.envelope), reason: !policy.configured ? "policy_not_configured" : disabled ? "wallet_disabled" : "operation_required_for_gas_estimate", deployed: state.deployed, balances, entrypoint_gas_deposit_wei: gasDeposit, pending_reservations: reserved, spendable_before_new_gas: spendable, gas_options: policy.configured ? Object.keys(policy.limits.tokens) : [], estimated_max_gas_payment: null, pending_operations: journal.data.records.filter(r => !terminal(r.status)).map(r => operationResult(r, journal)), candidate_signing_enabled: this.signingEnabled, release_approved: this.signingEnabled, next_action: !policy.configured ? "Run incentiv-mcp setup in your own terminal" : disabled ? "Run incentiv-mcp setup to review permissions, back up and re-enable" : "Provide a transfer or swap intent to check exact transfer-plus-gas readiness" };
+      return { ...publicWallet(s.envelope), reason: !policy.configured ? "policy_not_configured" : disabled ? "wallet_disabled" : "operation_required_for_gas_estimate", deployed: state.deployed, balances, entrypoint_gas_deposit_wei: gasDeposit, pending_reservations: reserved, spendable_before_new_gas: spendable, gas_options: policy.configured ? Object.keys(policy.limits.tokens) : [], estimated_max_gas_payment: null, pending_operations: journal.data.records.filter(r => !terminal(r.status)).map(statusResult(s, journal)), candidate_signing_enabled: this.signingEnabled, release_approved: this.signingEnabled, next_action: !policy.configured ? "Run incentiv-mcp setup in your own terminal" : disabled ? "Run incentiv-mcp setup to review permissions, back up and re-enable" : "Provide a transfer or swap intent to check exact transfer-plus-gas readiness" };
     });
   }
   async operation(id: string) {
@@ -1572,7 +1714,7 @@ export class WalletService {
       if (main) return archivedMainResult(main);
       if (!operation) throw new WalletError("operation_not_found", "No journaled operation matches this ID or hash");
       // An x402 payment is shown as pay_x402_resource shows it, in USDC rather than atomic units.
-      return operationResult(operation, journal);
+      return statusResult(s, journal)(operation);
     });
   }
   async review(id?: string, { forApproval = false } = {}) {
@@ -1916,6 +2058,19 @@ function rethrowSnapshotError(error: unknown): never {
   if (!rpcFault(error)) throw error;
   throw new WalletError("rpc_unavailable", "Chain state changed or RPC is unavailable during the wallet check; retry this request");
 }
+/** Whether an RPC answered that the block or other resource a read named does not exist (EIP-1474 -32001), as once a reorg removes it. */
+const missingResource = (error: unknown) => error instanceof BaseError && !!error.walk(cause => (cause as { code?: unknown }).code === -32001);
+/** Whether a snapshot read failed for a reason that says nothing about the request: an outage, or a block a reorg removed. */
+const snapshotFailure = (error: unknown) => rpcOutage(error) !== error || missingResource(error);
+/**
+ * A snapshot read's failure: an outage as rpcOutage reports it and a removed block as rpc_unavailable too, so a request
+ * being prepared keeps its approval. Any other error, such as a local bug, is rethrown and still closes the request.
+ */
+function snapshotFault(error: unknown): never {
+  if (!snapshotFailure(error)) throw error;
+  const outage = rpcOutage(error);
+  throw outage !== error ? outage : new WalletError("rpc_unavailable", "Chain state changed or RPC is unavailable during the wallet check; retry this request");
+}
 /** Runs tasks with at most `limit` in flight. On a failure it starts no more, waits for those running, then throws. */
 async function pooled(tasks: (() => Promise<void>)[], limit: number): Promise<void> {
   let next = 0, failure: { error: unknown } | undefined;
@@ -1980,6 +2135,10 @@ function hasUnapprovedViolations(record: OperationRecord, assessment: PolicyAsse
 function lacksDailyLimitScope(record: OperationRecord) {
   return record.reasons?.includes("daily_limit") && !record.reviewDailyLimitAssets?.length;
 }
+/** Whether the policy with `policyDigest` still covers `record`'s exact approval: send drops one it does not and builds the request again. */
+function approvalCoveredByPolicy(record: OperationRecord, policyDigest: string): boolean {
+  return !!record.approval && record.approval.policyDigest === policyDigest && record.reviewPolicyDigest === policyDigest && !lacksDailyLimitScope(record);
+}
 
 function assertApprovalReview(record: OperationRecord, policyDigest: Hex) {
   assertNeedsApproval(record);
@@ -1998,6 +2157,11 @@ const answerAdvice = (req: X402Request) => replayable(req) ? "retry this request
  * slow settlement still returns the answer instead of finishing after the wallet stopped waiting.
  */
 const PAID_REQUEST_TIMEOUT_MS = 90_000;
+/** Limit new builds per wallet session so the remaining offers can be checked after releasing the lock. */
+const MAX_X402_BUILDS_PER_BATCH = 6;
+/** Distinct payment operations built and checked for one purchase, across batches and restarts, before the remaining offers are left untried. */
+const MAX_X402_BUILDS_PER_PURCHASE = 5 * MAX_X402_BUILDS_PER_BATCH;
+const MAX_X402_SEARCH_RESTARTS = 2;
 /** Quotes and unpaid purchase requests share a 30-second timeout. */
 const UNPAID_REQUEST_TIMEOUT_MS = 30_000;
 /**
@@ -2066,14 +2230,19 @@ async function compactX402(journal: Journal, now = Date.now()) {
   if (changed) { journal.data.records = records; journal.data.archived = archive; journal.data.sequence++; await journal.save(); }
 }
 
+function reservedSpend(journal: Journal, except?: OperationRecord): Spend {
+  const reserved: Spend = {};
+  for (const o of journal.data.records) if (o !== except && ownsNonce(o.status)) for (const [token, amount] of Object.entries(pendingReservation(o))) addSpend(reserved, token, BigInt(amount));
+  return reserved;
+}
+
 /**
  * Whether the balance covers `spend` once every other pending operation's reservation is set aside. x402 payments
  * hold their own nonce lanes, so several can be pending beside each other and beside one main-nonce operation.
  * A payment the seller settled is counted against both until its receipt confirms it, which errs on refusing.
  */
 function covers(balances: Spend, journal: Journal, spend: Spend, except?: OperationRecord): boolean {
-  const reserved: Spend = {};
-  for (const o of journal.data.records) if (o !== except && ownsNonce(o.status)) for (const [token, amount] of Object.entries(pendingReservation(o))) addSpend(reserved, token, BigInt(amount));
+  const reserved = reservedSpend(journal, except);
   return Object.entries(spend).every(([token, amount]) => BigInt(balances[token] ?? "0") - BigInt(reserved[token] ?? "0") >= BigInt(amount));
 }
 
@@ -2183,6 +2352,29 @@ function nonceTaker(journal: Journal, record: OperationRecord): OperationRecord 
   return journal.data.records.find(o => o !== record && holdsMainNonce(o) && BigInt(o.nonce!) === nonce);
 }
 
+/**
+ * Whether a main-lane settlement records the block it landed in, so a reorg that removes that block reopens it. One
+ * recorded without it, as before v0.4.0 or from a receipt without a block hash, is never checked against the chain.
+ */
+const settlementTracked = (r: OperationRecord) => r.settledBlock !== undefined && r.settledBlockHash !== undefined;
+
+/**
+ * For the status of a request with an exact approval, whose bytes no retry rebuilds: the main-lane request that holds,
+ * or has already used, the nonce they were built on. Without an approval the current policy still covers, a retry
+ * builds again on the current nonce. Only a tracked settlement shows the nonce used, since a reorg may have freed it
+ * under one that is not.
+ */
+function approvedNonceTaker(journal: Journal, record: OperationRecord, policyDigest: string): OperationRecord | undefined {
+  if (!approvalCoveredByPolicy(record, policyDigest)) return undefined;
+  const nonce = record.nonce === undefined || record.intent.kind === "x402_payment" ? undefined : BigInt(record.nonce);
+  const same = (o: OperationRecord) => o !== record && o.intent.kind !== "x402_payment" && o.nonce !== undefined && BigInt(o.nonce) === nonce;
+  return nonceTaker(journal, record) ?? journal.data.records.find(o => same(o) && ["confirmed", "reverted", "superseded"].includes(o.status) && settlementTracked(o));
+}
+
+/** Why a request whose exact approval was built on the nonce `taken` holds or used can never be sent under its own ID. */
+const nonceTakenAction = (taken: OperationRecord) => `Request ${taken.requestId} ${holdsMainNonce(taken) ? "holds" : "used"} the nonce this request was built on, so this request can never be sent. Send this operation under a new request ID instead.`;
+const nonceTakenError = (taken: OperationRecord) => new WalletError("operation_pending", nonceTakenAction(taken));
+
 function assertRevocationNonce(journal: Journal, state: ChainState, next: string): void {
   const holder = mainNonceHolder(journal, state);
   if (holder) throw mainNoncePending(holder, next);
@@ -2285,9 +2477,12 @@ function neverSent(error: unknown) {
 
 class SpendPolicyExpiredError extends WalletError {}
 
+/** Whether the local policy has expired, which stops original wallet spends until the user renews it. */
+const spendPolicyExpired = (limits: Limits | undefined, now = Date.now()) => limits?.expiresAt !== undefined && now >= limits.expiresAt;
+
 /** Expiry stops original wallet spends. Terminal same-nonce cancellation remains available. */
 function assertSpendPolicyLive(limits: Limits, record?: OperationRecord, now = Date.now()) {
-  if (limits.expiresAt === undefined || now < limits.expiresAt) return;
+  if (!spendPolicyExpired(limits, now)) return;
   const recovery = record && ownsNonce(record.status)
     ? ` A signed operation still holds its nonce. Check its status or review a replacement with wallet operation resolve ${record.requestId} --replace.`
     : "";
@@ -2301,9 +2496,17 @@ function assertPolicyLive(limits: Limits, consequence: string) {
 
 const X402_UNKNOWN_ACTION = (id: string) => `Its amount stays reserved until the payment settles or is cancelled. Check get_agent_operation; to cancel it, the user runs incentiv-mcp wallet operation resolve ${id} --replace in their own terminal.`;
 
-/** An operation as the wallet tools show it: an x402 payment in USDC as pay_x402_resource shows it, anything else as recorded. */
-/** A record for the agent; with the journal, the next action also names a waiting request that took its nonce. */
-const operationResult = (r: OperationRecord, journal?: Journal) => r.intent.kind === "x402_payment" ? x402Result(r) : result(r, journal && nonceTaker(journal, r));
+/**
+ * An operation as the wallet tools show it: an x402 payment in USDC as pay_x402_resource shows it, anything else as
+ * recorded. `taken` is the request that took the nonce its exact approval was built on, as approvedNonceTaker finds it,
+ * and `expired` whether the local policy has expired now.
+ */
+const operationResult = (r: OperationRecord, taken?: OperationRecord, expired = false) => r.intent.kind === "x402_payment" ? x402Result(r) : result(r, taken, expired);
+/** How the status reads show a record: with the request that took its approved nonce and the policy's expiry, as send sees them. */
+const statusResult = (s: WalletSession, journal: Journal) => {
+  const policy = s.envelope.policy, expired = spendPolicyExpired(policy.configured ? policy.limits : undefined);
+  return (r: OperationRecord) => operationResult(r, approvedNonceTaker(journal, r, digest(policy)), expired);
+};
 
 /** An x402 record for the agent: the request and payment, without the seller's raw JSON. */
 function x402Result(r: OperationRecord) {
@@ -2333,7 +2536,7 @@ function archivedMainResult(record: ArchivedMainOperation) {
   };
 }
 
-function result(r: OperationRecord, taken?: OperationRecord) {
+function result(r: OperationRecord, taken?: OperationRecord, expired = false) {
   const [signedReplacement] = signedReplacements(r);
   const nativeGas = r.intent.gasToken === "native" && (r.status === "confirmed" || r.status === "reverted") && r.consumed?.native !== undefined
     ? (BigInt(r.consumed.native) - (r.status === "confirmed" && r.intent.token === "native" ? BigInt(r.intent.amount) : 0n)).toString() : r.status === "superseded" && !r.externalUserOpHash ? r.consumed?.native : undefined;
@@ -2343,13 +2546,15 @@ function result(r: OperationRecord, taken?: OperationRecord) {
   const intent = { ...publicIntent, ...(sellerFree ? { x402: sellerFree } : {}), ...(registryApproval ? { registryApproval: { ...registryApproval, parent_signature: "[redacted]" } } : {}) };
   const eventMissing = r.status === "confirmed" && r.lastError === "registry_event_missing";
   const registryError = eventMissing || (r.status === "reverted" && isRegistryIntent(r.intent) && r.lastError?.startsWith("registry_")) ? r.lastError : undefined;
-  const policyExpired = r.status === "approval_required" && r.lastError === "policy_expired";
+  // send refuses an expired policy before it touches the record, so the policy itself is read as well as the last error.
+  const policyExpired = r.status === "approval_required" && (r.lastError === "policy_expired" || expired);
   const interrupted = r.status === "approval_required" && TEMPORARY_ERRORS.includes(r.lastError ?? "");
-  // A waiting request on this one's nonce takes it first, so retrying this request ID can never send it.
-  const nonceTaken = interrupted && r.lastError === "operation_pending" ? taken : undefined;
+  // Another request holds or used the nonce this one's approved bytes were built on, so retrying this request ID can never
+  // send it, whatever error the last attempt recorded: the refusal that says so comes before the record is touched.
+  const nonceTaken = r.status === "approval_required" ? taken : undefined;
   const lapsed = unsignedReviewLapsed(r, Date.now());
   return { request_id: r.requestId, ...(r.externalUserOpHash ? { external_user_op_hash: r.externalUserOpHash } : {}), intent, registry_error: registryError, ...(policyExpired ? { next_action: `Have the user renew the local wallet policy with incentiv-mcp setup, then retry with the same request ID${r.intent.kind === "link_agent" ? " while the Portal approval is still valid" : ""}.` }
-    : lapsed ? { next_action: LAPSED_REVIEW_ACTION } : eventMissing ? { next_action: REGISTRY_EVENT_MISSING_ACTION } : registryError ? { next_action: registryNextAction(r.intent.kind, registryError) } : nonceTaken ? { next_action: `Request ${nonceTaken.requestId} holds the nonce this request was built on, so this request can never be sent. Send this operation under a new request ID instead.` } : interrupted ? { next_action: `${r.lastError === "registry_factory_not_allowed" ? "The Agent Registry does not currently allow this account's factory. Retry with the same request ID once it does, while the Portal approval is still valid" : r.lastError === "registry_parent_not_eligible" ? "The Agent Registry does not currently accept this Portal account as a parent. Retry with the same request ID once it does, while the Portal approval is still valid"
+    : lapsed ? { next_action: LAPSED_REVIEW_ACTION } : eventMissing ? { next_action: REGISTRY_EVENT_MISSING_ACTION } : registryError ? { next_action: registryNextAction(r.intent.kind, registryError) } : nonceTaken ? { next_action: nonceTakenAction(nonceTaken) } : interrupted ? { next_action: `${r.lastError === "registry_factory_not_allowed" ? "The Agent Registry does not currently allow this account's factory. Retry with the same request ID once it does, while the Portal approval is still valid" : r.lastError === "registry_parent_not_eligible" ? "The Agent Registry does not currently accept this Portal account as a parent. Retry with the same request ID once it does, while the Portal approval is still valid"
       : r.lastError === "registry_limit_reached" ? "This Portal account has reached its agent limit. Retry with the same request ID if the limit changes, while the Portal approval is still valid"
       : r.lastError === "operation_pending" ? "Check the pending operation with get_agent_operation and retry with the same request ID once it settles. If an earlier account nonce is unused, nothing settles until a request the user needs uses that nonce"
       : r.lastError === "registry_approval_outlasts_policy" ? "The Portal approval lasts past the local wallet policy's expiry. Once the user renews the policy with incentiv-mcp setup, retry with the same request ID while the Portal approval is still valid" : "A temporary RPC failure interrupted this request. Retry with the same request ID"}${r.reasons?.length ? "." : "; terminal approval is not needed."}` } : {}), status: r.status, user_op_hash: r.userOpHash, replacement_user_op_hash: signedReplacement?.userOpHash, ...(r.settledReplacementHash ? { settled_replacement_user_op_hash: r.settledReplacementHash } : {}), replacement_review_user_op_hash: ownsNonce(r.status) && !r.replacement?.signed ? r.replacement?.userOpHash : undefined, prior_replacement_user_op_hash: r.priorReplacement?.userOpHash, prior_native_replacement_hashes: r.priorNativeReplacements?.map(candidate => candidate.userOpHash), transaction_hash: r.transactionHash, actual_native_gas_cost_wei: nativeGas, reasons: r.status === "approval_required" ? r.reasons : undefined, attempts: r.attempts, last_error: ["confirmed", "reverted", "superseded"].includes(r.status) ? undefined : r.lastError };
