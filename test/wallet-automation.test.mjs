@@ -1021,6 +1021,185 @@ test("an approval whose nonce another request used is never rebuilt once that re
   });
 });
 
+/** An approved request at nonce 1, and another request `other` sent on the same nonce and later settled at block 10. */
+async function takenNonceFixture(t, options) {
+  const f = await fixture(t, options), approved = randomUUID(), other = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`;
+  const chain = { nonce: 1n, settled: false };
+  f.chain.state = async () => ({ ...await state(), nonce: chain.nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => blockHash;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => chain.settled && record.requestId === other
+    ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash } : undefined;
+  const approvedArgs = { ...args(approved), to: "0x0000000000000000000000000000000000000003" };
+  const review = async () => (await f.service.review(approved)).records[0];
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "approval_required");
+  await f.service.approve(approved, password, digest(await review()));
+  return { f, approved, other, approvedArgs, review, chain };
+}
+/** Settles `other` and removes it from the live journal, as compaction does, so only a marker can show it used the nonce. */
+async function settleAndArchive({ f, other, chain }) {
+  chain.nonce = 2n; chain.settled = true;
+  assert.equal((await f.service.operation(other)).status, "confirmed");
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    journal.data.records = journal.data.records.filter(r => r.requestId !== other);
+    await journal.save();
+  });
+}
+
+test("a retry interrupted while preparing is marked when another request signs on its nonce", async t => {
+  let crash = false;
+  const c = await takenNonceFixture(t, { checkpoint: async point => {
+    // The process stops right after the retry durably moved the approved request to preparing.
+    if (crash && point === "journal_preparing:directory_flushed") { crash = false; throw new Error("process stopped"); }
+  } });
+  const { f, other, approvedArgs, review } = c;
+  const exact = await review();
+  crash = true;
+  await assert.rejects(f.service.send("transfer", approvedArgs));
+  assert.equal((await review()).status, "preparing");
+  assert.equal((await f.service.send("transfer", args(other))).status, "submitted");
+  assert.equal((await review()).nonceTakenBy, other);
+  await settleAndArchive(c);
+  await assert.rejects(f.service.send("transfer", approvedArgs), { code: "validation_failed" });
+  assert.equal((await review()).userOpHash, exact.userOpHash);
+  assert.equal(f.submissions.length, 1);
+});
+
+test("terminal approval keeps an approval whose nonce another request holds, so send never builds that ID again", async t => {
+  const c = await takenNonceFixture(t), { f, other, approvedArgs, review, chain } = c;
+  assert.equal((await f.service.send("transfer", args(other))).status, "submitted");
+  const exact = await review();
+  // The account nonce is now below the approved bytes, so approval would otherwise clear them as stale.
+  chain.nonce = 0n;
+  await assert.rejects(f.service.approve(c.approved, password, digest(exact)), { code: "operation_pending", message: new RegExp(`^operation_pending: Request ${other} holds the nonce`) });
+  assert.deepEqual((await review()).approval, exact.approval);
+  chain.nonce = 2n; chain.settled = true;
+  assert.equal((await f.service.operation(other)).status, "confirmed");
+  await assert.rejects(f.service.send("transfer", approvedArgs), { code: "validation_failed" });
+  assert.equal((await review()).userOpHash, exact.userOpHash);
+  assert.equal(f.submissions.length, 1);
+});
+
+test("a nonce rollback during the final balance read keeps the exact approval for retry", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state, balances = f.chain.balances.bind(f.chain);
+  const simulate = f.chain.simulate.bind(f.chain);
+  const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  const review = async () => (await f.service.review(id)).records[0];
+  let nonce = 1n, simulated = false;
+  f.chain.state = async () => ({ ...await state(), nonce, deployed: true });
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  await f.service.approve(id, password, digest(await review()));
+  const exact = await review();
+  // The rollback shows from the balance read after simulation, so only the final account read sees it.
+  f.chain.simulate = async validated => { await simulate(validated); simulated = true; };
+  f.chain.balances = async (...input) => { const read = await balances(...input); if (simulated) nonce = 0n; return read; };
+
+  await assert.rejects(f.service.send("transfer", intent), {
+    code: "operation_pending", message: /never a repeat of a recorded request under a new request ID; once it settles, retry this request$/,
+  });
+  const postponed = await review();
+  assert.equal(postponed.status, "approval_required");
+  assert.deepEqual(postponed.approval, exact.approval);
+  assert.equal(f.submissions.length, 0);
+
+  nonce = 1n; simulated = false;
+  f.chain.balances = balances;
+  assert.equal((await f.service.send("transfer", intent)).status, "submitted");
+  assert.equal((await review()).userOpHash, exact.userOpHash);
+});
+
+test("a block a reorg removed under the expired-approval read keeps the request", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state;
+  const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  const review = async () => (await f.service.review(id)).records[0];
+  let missing = false;
+  f.chain.state = async () => {
+    if (missing) { missing = false; throw new ResourceNotFoundRpcError(new Error("Resource not found")); }
+    return { ...await state(), nonce: 1n, deployed: true };
+  };
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  await f.service.approve(id, password, digest(await review()));
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    journal.data.records[0].approval.expiresAt = 1; await journal.save();
+  });
+  const expired = await review();
+  missing = true;
+  await assert.rejects(f.service.send("transfer", intent), { code: "rpc_unavailable" });
+  assert.equal((await review()).status, "approval_required");
+  assert.deepEqual((await review()).approval, expired.approval);
+  // Once the read succeeds, an unchanged operation ends as expired.
+  assert.equal((await f.service.send("transfer", intent)).status, "expired");
+});
+
+test("a review cleared after an account change tells a polling client to retry with the same request ID", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state, simulate = f.chain.simulate.bind(f.chain);
+  const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  const review = async () => (await f.service.review(id)).records[0];
+  let nonce = 1n;
+  f.chain.state = async () => ({ ...await state(), nonce, deployed: true });
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  // A fresh review has its own guidance, and none of this.
+  assert.equal((await f.service.operation(id)).next_action, undefined);
+  await f.service.approve(id, password, digest(await review()));
+  f.chain.simulate = async validated => { await simulate(validated); nonce = 2n; };
+  await assert.rejects(f.service.send("transfer", intent), { code: "approval_required", message: /Account state changed/ });
+  const status = await f.service.operation(id);
+  assert.equal(status.status, "approval_required");
+  assert.match(status.next_action, /Retry with the same request ID to review the current operation/);
+  f.chain.simulate = simulate;
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  assert.equal((await review()).nonce, "2");
+  assert.equal((await f.service.operation(id)).next_action, undefined);
+});
+
+test("rebuilding after a policy change voided the approval clears the nonce marker", async t => {
+  const c = await takenNonceFixture(t), { f, other, approvedArgs, review } = c;
+  assert.equal((await f.service.send("transfer", args(other))).status, "submitted");
+  await settleAndArchive(c);
+  assert.equal((await review()).nonceTakenBy, other);
+  await f.service.configure({ ...limits, maxSlippageBps: 40 }, password, false, digest((await f.service.review()).records));
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "approval_required");
+  const rebuilt = await review();
+  assert.equal(rebuilt.nonce, "2");
+  assert.equal(rebuilt.nonceTakenBy, undefined);
+});
+
+test("an approval without a nonce marker, as an earlier build wrote it, is still not rebuilt once its nonce was used", async t => {
+  const c = await takenNonceFixture(t), { f, other, approvedArgs, review, chain } = c;
+  assert.equal((await f.service.send("transfer", args(other))).status, "submitted");
+  chain.nonce = 2n; chain.settled = true;
+  assert.equal((await f.service.operation(other)).status, "confirmed");
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    delete journal.data.records.find(r => r.requestId === c.approved).nonceTakenBy; await journal.save();
+  });
+  const exact = await review();
+  await assert.rejects(f.service.send("transfer", approvedArgs), { code: "validation_failed" });
+  assert.equal((await review()).userOpHash, exact.userOpHash);
+  assert.equal(f.submissions.length, 1);
+});
+
+test("a lagging read right after simulation keeps the exact approval", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state, simulate = f.chain.simulate.bind(f.chain);
+  const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  const review = async () => (await f.service.review(id)).records[0];
+  let lagging = false;
+  // A lagging RPC answers from an earlier block, which still shows the previous nonce.
+  f.chain.state = async () => ({ ...await state(), ...(lagging ? { nonce: 0n, block: 11n } : { nonce: 1n, block: 12n }), deployed: true });
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  await f.service.approve(id, password, digest(await review()));
+  const exact = await review();
+  f.chain.simulate = async validated => { await simulate(validated); lagging = true; };
+  await assert.rejects(f.service.send("transfer", intent), { code: "rpc_unavailable" });
+  assert.deepEqual((await review()).approval, exact.approval);
+  lagging = false; f.chain.simulate = simulate;
+  assert.equal((await f.service.send("transfer", intent)).status, "submitted");
+  assert.equal((await review()).userOpHash, exact.userOpHash);
+});
+
 test("a block a reorg removed under any snapshot read keeps the exact approval", async t => {
   // -32001 is neither a transport failure nor a disagreement, yet like them it says nothing about the request.
   for (const read of ["first state", "final state", "signing state", "balances"]) {

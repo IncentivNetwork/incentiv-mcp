@@ -327,10 +327,12 @@ export class Journal {
       this.data.records.push(record);
     }
     record.status = status; record.updatedAt = Date.now(); record.sequence = ++this.data.sequence;
-    // Kept on the waiting request, since the signed one may later be archived without its nonce or settle untracked.
+    // Kept on the waiting approval, since the signed one may later be archived without its nonce or settle untracked. A retry
+    // interrupted while preparing still holds its approved bytes. A review never approved may rebuild, so it gets no marker.
     if (status === "signed" && record.intent.kind !== "x402_payment" && record.nonce !== undefined) {
       for (const other of this.data.records) {
-        if (other !== record && other.status === "approval_required" && other.nonce === record.nonce) other.nonceTakenBy = record.requestId;
+        const waiting = other.status === "approval_required" || (other.status === "preparing" && other.operation !== undefined);
+        if (other !== record && waiting && other.approval && other.nonce === record.nonce) other.nonceTakenBy = record.requestId;
       }
     }
     await this.save();

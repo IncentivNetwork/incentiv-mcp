@@ -451,6 +451,7 @@ export class WalletService {
     if (record.intent.kind === "swap") record.deadline = Math.min(Math.floor(Date.now() / 1000), state.timestamp) + SWAP_DEADLINE_SECONDS;
     const built = await this.chain.build(s.envelope, record.intent, state, record.deadline);
     record.operation = userOpToJson(built.op); record.userOpHash = built.userOpHash; record.nonce = built.op.nonce.toString();
+    // A request rebuilt after a policy change voided its approval no longer holds the nonce another request used.
     delete record.nonceTakenBy;
   }
 
@@ -477,10 +478,11 @@ export class WalletService {
   }
 
   private async recheckAccount(
-    s: WalletSession, snapshot: ChainState, refuseChangedAccount: () => Promise<never>,
+    s: WalletSession, snapshot: ChainState, refuseChangedAccount: () => Promise<never>, rolledBack?: (current: ChainState) => Promise<void>,
   ): Promise<ChainState> {
     const current = await this.chain.state(s.envelope).catch(snapshotFault);
     assertSnapshotNotBehind(current, snapshot);
+    if (current.nonce < snapshot.nonce) await rolledBack?.(current);
     if (current.nonce !== snapshot.nonce || current.deployed !== snapshot.deployed) await refuseChangedAccount();
     if (current.block > snapshot.block) await this.chain.assertCanonicalSnapshot(snapshot).catch(rethrowSnapshotError);
     return current;
@@ -561,7 +563,7 @@ export class WalletService {
         const policyDigest = digest(s.envelope.policy);
         if (r.approval && !approvalCoveredByPolicy(r, policyDigest)) delete r.approval;
         if (r.approval && r.approval.expiresAt <= Date.now()) {
-          const state = await this.chain.state(s.envelope).catch((error: unknown) => { throw rpcOutage(error); });
+          const state = await this.chain.state(s.envelope).catch(snapshotFault);
           // Rebuilding is for a stale review only: once another request held or used its nonce, it ends as before.
           if (matchesAccountState(r.operation, state) || nonceUsedHere()) {
             await journal.transition(r, "expired");
@@ -693,7 +695,8 @@ export class WalletService {
         if (reopened) throw waitFor(reopened);
         if (isRegistryIntent(intent)) assertNoPendingRegistry(journal);
         // Balance reads can outlast the snapshot even when the operation will need another review.
-        const signingState = await this.recheckAccount(s, fresh, () => refuseChangedAccount(record));
+        // A rollback here also leaves the exact approval usable once its nonce is current again, as after simulation.
+        const signingState = await this.recheckAccount(s, fresh, () => refuseChangedAccount(record), async rolled => { if (record.approval) await rolledBack(rolled); });
         assertDeploysOnce(fresh.deployed, journal);
         assertSpendPolicyLive(limits, r);
         await assertUsableDeadline(r, signingState);
@@ -1867,9 +1870,18 @@ export class WalletService {
       if (digest(r) !== reviewedDigest) throw new WalletError("approval_required", "Review the current locally validated operation first");
       if (r.reasons?.includes("exposure_limit")) throw new WalletError("policy_denied", "Change exposure limits interactively or reduce wallet funding first");
       if (liveTest && (r.intent.kind !== "transfer" || r.intent.gasToken !== "native" || r.replacement)) throw new WalletError("policy_denied", "Funded test approval only permits a transfer with native gas and no replacement");
+      // Clearing an approval lets send build the request again. Once another request of this wallet held or used its nonce,
+      // the agent may already have sent the operation under a new request ID, so the approval is kept and the ID refused.
+      const keepUsedApproval = () => {
+        if (!r.approval) return;
+        const taken = approvedNonceTaker(journal, r, policyDigest);
+        if (taken) throw nonceTakenError(taken);
+        if (r.nonceTakenBy) throw new WalletError("operation_pending", nonceUsedByAction(r.nonceTakenBy));
+      };
       const usableUntil = r.deadline ? (r.deadline - MIN_SWAP_REMAINING_SECONDS) * 1000 : Infinity;
       const clearUnsignedApproval = async () => {
         if (r.status !== "approval_required" || !r.approval) return;
+        keepUsedApproval();
         delete r.approval;
         r.sequence = ++journal.data.sequence;
         await journal.save();
@@ -1881,6 +1893,7 @@ export class WalletService {
       };
       const refuseStaleReview = async (reason: string): Promise<never> => {
         if (retry) throw new WalletError("operation_pending", "Account state changed. Check the signed request status and reconcile its nonce before retrying");
+        keepUsedApproval();
         clearUnsignedReview(r);
         r.sequence = ++journal.data.sequence;
         await journal.save();
@@ -2518,6 +2531,8 @@ function approvedNonceTaker(journal: Journal, record: OperationRecord, policyDig
 /** Why a request whose exact approval was built on the nonce `taken` holds or used can never be sent under its own ID. */
 const nonceTakenAction = (taken: OperationRecord) => `Request ${taken.requestId} ${holdsMainNonce(taken) ? "holds" : "used"} the nonce this request was built on, so this request can never be sent. Send this operation under a new request ID instead.`;
 const nonceTakenError = (taken: OperationRecord) => new WalletError("operation_pending", nonceTakenAction(taken));
+/** Why terminal approval keeps an approval whose nonce a request since gone from the live journal was signed on. */
+const nonceUsedByAction = (requestId: string) => `Request ${requestId} was signed on the nonce this request was built on, so this request is not built again. Send this operation under a new request ID instead.`;
 
 /**
  * Why a caller that cannot fill an unused account nonce itself waits for `waiting`, which holds a nonce above it. A
@@ -2660,6 +2675,7 @@ function x402Result(r: OperationRecord) {
   return { ...result(r), intent: { kind: r.intent.kind, amount: formatUnits(BigInt(r.intent.amount), USDC_DECIMALS), asset: "USDC", pay_to: r.intent.to, gas_token: r.intent.gasToken, scheme: X402_SCHEME, ...x402, maxAmount: formatUnits(BigInt(x402.maxAmount), USDC_DECIMALS) } };
 }
 
+const STALE_REVIEW_ACTION = "The reviewed operation no longer matches the account, its fee or its deadline. Retry with the same request ID to review the current operation.";
 const REGISTRY_EVENT_MISSING_ACTION = "The operation succeeded on-chain but its registry event was not found. Check get_agent_registry_status before relying on this change.";
 
 function archivedMainResult(record: ArchivedMainOperation) {
@@ -2698,10 +2714,12 @@ function result(r: OperationRecord, taken?: OperationRecord, expired = false) {
   // Another request holds or used the nonce this one's approved bytes were built on, so retrying this request ID can never
   // send it, whatever error the last attempt recorded: the refusal that says so comes before the record is touched.
   const nonceTaken = r.status === "approval_required" ? taken : undefined;
+  // A review cleared because the account, fee or deadline changed keeps its bytes but no reasons; retrying reviews it again.
+  const staleReview = r.status === "approval_required" && !r.approval && !r.nonceTakenBy && r.operation !== undefined && r.reviewPolicyDigest === undefined;
   const lapsed = unsignedReviewLapsed(r, Date.now());
   return { request_id: r.requestId, ...(r.externalUserOpHash ? { external_user_op_hash: r.externalUserOpHash } : {}), intent, registry_error: registryError, ...(policyExpired ? { next_action: `Have the user renew the local wallet policy with incentiv-mcp setup, then retry with the same request ID${r.intent.kind === "link_agent" ? " while the Portal approval is still valid" : ""}.` }
     : lapsed ? { next_action: LAPSED_REVIEW_ACTION } : eventMissing ? { next_action: REGISTRY_EVENT_MISSING_ACTION } : registryError ? { next_action: registryNextAction(r.intent.kind, registryError) } : nonceTaken ? { next_action: nonceTakenAction(nonceTaken) } : interrupted ? { next_action: `${r.lastError === "registry_factory_not_allowed" ? "The Agent Registry does not currently allow this account's factory. Retry with the same request ID once it does, while the Portal approval is still valid" : r.lastError === "registry_parent_not_eligible" ? "The Agent Registry does not currently accept this Portal account as a parent. Retry with the same request ID once it does, while the Portal approval is still valid"
       : r.lastError === "registry_limit_reached" ? "This Portal account has reached its agent limit. Retry with the same request ID if the limit changes, while the Portal approval is still valid"
       : r.lastError === "operation_pending" ? "Check the pending operation with get_agent_operation and retry with the same request ID once it settles. If an earlier account nonce is unused, nothing settles until a request the user needs uses that nonce"
-      : r.lastError === "registry_approval_outlasts_policy" ? "The Portal approval lasts past the local wallet policy's expiry. Once the user renews the policy with incentiv-mcp setup, retry with the same request ID while the Portal approval is still valid" : "A temporary RPC failure interrupted this request. Retry with the same request ID"}${r.reasons?.length ? "." : "; terminal approval is not needed."}` } : {}), status: r.status, user_op_hash: r.userOpHash, replacement_user_op_hash: signedReplacement?.userOpHash, ...(r.settledReplacementHash ? { settled_replacement_user_op_hash: r.settledReplacementHash } : {}), replacement_review_user_op_hash: ownsNonce(r.status) && !r.replacement?.signed ? r.replacement?.userOpHash : undefined, prior_replacement_user_op_hash: r.priorReplacement?.userOpHash, prior_native_replacement_hashes: r.priorNativeReplacements?.map(candidate => candidate.userOpHash), transaction_hash: r.transactionHash, actual_native_gas_cost_wei: nativeGas, reasons: r.status === "approval_required" ? r.reasons : undefined, attempts: r.attempts, last_error: ["confirmed", "reverted", "superseded"].includes(r.status) ? undefined : r.lastError };
+      : r.lastError === "registry_approval_outlasts_policy" ? "The Portal approval lasts past the local wallet policy's expiry. Once the user renews the policy with incentiv-mcp setup, retry with the same request ID while the Portal approval is still valid" : "A temporary RPC failure interrupted this request. Retry with the same request ID"}${r.reasons?.length ? "." : "; terminal approval is not needed."}` } : staleReview ? { next_action: STALE_REVIEW_ACTION } : {}), status: r.status, user_op_hash: r.userOpHash, replacement_user_op_hash: signedReplacement?.userOpHash, ...(r.settledReplacementHash ? { settled_replacement_user_op_hash: r.settledReplacementHash } : {}), replacement_review_user_op_hash: ownsNonce(r.status) && !r.replacement?.signed ? r.replacement?.userOpHash : undefined, prior_replacement_user_op_hash: r.priorReplacement?.userOpHash, prior_native_replacement_hashes: r.priorNativeReplacements?.map(candidate => candidate.userOpHash), transaction_hash: r.transactionHash, actual_native_gas_cost_wei: nativeGas, reasons: r.status === "approval_required" ? r.reasons : undefined, attempts: r.attempts, last_error: ["confirmed", "reverted", "superseded"].includes(r.status) ? undefined : r.lastError };
 }
