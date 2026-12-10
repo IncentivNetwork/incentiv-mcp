@@ -1424,13 +1424,32 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       }
       const signed = signedTransactionDetails(args.signed_transaction);
       const expected = signed?.hash;
-      // A transaction with a chain ID can be mined only on that chain, even when it was sent to another one, so its link
-      // follows the signature. A chain this server has no explorer for gets no link; an unprotected one follows the request.
-      const signedOn = signed?.chainId;
-      const signedRemote = signedOn === undefined ? undefined : Object.values(REMOTE_CHAINS).find(chain => chain.chainId === signedOn);
-      const explorerTx = (hash: Hex): string | undefined => signedOn === undefined
-        ? (remote ? remote.explorerTx(hash) : ctx.explorerTx(hash))
-        : signedOn === cfg.identity.chainId ? ctx.explorerTx(hash) : signedRemote?.explorerTx(hash);
+      const explorerTx = (hash: Hex) => remote ? remote.explorerTx(hash) : ctx.explorerTx(hash);
+      // A transaction with a chain ID can be mined only on that chain, and a node of another chain may still answer with
+      // its hash, so bytes signed for another chain are never sent. An earlier send of them may have been mined where they
+      // were signed, so the reply names that chain, and links it only when exactly one configured network has its ID.
+      const selectedChainId = remote ? remote.chainId : cfg.identity.chainId;
+      if (signed?.chainId !== undefined && signed.chainId !== selectedChainId) {
+        const signedOn = signed.chainId;
+        const matches: [string, (hash: Hex) => string][] = [
+          ...(signedOn === cfg.identity.chainId ? [["incentiv", (hash: Hex) => ctx.explorerTx(hash)] as [string, (hash: Hex) => string]] : []),
+          ...Object.entries(REMOTE_CHAINS).filter(([, chain]) => chain.chainId === signedOn).map(([name, chain]): [string, (hash: Hex) => string] => [name, chain.explorerTx]),
+        ];
+        const only = matches.length === 1 ? matches[0] : undefined;
+        const where = `chain ${signedOn}`;
+        return { ...ok({
+          status: "Wrong chain: nothing was sent",
+          signed_chain_id: signedOn,
+          selected_chain: `${remote ? remote.name : cfg.identity.name} (chain ${selectedChainId})`,
+          transaction_hash: signed.hash,
+          explorer: only?.[1](signed.hash),
+          next_step: `These bytes were signed for ${where}, so this server did not send them to the selected chain. If they were sent before, check the transaction hash on ${where} first. ` + (only
+            ? `To send them, call broadcast_transaction with chain "${only[0]}".`
+            : matches.length
+              ? `More than one configured network has ${where}, so this server cannot tell which one to use; send them with a client for that chain.`
+              : `No configured network has ${where}; send them with a client for that chain.`),
+        }), isError: true };
+      }
       let attempted = false;
       let rpcError: string | undefined;
       /** Set when the node explicitly refused this attempt. An earlier send of the same bytes may still be mined. */
