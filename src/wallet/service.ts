@@ -463,7 +463,7 @@ export class WalletService {
       if (error instanceof WalletError && error.code === "simulation_failed") {
         await beforeStaleCheck?.();
         // A rejection may arrive before the normal post-simulation account check.
-        const fresh = await this.chain.state(s.envelope).catch((error: unknown) => { throw rpcOutage(error); });
+        const fresh = await this.chain.state(s.envelope).catch((error: unknown) => { if (snapshotFailure(error)) snapshotFault(error); throw rpcOutage(error); });
         // A lagging RPC can both reject the current nonce and still show the previous one.
         assertSnapshotNotBehind(fresh, state);
         if (validated.op.nonce !== fresh.nonce || Boolean(validated.op.factory) === fresh.deployed) await refuseStaleReview("Account state changed");
@@ -478,7 +478,7 @@ export class WalletService {
   private async recheckAccount(
     s: WalletSession, snapshot: ChainState, refuseChangedAccount: () => Promise<never>,
   ): Promise<ChainState> {
-    const current = await this.chain.state(s.envelope);
+    const current = await this.chain.state(s.envelope).catch(snapshotFault);
     assertSnapshotNotBehind(current, snapshot);
     if (current.nonce !== snapshot.nonce || current.deployed !== snapshot.deployed) await refuseChangedAccount();
     if (current.block > snapshot.block) await this.chain.assertCanonicalSnapshot(snapshot).catch(rethrowSnapshotError);
@@ -558,7 +558,8 @@ export class WalletService {
         if (r.approval && !approvalCoveredByPolicy(r, policyDigest)) delete r.approval;
         if (r.approval && r.approval.expiresAt <= Date.now()) {
           const state = await this.chain.state(s.envelope).catch((error: unknown) => { throw rpcOutage(error); });
-          if (matchesAccountState(r.operation, state)) {
+          // Rebuilding is for a stale review only: once another request held or used its nonce, it ends as before.
+          if (matchesAccountState(r.operation, state) || takenBy()) {
             await journal.transition(r, "expired");
             return result(r);
           }
@@ -663,7 +664,7 @@ export class WalletService {
         if (hasUnapprovedViolations(r, assessment)) {
           let reviewState = state;
           if (retryingReview) {
-            reviewState = await this.chain.state(s.envelope);
+            reviewState = await this.chain.state(s.envelope).catch(snapshotFault);
             assertSnapshotNotBehind(reviewState, state);
             if (!matchesAccountState(r.operation, reviewState)) await refuseChangedAccount(r);
             // Approval would only refuse a review whose fee cap the base fee has already passed.

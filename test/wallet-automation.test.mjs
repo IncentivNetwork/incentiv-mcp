@@ -940,17 +940,66 @@ test("a simulation refusal whose nonce recheck the RPCs cannot answer keeps the 
   }
 });
 
+test("a block a reorg removed while an unapproved retry rechecks its review keeps the review", async t => {
+  const f = await fixture(t), id = randomUUID(), state = f.chain.state, simulate = f.chain.simulate.bind(f.chain);
+  const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  const review = async () => (await f.service.review(id)).records[0];
+  let armed = false, simulated = false;
+  f.chain.state = async () => {
+    if (armed && simulated) { armed = false; throw new ResourceNotFoundRpcError(new Error("Resource not found")); }
+    return { ...await state(), nonce: 1n, deployed: true };
+  };
+  f.chain.simulate = async validated => { await simulate(validated); simulated = true; };
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  const reviewed = await review();
+  armed = true; simulated = false;
+  await assert.rejects(f.service.send("transfer", intent), { code: "rpc_unavailable" });
+  // The request is not failed: the next retry returns the same review.
+  assert.equal((await review()).status, "approval_required");
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  const kept = await review();
+  assert.deepEqual(kept.reasons, reviewed.reasons);
+  assert.equal(kept.userOpHash, reviewed.userOpHash);
+});
+
+test("an expired approval whose nonce another request used ends as expired, never rebuilt", async t => {
+  const f = await fixture(t), approved = randomUUID(), other = randomUUID(), state = f.chain.state;
+  const blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 1n, settled = false;
+  f.chain.state = async () => ({ ...await state(), nonce, block: 12n, deployed: true });
+  f.chain.canonicalBlockHash = async () => blockHash;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.receipt = async record => settled && record.requestId === other
+    ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n, blockNumber: 10n, blockHash } : undefined;
+  const approvedArgs = { ...args(approved), to: "0x0000000000000000000000000000000000000003" };
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "approval_required");
+  await f.service.approve(approved, password, digest((await f.service.review(approved)).records[0]));
+  // Another request is built on the same nonce and confirms on it.
+  assert.equal((await f.service.send("transfer", args(other))).status, "submitted");
+  nonce = 2n; settled = true;
+  assert.equal((await f.service.operation(other)).status, "confirmed");
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    journal.data.records.find(r => r.requestId === approved).approval.expiresAt = 1;
+    await journal.save();
+  });
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "expired");
+  assert.equal(f.submissions.length, 1);
+});
+
 test("a block a reorg removed under any snapshot read keeps the exact approval", async t => {
   // -32001 is neither a transport failure nor a disagreement, yet like them it says nothing about the request.
-  for (const read of ["first state", "final state", "balances"]) {
+  for (const read of ["first state", "final state", "signing state", "balances"]) {
     const f = await fixture(t), id = randomUUID(), state = f.chain.state, balances = f.chain.balances.bind(f.chain);
     const simulate = f.chain.simulate.bind(f.chain);
     const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
     const review = async () => (await f.service.review(id)).records[0];
-    let armed = false, simulated = false;
+    let armed = false, simulated = false, afterSimulation = 0;
     const missing = () => { armed = false; return new ResourceNotFoundRpcError(new Error("Resource not found")); };
     f.chain.state = async () => {
-      if (armed && (read === "first state" || (read === "final state" && simulated))) throw missing();
+      const reads = armed && simulated ? ++afterSimulation : 0;
+      // The signing state is the account recheck after the balance reads, the second read after simulation.
+      if (armed && (read === "first state" || (read === "final state" && reads === 1) || (read === "signing state" && reads === 2))) throw missing();
       return { ...await state(), nonce: 1n, deployed: true };
     };
     f.chain.balances = async (...input) => {
@@ -961,7 +1010,7 @@ test("a block a reorg removed under any snapshot read keeps the exact approval",
     assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
     await f.service.approve(id, password, digest(await review()));
     const exact = await review();
-    armed = true; simulated = false;
+    armed = true; simulated = false; afterSimulation = 0;
 
     await assert.rejects(f.service.send("transfer", intent), { code: "rpc_unavailable" }, read);
     const postponed = await review();
