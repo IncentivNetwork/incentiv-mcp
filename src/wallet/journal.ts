@@ -1,3 +1,4 @@
+import { MAX_RECORDED_X402_TERMS_CHARS } from "../x402/request.js";
 import { registryApprovalSchema } from "../agent-registry.js";
 import { createHmac, hkdfSync, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
@@ -18,19 +19,23 @@ const hash = z.string().regex(/^0x[0-9a-f]{64}$/);
  */
 export const x402IntentSchema = z.strictObject({
   url: z.string().max(2048), origin: z.string().max(256), method: z.enum(["GET", "POST"]), request: hash, maxAmount: uint,
-  accepted: z.string().max(8192), resource: z.string().max(8192).optional(),
+  accepted: z.string().max(MAX_RECORDED_X402_TERMS_CHARS), resource: z.string().max(MAX_RECORDED_X402_TERMS_CHARS).optional(),
   paymentId: hash, validUntil: z.number().int().positive(),
 });
 export const intentSchema = z.strictObject({
-  intentSchemaVersion: z.literal(1), kind: z.enum(["transfer", "swap", "link_agent", "unlink_agent", "x402_payment"]),
+  intentSchemaVersion: z.literal(1), kind: z.enum(["transfer", "swap", "link_agent", "unlink_agent", "revoke_agent_consent", "x402_payment"]),
   token: tokenId, amount: uint, gasToken: tokenId, to: address.optional(),
   tokenOut: tokenId.optional(), minimumOut: uint.optional(), slippageBps: z.number().int().min(0).max(1000),
   feeTier: z.number().int().min(1).max(1_000_000),
-  registryParent: address.optional(), registryApproval: registryApprovalSchema.optional(),
+  registryParent: address.optional(), registryNonce: uint.optional(), registryApproval: registryApprovalSchema.optional(),
   x402: x402IntentSchema.optional(),
 }).superRefine((intent, ctx) => {
   if (intent.kind === "x402_payment" ? (!intent.x402 || !intent.to || intent.token === "native" || intent.tokenOut !== undefined || intent.minimumOut !== undefined || BigInt(intent.amount) > BigInt(intent.x402.maxAmount)) : intent.x402 !== undefined) {
     ctx.addIssue({ code: "custom", message: "Invalid x402 intent" });
+  }
+  if (intent.kind === "revoke_agent_consent" ? intent.registryNonce === undefined || intent.token !== "native" || intent.gasToken !== "native" ||
+    intent.amount !== "0" || intent.to !== undefined || intent.tokenOut !== undefined || intent.minimumOut !== undefined : intent.registryNonce !== undefined) {
+    ctx.addIssue({ code: "custom", message: "Invalid consent revocation intent" });
   }
   const registry = intent.kind === "link_agent" || intent.kind === "unlink_agent";
   if (registry ? (!intent.registryParent || intent.amount !== "0" || intent.token !== intent.gasToken || intent.to !== undefined || intent.tokenOut !== undefined || intent.minimumOut !== undefined || (intent.kind === "link_agent" ? !intent.registryApproval : !!intent.registryApproval)) : (intent.registryParent !== undefined || intent.registryApproval !== undefined)) {
@@ -60,7 +65,8 @@ const recordSchema = z.strictObject({
   // carries the same payload. Chosen once the operation is built, so they never cost a payment that fits without them.
   x402Extensions: z.string().max(X402_EXTENSIONS_MAX_CHARS).optional(),
   reservation: z.record(tokenId, uint), consumed: z.record(tokenId, uint).optional(), consumedAt: z.number().int().optional(),
-  reasons: z.array(z.string()).optional(), lastError: z.string().optional(),
+  reasons: z.array(z.string()).optional(), reviewDailyLimitAssets: z.array(tokenId).optional(),
+  reviewPolicyDigest: hash.optional(), lastError: z.string().optional(),
   approval: z.strictObject({
     intentHash: hash, userOpHash: hash, expiresAt: z.number().int(), operationDigest: hash,
     policyDigest: hash.optional(),
@@ -161,10 +167,15 @@ function archiveMainOperation(record: OperationRecord, now: number): ArchivedMai
 }
 export const journalSchema = z.strictObject({
   schemaVersion: z.literal(1), walletId: z.string().uuid(), networkId: hash, manifestId: hash,
+  agentConsents: z.array(z.strictObject({ registry: address, parent: address, nonce: uint, deadline: uint, digest: hash })).max(256).optional(),
   approvedManifestIds: z.array(hash).optional(),
   mainArchive: z.array(mainArchiveSchema).optional(),
   approvedNetworkIds: z.array(hash).optional(),
   implementationUpgrade: z.strictObject({ previousManifestId: hash, manifestId: hash }).optional(),
+  x402Flights: z.array(z.strictObject({
+    requestId: z.string().uuid(), token: z.string().uuid(), owner: z.string().uuid().optional(),
+    pid: z.number().int().positive(), host: z.string().min(1), startedAt: z.number().int().positive().optional(),
+  })).max(64).optional(),
   sequence: z.number().int().nonnegative(), records: z.array(recordSchema),
   probes: z.array(probeSchema).optional(),
   archived: z.array(archivedSchema).optional(),
@@ -182,7 +193,8 @@ const transitions: Record<OperationRecord["status"], string[]> = {
   // A nonce consumed externally may need reconciliation even if its local candidate was recorded as unsent.
   signed: ["submitting", "superseding", "expired", "submission_unknown", "superseded"],
   // Back to its earlier status only when the last check before the outbound request or broadcast refused it, so it never left.
-  submitting: ["submitted", "submission_unknown", "signed"],
+  // An x402 cancellation can be signed, or a receipt can arrive, while the seller is responding.
+  submitting: ["submitted", "submission_unknown", "signed", "superseding", "confirmed", "reverted"],
   submitted: ["confirmed", "reverted", "submission_unknown", "superseding", "superseded"],
   submission_unknown: ["submitting", "submitted", "confirmed", "reverted", "superseding", "superseded"],
   superseding: ["confirmed", "reverted", "superseded"],
@@ -191,7 +203,7 @@ const transitions: Record<OperationRecord["status"], string[]> = {
   failed: [], cancelled: [], expired: [], superseded: ["superseding", "submission_unknown"],
 };
 /** The moves above that only an x402 payment may make. */
-const X402_ONLY_TRANSITIONS = ["signed>expired", "confirmed>submitted"];
+const X402_ONLY_TRANSITIONS = ["signed>expired", "submitting>superseding", "submitting>confirmed", "submitting>reverted", "confirmed>submitted"];
 
 /** A review nobody approves is dropped a day after it was first recorded. Retries do not extend this. */
 export const UNSIGNED_RETENTION_MS = 86_400_000;
@@ -240,6 +252,10 @@ export class Journal {
     if (data.walletId !== wallet.walletId || !journalApprovesNetwork(data, wallet.networkIdentity.networkId) || !journalApprovesManifest(data, wallet.approvedCapabilityManifestId)) throw new WalletError("wallet_recovery_required", "Journal identity mismatch");
     const upgrade = data.implementationUpgrade;
     if (upgrade && (data.networkId !== PREVIOUS_ACCOUNT_NETWORK_ID || !data.approvedNetworkIds?.includes(CURRENT_ACCOUNT_NETWORK_ID) || !journalApprovesManifest(data, upgrade.previousManifestId) || !journalApprovesManifest(data, upgrade.manifestId))) throw new WalletError("wallet_recovery_required", "Invalid implementation upgrade history");
+    const flights = data.x402Flights ?? [];
+    if (new Set(flights.map(flight => flight.requestId)).size !== flights.length || new Set(flights.map(flight => flight.token)).size !== flights.length) {
+      throw new WalletError("wallet_recovery_required", "Invalid x402 request ownership");
+    }
     const ids = new Set();
     for (const record of data.records) {
       const manifest = record.manifestId ?? data.manifestId;

@@ -157,6 +157,8 @@ function opToWire(op: UserOp): Record<string, string> {
 
 /** The bundler could not be reached or answered with a server error, so the call says nothing about the operation itself. */
 export class BundlerUnavailableError extends Error {}
+/** The bundler rejected this operation while estimating its gas. */
+export class BundlerEstimateRejectedError extends Error {}
 /**
  * JSON-RPC errors that reflect the bundler's own state, not the operation: internal error, limit exceeded, and
  * ERC-4337's -32504, a throttled or banned paymaster, factory or aggregator.
@@ -231,6 +233,9 @@ export async function bundlerRpc(ctx: Ctx, method: string, params: unknown[], si
     } else if (BUNDLER_RETRYABLE_CODES.includes(code) && !revert) {
       throw new BundlerUnavailableError(message);
     }
+    if (method === "eth_estimateUserOperationGas" && (BUNDLER_REJECTION_CODES.includes(code) || revert)) {
+      throw new BundlerEstimateRejectedError(message);
+    }
     throw new Error(message);
   }
   if (!("result" in body)) throw new BundlerUnavailableError("Bundler answer omitted its RPC result");
@@ -255,7 +260,7 @@ export interface FeeData {
   baseFeePerGas: bigint;
 }
 
-export async function getFees(ctx: Ctx): Promise<FeeData> {
+export async function getFees(ctx: Pick<Ctx, "client" | "config">): Promise<FeeData> {
   const block = await ctx.client.getBlock();
   const base = block.baseFeePerGas ?? 12_600_000_000_000n;
   const tip = 1_000_000_000n; // 1 gwei
@@ -273,7 +278,7 @@ export interface PaymasterConfig {
 const pmConfigCache = new WeakMap<Ctx["config"], { at: number; cfg: PaymasterConfig }>();
 
 /** The paymaster's settings, read again once older than `maxAgeMs`. */
-export async function getPaymasterConfig(ctx: Ctx, maxAgeMs = 300_000): Promise<PaymasterConfig> {
+export async function getPaymasterConfig(ctx: Pick<Ctx, "client" | "config">, maxAgeMs = 300_000): Promise<PaymasterConfig> {
   const cached = pmConfigCache.get(ctx.config);
   if (cached && Date.now() - cached.at < maxAgeMs) return cached.cfg;
   const pm = ctx.config.manifest.contracts.unifiedTokenPaymaster.address;
@@ -300,7 +305,7 @@ export function billableGas(cfg: PaymasterConfig, limits: { callGasLimit: bigint
  * USDC, so the price does not move with the base fee.
  */
 export async function requiredPaymentUsdc(
-  ctx: Ctx,
+  ctx: Pick<Ctx, "client" | "config">,
   cfg: PaymasterConfig,
   limits: { callGasLimit: bigint; preVerificationGas: bigint },
 ): Promise<bigint> {
@@ -312,7 +317,7 @@ export async function requiredPaymentUsdc(
   }) as Promise<bigint>;
 }
 
-async function quoteExactOutputToWcent(ctx: Ctx, tokenIn: Address, fee: number, wcentOut: bigint): Promise<bigint> {
+async function quoteExactOutputToWcent(ctx: Pick<Ctx, "client" | "config">, tokenIn: Address, fee: number, wcentOut: bigint): Promise<bigint> {
   const [amountIn] = await ctx.client.readContract({
     address: ctx.config.manifest.contracts.quoter.address,
     abi: quoterAbi,
@@ -322,7 +327,7 @@ async function quoteExactOutputToWcent(ctx: Ctx, tokenIn: Address, fee: number, 
   return amountIn;
 }
 
-async function quoteExactInputToWcent(ctx: Ctx, tokenIn: Address, fee: number, amountIn: bigint): Promise<bigint> {
+async function quoteExactInputToWcent(ctx: Pick<Ctx, "client" | "config">, tokenIn: Address, fee: number, amountIn: bigint): Promise<bigint> {
   const [amountOut] = await ctx.client.readContract({
     address: ctx.config.manifest.contracts.quoter.address,
     abi: quoterAbi,
@@ -341,7 +346,7 @@ const QUOTE_MARGIN_PERCENT = 102n;
  * allowlist and quote to that WCENT through its default pool.
  */
 export async function computeGasTokenAmount(
-  ctx: Ctx,
+  ctx: Pick<Ctx, "client" | "config">,
   cfg: PaymasterConfig,
   token: TokenInfo,
   requiredUsdc: bigint,
@@ -584,37 +589,54 @@ export function userOpFromJson(j: Record<string, unknown>): UserOp {
 }
 
 /** Submit a signed user operation to the bundler. */
-export async function broadcastUserOp(ctx: Ctx, op: UserOp): Promise<Hex> {
+export async function broadcastUserOp(ctx: Ctx, op: UserOp, signal?: AbortSignal): Promise<Hex> {
   if (!op.signature || op.signature === "0x") {
     throw new Error("user_operation has no signature — sign the userOpHash client-side first.");
   }
-  const result = await bundlerRpc(ctx, "eth_sendUserOperation", [opToWire(op), ctx.config.identity.entryPoint.address]);
+  signal?.throwIfAborted();
+  const result = await bundlerRpc(ctx, "eth_sendUserOperation", [opToWire(op), ctx.config.identity.entryPoint.address], signal);
   return result as Hex;
 }
 
 /** Keep the public broadcast tool's total budget below the MCP SDK's 60-second request timeout. */
-export const USER_OP_BROADCAST_TIMEOUT_MS = 45_000;
+export const BROADCAST_TIMEOUT_MS = 45_000;
 
-/** Use provider data only to locate a bundle. Its outcome comes from the canonical EntryPoint event. */
-export async function waitForUserOp(ctx: Ctx, op: UserOp, userOpHash: Hex, timeoutMs = USER_OP_BROADCAST_TIMEOUT_MS) {
-  if (timeoutMs <= 0) return;
+/** Stop waiting and abort outstanding RPCs at the broadcast deadline or when the caller cancels. */
+export async function withBroadcastDeadline<T>(
+  run: (signal: AbortSignal) => Promise<T>,
+  timeoutMs = BROADCAST_TIMEOUT_MS,
+  requestSignal?: AbortSignal,
+) {
+  if (timeoutMs <= 0 || requestSignal?.aborted) return;
   const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<undefined>(resolve => {
-    timer = setTimeout(() => { controller.abort(); resolve(undefined); }, timeoutMs);
+  let stop!: () => void;
+  const stopped = new Promise<undefined>(resolve => {
+    stop = () => { resolve(undefined); controller.abort(); };
   });
+  const timer = setTimeout(stop, timeoutMs);
+  requestSignal?.addEventListener("abort", stop, { once: true });
   try {
-    return await Promise.race([pollUserOp(ctx, op, userOpHash, controller.signal), deadline]);
+    return await Promise.race([run(controller.signal), stopped]);
   } finally {
     clearTimeout(timer);
+    requestSignal?.removeEventListener("abort", stop);
     controller.abort();
   }
 }
 
+export function broadcastRpcClient(url: string, signal: AbortSignal) {
+  return createPublicClient({
+    transport: http(url, { fetchOptions: { redirect: "error", signal }, timeout: 20_000, retryCount: 0 }),
+  });
+}
+
+/** Use provider data only to locate a bundle. Its outcome comes from the canonical EntryPoint event. */
+export function waitForUserOp(ctx: Ctx, op: UserOp, userOpHash: Hex, timeoutMs = BROADCAST_TIMEOUT_MS, requestSignal?: AbortSignal) {
+  return withBroadcastDeadline(signal => pollUserOp(ctx, op, userOpHash, signal), timeoutMs, requestSignal);
+}
+
 async function pollUserOp(ctx: Ctx, op: UserOp, userOpHash: Hex, signal: AbortSignal) {
-  const clients = [ctx.client, ...ctx.config.endpoints.rpcUrls.slice(1).map(url =>
-    createPublicClient({ transport: http(url, { fetchOptions: { redirect: "error" }, timeout: 20_000, retryCount: 0 }) }),
-  )];
+  const clients = ctx.config.endpoints.rpcUrls.map(url => broadcastRpcClient(url, signal));
   const entryPoint = ctx.config.identity.entryPoint.address;
   const checked = new Map<Hex, ReturnType<typeof verifiedUserOperationReceipt>>();
   const verify = async (hint: unknown) => {

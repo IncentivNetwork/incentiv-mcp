@@ -40,7 +40,9 @@ export async function backupWallet(config: Config, store: WalletStore, out: stri
     if (journal.data.records.some(r => ownsNonce(r.status))) throw new WalletError("operation_pending", "Reconcile all nonce-owning operations before backup");
     const header = headerSchema.parse({ schemaVersion: 1, kdf: { name: "scrypt", N: 131072, r: 8, p: 1, dkLen: 32, salt: randomBytes(16).toString("base64") }, cipher: { name: "AES-256-GCM", nonce: randomBytes(12).toString("base64") } });
     const key = await scrypt(recovery, Buffer.from(header.kdf.salt, "base64"));
-    const plaintext = Buffer.from(canonicalJson({ envelope: s.envelope, wrappingKey: s.wrappingKey.toString("base64"), journal: journal.data }));
+    // Process ownership is local to this running wallet. Keep durable POST evidence, but never export an active claim.
+    const { x402Flights: _flights, ...portable } = journal.data;
+    const plaintext = Buffer.from(canonicalJson({ envelope: s.envelope, wrappingKey: s.wrappingKey.toString("base64"), journal: portable }));
     try {
       const cipher = createCipheriv("aes-256-gcm", key, Buffer.from(header.cipher.nonce, "base64"));
       cipher.setAAD(Buffer.from(canonicalJson(header)));
@@ -88,6 +90,7 @@ export async function restoreWallet(config: Config, store: WalletStore, input: s
     }
     return await store.restore({ ...snapshot, initialize: async (directory, wrappingKey, envelope) => {
       const data: JournalData = structuredClone(snapshot.journal);
+      delete data.x402Flights;
       // Unsigned approvals are not portable authorizations. Keep them as cancelled history until they lapse like an unapproved review.
       for (const r of data.records) if (r.status === "preparing" || r.status === "approval_required") {
         r.status = "cancelled"; delete r.approval; r.sequence = ++data.sequence; r.updatedAt = Date.now();

@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmod, link, mkdtemp, readFile, readdir, realpath, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import fs, { chmod, link, mkdtemp, readFile, readdir, realpath, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -208,6 +210,42 @@ test("a stale timestamp does not authorize stealing a live process's creation lo
   await utimes(path, old, old);
   await assert.rejects(creationLock(f.root, 1), { code: "wallet_recovery_required" });
   assert.equal(await exists(path), true);
+});
+
+test("creation lock retries Windows sharing errors during acquisition only on Windows", async t => {
+  const f = await fixture(t);
+  await privateDirectory(f.root);
+  const path = join(f.root, "wallet.create.lock");
+  const { open, lstat } = fs;
+  let opens = 0, stats = 0;
+  const sharingError = (code, syscall) => Object.assign(new Error("Sharing violation"), { code, syscall });
+  const openMock = t.mock.method(fs, "open", async (file, flags, ...args) => {
+    if (file === path && typeof flags === "number" && (flags & constants.O_EXCL) && ++opens <= 2) {
+      throw sharingError(opens === 1 ? "EPERM" : "EBUSY", "open");
+    }
+    return open(file, flags, ...args);
+  });
+  const statMock = t.mock.method(fs, "lstat", async (file, ...args) => {
+    if (file === path && ++stats === 1) throw sharingError("EPERM", "lstat");
+    return lstat(file, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    if (process.platform === "win32") {
+      const lock = await creationLock(f.root);
+      await lock.release();
+      assert.equal(opens, 3);
+      assert.ok(stats >= 2);
+    } else {
+      await assert.rejects(creationLock(f.root), { code: "EPERM", syscall: "open" });
+      assert.equal(opens, 1);
+      assert.equal(stats, 0);
+    }
+  } finally {
+    openMock.mock.restore();
+    statMock.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 function worker(root, crashAt = "") {
