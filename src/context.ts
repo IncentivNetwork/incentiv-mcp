@@ -24,7 +24,7 @@ export interface TokenInfo {
   decimals: number;
   /** USD price reported by the explorer, when available. */
   price?: number;
-  /** Holder count, used to disambiguate duplicate symbols. */
+  /** Holder count, used only to order the candidates of an ambiguous symbol. */
   holders?: number;
 }
 
