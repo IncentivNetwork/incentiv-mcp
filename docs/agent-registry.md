@@ -73,11 +73,13 @@ tracked parents, registry nonce, and native gas cost, type `REVOKE`, then enter
 your administration passphrase. Revocation requires an enabled wallet, enough native
 CENT to cover maximum gas, and a local policy with a native token entry and
 sufficient gas-payment, daily, exposure, and overall gas limits. The passphrase
-authorizes the reviewed operation within those limits. If the wallet is disabled
-or policy refuses the review, use `incentiv-mcp setup` to re-enable the wallet or
-adjust the limits. An enabled wallet may revoke after policy expiry. Check
-`get_agent_operation` for confirmation. Revocation also covers consents issued
-before the wallet started tracking them. A parent can submit its consent first
+authorizes the reviewed operation within those limits. Use `incentiv-mcp setup`
+to re-enable a disabled wallet or adjust the limits. If a pending operation
+blocks the backup step, use [authenticated `incentiv-mcp wallet policy configure`](wallet-storage.md#policy-and-recovery-commands)
+with a reviewed policy JSON for the same profile. Resolve any pending registry
+request as described below before revoking. An enabled wallet may revoke after
+policy expiry. Check `get_agent_operation` for confirmation. Revocation also
+covers consents issued before the wallet started tracking them. A parent can submit its consent first
 while revocation is pending, and completed connections remain permanent. The
 registry invalidates the nonce current at execution. If the nonce advances after
 submission, a late revocation can invalidate the newer nonce and the wallet reports
