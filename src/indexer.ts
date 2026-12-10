@@ -86,11 +86,11 @@ export class IndexerClient {
   }
 
   /** Follow cursor pagination up to `max` items. */
-  private async getPaged(path: string, params: Rec, max: number, requireCompletePages = false): Promise<Rec[]> {
+  private async getPaged(path: string, params: Rec, max: number, requireCompletePages = false, signal?: AbortSignal): Promise<Rec[]> {
     const out: Rec[] = [];
     let cursor: Rec | undefined;
     for (let page = 0; page < 200 && out.length < max; page++) {
-      const body = await this.get(path, { ...params, ...(cursor ?? {}) });
+      const body = await this.get(path, { ...params, ...(cursor ?? {}) }, { signal });
       const batch = Array.isArray(body?.items) ? (body.items as Rec[]) : undefined;
       const next = body?.next_page_params;
       if (requireCompletePages && (!batch || (next != null && (
@@ -105,9 +105,9 @@ export class IndexerClient {
   }
 
   // Tokens
-  async listAssets(params: { type?: string; q?: string; max?: number; requireCompletePages?: boolean } = {}) {
+  async listAssets(params: { type?: string; q?: string; max?: number; requireCompletePages?: boolean; signal?: AbortSignal } = {}) {
     const max = params.max ?? 50;
-    const raw = await this.getPaged("/tokens", { type: toBsType(params.type), q: params.q }, max, params.requireCompletePages);
+    const raw = await this.getPaged("/tokens", { type: toBsType(params.type), q: params.q }, max, params.requireCompletePages, params.signal);
     return { total: undefined as number | undefined, items: raw.map(mapToken) };
   }
 

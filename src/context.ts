@@ -169,24 +169,24 @@ export class Ctx {
     const unverifiable = () => new Error(
       `Could not verify a unique address for token symbol "${ref}". Confirm the token's 0x address with the user and pass it directly.`,
     );
-    const [search] = await Promise.all([
-      this.indexer.listAssets({ q: trimmed, type: "ERC20", max: searchLimit + 1, requireCompletePages: true }),
-      this.loadTokenList(),
-    ]).catch(() => { throw unverifiable(); });
+    const search = await this.indexer.listAssets({
+      q: trimmed, type: "ERC20", max: searchLimit + 1, requireCompletePages: true, signal: AbortSignal.timeout(10_000),
+    }).catch(() => { throw unverifiable(); });
 
-    const addresses = new Set<Address>();
-    for (const raw of search.items) {
-      if (String(raw.symbol ?? "").toUpperCase() !== symbol) continue;
-      const contract = raw.contract || raw.assetId;
+    const matches = new Map<Address, (typeof search.items)[number]>();
+    for (const candidate of search.items) {
+      if (String(candidate.symbol ?? "").toUpperCase() !== symbol) continue;
+      const contract = candidate.contract || candidate.assetId;
       if (typeof contract !== "string" || !isAddress(contract)) throw unverifiable();
-      addresses.add(getAddress(contract));
+      matches.set(getAddress(contract), candidate);
     }
-    if (addresses.size === 0) {
+    if (matches.size === 0) {
       if (search.items.length > searchLimit) throw unverifiable();
       throw new Error(
         `Unknown token "${ref}". Use list_assets to see available tokens, or pass the token's 0x address.`,
       );
     }
+    const addresses = new Set(matches.keys());
     for (const token of this.tokenCache.values()) {
       if (token.address !== NATIVE && token.symbol.toUpperCase() === symbol) addresses.add(getAddress(token.address));
     }
@@ -196,7 +196,18 @@ export class Ctx {
       );
     }
     if (search.items.length > searchLimit) throw unverifiable();
-    return this.resolveToken([...addresses][0], { loadExplorer: false, client });
+    const [address, candidate] = matches.entries().next().value!;
+    // Explorer metadata can lag a contract update. Check the selected address's symbol before using it.
+    const actualSymbol = await client.readContract({ address, abi: erc20Abi, functionName: "symbol" }).catch(() => { throw unverifiable(); });
+    if (typeof actualSymbol !== "string" || actualSymbol.toUpperCase() !== symbol) throw unverifiable();
+    const info = await this.readAddressToken(address, client).token;
+    return {
+      ...info,
+      symbol: actualSymbol,
+      name: typeof candidate.name === "string" && candidate.name ? candidate.name : info.name,
+      price: typeof candidate.price === "number" && candidate.price > 0 ? candidate.price : info.price,
+      holders: candidate.totalHolders ?? info.holders,
+    };
   }
 
   /** Token discovery metadata; resolve a token before using its units. */

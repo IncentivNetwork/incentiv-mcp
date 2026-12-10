@@ -37,6 +37,7 @@ function context() {
     readContract: async ({ address, functionName }) => {
       reads.push({ address, functionName });
       if (functionName === "decimals") return address.toLowerCase() === indivisible ? 0 : 6;
+      if (functionName === "symbol") return address.toLowerCase() === indivisible ? "WHOLE" : "USDC";
       if (functionName === "balanceOf") return max;
       if (functionName === "readBalances") return [1000000n];
       if (functionName === "checkApproval") return { reject: 0 };
@@ -594,6 +595,20 @@ test("a cached noncanonical symbol requires a successful, untruncated targeted l
     ...items, ...Array.from({ length: 49 }, () => ({ symbol: "OTHER" })),
   ] });
   await assert.rejects(ctx.resolveToken("WHOLE"), /Could not verify a unique address/);
+});
+
+test("symbol lookup checks the contract and does not wait for the global explorer catalog", async () => {
+  const { ctx } = context();
+  const list = ctx.indexer.listAssets;
+  ctx.indexer.listAssets = ({ q } = {}) => {
+    assert.equal(q, "WHOLE");
+    return list();
+  };
+  assert.equal((await ctx.resolveToken("WHOLE")).address, indivisible);
+  const read = ctx.client.readContract;
+  ctx.client.readContract = args => args.functionName === "symbol" ? Promise.resolve("RENAMED") : read(args);
+  await assert.rejects(ctx.resolveToken("WHOLE"), /Could not verify a unique address/);
+  assert.equal((await ctx.resolveToken(indivisible, { loadExplorer: false })).address, indivisible);
 });
 
 test("aborting explorer sampling cancels a stalled response body", async t => {
