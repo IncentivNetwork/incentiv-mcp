@@ -1734,6 +1734,32 @@ test("a send that waits for confirmation still returns when the settlement's wri
   assert.equal(f.submissions.length, 1);
 });
 
+test("a send that waits for confirmation still returns when a full disk also fails the later reads", async t => {
+  let full = false, sessions = 0;
+  const f = await fixture(t, { checkpoint: async point => {
+    if (point === "wallet_authenticated") sessions++;
+    // A full disk fails the settlement's write, then the public cache write that opens every later session.
+    if (full && (point === "journal_confirmed:temporary_flushed" || point === "public_cache_written")) {
+      throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC", errno: -28, syscall: "write" });
+    }
+  } });
+  const id = randomUUID(), receipt = { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n };
+  sessions = 0;
+  f.chain.receipt = async () => { full = true; return receipt; };
+  const result = await f.service.send("transfer", { ...args(id), wait_for_confirmation: true });
+  // The send's own session, then one read that could not open the wallet.
+  assert.equal(sessions, 2);
+  assert.equal(result.status, "submitted");
+  assert.equal(result.transaction_hash, undefined);
+  assert.equal(f.submissions.length, 1);
+  // A call that sent nothing still reports the storage failure.
+  await assert.rejects(f.service.operation(id), { code: "wallet_recovery_required" });
+
+  full = false;
+  f.chain.receipt = async () => receipt;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+});
+
 test("a main-lane request pending under an earlier manifest opens only if this build settled it", async t => {
   for (const [name, settled] of [["settled by this build", true], ["never settled", false]]) await t.test(name, async t => {
     const f = await fixture(t), id = randomUUID(), earlier = `0x${"ab".repeat(32)}`;

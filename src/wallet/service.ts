@@ -327,7 +327,7 @@ export class WalletService {
           journal.data.sequence = sequence;
           // Only a failed write is absorbed. Any other error reaches the handling below with the record as journaled,
           // so a submitted request can become submission_unknown, as after a failed lookup.
-          if (!writeFailure(error)) throw error;
+          if (!systemError(error)) throw error;
           unrecorded.add(r);
         }
       };
@@ -2057,8 +2057,8 @@ function unpaidHttpFailure(response: HttpResponse, siteListed: boolean, withheld
  * spend keeps its original time instead of counting against the daily limit for another day.
  */
 const sameSettlement = (r: OperationRecord, blockHash: Hex | undefined) => r.consumedAt !== undefined && blockHash !== undefined && blockHash === r.settledBlockHash;
-/** A journal write that failed before it replaced the journal, as a system error (errno); anything else is not a write failure. */
-const writeFailure = (error: unknown) => !(error instanceof WalletError) && typeof (error as { errno?: unknown } | undefined)?.errno === "number";
+/** A failed system call (errno), such as a write to a full disk, rather than a refusal or a defect. */
+const systemError = (error: unknown) => !(error instanceof WalletError) && typeof (error as { errno?: unknown } | undefined)?.errno === "number";
 /** Puts `r` back as `copy` holds it, in place, so every reference to the record sees the journaled state. */
 function restoreRecord(r: OperationRecord, copy: OperationRecord) {
   for (const key of Object.keys(r) as (keyof OperationRecord)[]) if (!(key in copy)) delete r[key];
@@ -2080,12 +2080,13 @@ function rethrowX402RecheckError(error: unknown): never {
 
 /**
  * A confirmation read after the operation was sent. The send already happened and is journaled, so a failed read
- * (an outage, or RPCs that disagree) must not report the call as failed: the result as journaled is returned, and
- * get_agent_operation reconciles it later. Returns undefined when the read failed that way.
+ * (an outage, RPCs that disagree, or a system error such as a full disk) must not report the call as failed: the
+ * result as journaled is returned, and get_agent_operation reconciles it later. Returns undefined when the read
+ * failed that way.
  */
 async function confirmationRead<T>(read: () => Promise<T>): Promise<T | undefined> {
   try { return await read(); } catch (error) {
-    if (rpcFault(error) || (error instanceof WalletError && error.code === "rpc_unavailable")) return undefined;
+    if (rpcFault(error) || (error instanceof WalletError && (error.code === "rpc_unavailable" || systemError(error.cause)))) return undefined;
     throw error;
   }
 }
