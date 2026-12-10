@@ -562,17 +562,38 @@ test("a duplicate ticker is refused with its candidates, even when one has far m
   const popular = "0x0000000000000000000000000000000000000011";
   const copycat = "0x0000000000000000000000000000000000000012";
   // Airdropping dust is a cheap way to make a copycat look dominant by holder count.
-  ctx.indexer.listAssets = async () => ({ items: [
+  ctx.indexer.listAssets = async ({ q } = {}) => ({ items: [
     { contract: popular, symbol: "DUP", name: "Original", type: "ERC20", totalHolders: 50 },
-    { contract: copycat, symbol: "DUP", name: "Copycat", type: "ERC20", totalHolders: 50_000 },
+    ...(q ? [{ contract: copycat, symbol: "DUP", name: "Untrusted explorer label", type: "ERC20", totalHolders: 50_000 }] : []),
   ] });
   ctx.indexer.sampleAssetAddresses = async () => ({ addresses: [], truncated: false });
   ctx.deadlineClient = () => ({ readContract: async ({ functionName }) => functionName === "decimals" ? 18 : "DUP" });
   ctx.client = ctx.deadlineClient();
-  await assert.rejects(ctx.resolveToken("DUP"), error => error.message.includes(popular) && error.message.includes(copycat) && /ambiguous/.test(error.message) && /confirm the address with the user/.test(error.message));
+  await assert.rejects(ctx.resolveToken("DUP"), error => error.message.includes(popular) && error.message.includes(copycat) && /ambiguous/.test(error.message) && /confirm the address with the user/i.test(error.message));
   const response = await (await connect(t, ctx)).callTool({ name: "build_transfer", arguments: { account, to: recipient, token: "DUP", amount: "1" } });
   assert.equal(response.isError, true);
-  assert.match(JSON.stringify(response.content), /ambiguous/);
+  const message = JSON.stringify(response.content);
+  assert.match(message, /ambiguous/);
+  assert.doesNotMatch(message, /Untrusted explorer label/);
+});
+
+test("a cached noncanonical symbol requires a successful, untruncated targeted lookup", async () => {
+  const { ctx } = context();
+  const realListAssets = ctx.indexer.listAssets;
+  await ctx.knownTokens();
+  ctx.indexer.listAssets = async () => { throw new Error("explorer offline"); };
+  await assert.rejects(ctx.resolveToken("WHOLE"), /Could not verify a unique address/);
+  assert.equal((await ctx.resolveToken(indivisible)).address, indivisible);
+  assert.equal((await ctx.resolveToken("USDC")).address, usdc);
+  assert.equal((await ctx.resolveToken("WCENT")).address, getAddress(MAINNET.manifest.contracts.wcent.address));
+
+  const { items } = await realListAssets();
+  ctx.indexer.listAssets = async () => ({ items: [...items, ...items] });
+  assert.equal((await ctx.resolveToken("WHOLE")).address, indivisible);
+  ctx.indexer.listAssets = async () => ({ items: [
+    ...items, ...Array.from({ length: 49 }, () => ({ symbol: "OTHER" })),
+  ] });
+  await assert.rejects(ctx.resolveToken("WHOLE"), /Could not verify a unique address/);
 });
 
 test("aborting explorer sampling cancels a stalled response body", async t => {

@@ -24,7 +24,7 @@ export interface TokenInfo {
   decimals: number;
   /** USD price reported by the explorer, when available. */
   price?: number;
-  /** Holder count, used only to order the candidates of an ambiguous symbol. */
+  /** Holder count, reported by the explorer, when available. */
   holders?: number;
 }
 
@@ -158,49 +158,45 @@ export class Ctx {
       if (loadExplorer && !this.tokenCache.has(trimmed.toLowerCase())) await this.loadTokenList();
       return this.readAddressToken(getAddress(trimmed), client).withLabels();
     }
-    // Canonical addresses win outright; the open token list contains duplicates.
-    await this.loadTokenList();
-    const canonical = this.config.manifest.canonicalTokens[trimmed.toUpperCase()];
-    if (canonical) return this.resolveToken(canonical.address);
-    let matches = [...this.tokenCache.values()].filter(
-      (t) => t.symbol.toUpperCase() === trimmed.toUpperCase(),
+    const symbol = trimmed.toUpperCase();
+    const { canonicalTokens, contracts } = this.config.manifest;
+    const canonical = symbol === "WCENT" ? contracts.wcent : canonicalTokens[symbol];
+    if (canonical) return this.resolveToken(canonical.address, { loadExplorer, client });
+
+    // The catalog cache may omit tokens beyond its limit, and a prior address lookup can populate it.
+    // Confirm a noncanonical symbol with a fresh targeted search before using it in an operation.
+    const searchLimit = 50;
+    const unverifiable = () => new Error(
+      `Could not verify a unique address for token symbol "${ref}". Confirm the token's 0x address with the user and pass it directly.`,
     );
-    if (matches.length === 0) {
-      // Token search covers entries beyond what the cache loaded.
-      try {
-        const { items } = await this.indexer.listAssets({ q: trimmed, max: 50 });
-        for (const raw of items) {
-          const a = raw as Record<string, unknown>;
-          const contract = (a.contract || a.assetId) as string | undefined;
-          if (contract && isAddress(contract) && String(a.symbol ?? "").toUpperCase() === trimmed.toUpperCase()) {
-            // One bad candidate must not abort the rest.
-            try {
-              matches.push(await this.resolveToken(contract));
-            } catch {
-              /* skip this candidate */
-            }
-          }
-        }
-      } catch {
-        /* fall through to the error below */
-      }
+    const [search] = await Promise.all([
+      this.indexer.listAssets({ q: trimmed, type: "ERC20", max: searchLimit + 1, requireCompletePages: true }),
+      this.loadTokenList(),
+    ]).catch(() => { throw unverifiable(); });
+
+    const addresses = new Set<Address>();
+    for (const raw of search.items) {
+      if (String(raw.symbol ?? "").toUpperCase() !== symbol) continue;
+      const contract = raw.contract || raw.assetId;
+      if (typeof contract !== "string" || !isAddress(contract)) throw unverifiable();
+      addresses.add(getAddress(contract));
     }
-    if (matches.length === 0) {
+    if (addresses.size === 0) {
+      if (search.items.length > searchLimit) throw unverifiable();
       throw new Error(
         `Unknown token "${ref}". Use list_assets to see available tokens, or pass the token's 0x address.`,
       );
     }
-    if (matches.length > 1) {
-      // Refuse rather than guess: holder counts are cheap to inflate with airdrops, so a
-      // copycat token could otherwise take over a symbol and receive funds.
-      const byHolders = [...matches].sort((a, b) => (b.holders ?? 0) - (a.holders ?? 0));
+    for (const token of this.tokenCache.values()) {
+      if (token.address !== NATIVE && token.symbol.toUpperCase() === symbol) addresses.add(getAddress(token.address));
+    }
+    if (addresses.size > 1) {
       throw new Error(
-        `Token symbol "${ref}" is ambiguous on Incentiv: ${byHolders
-          .map((m) => `${m.symbol} (${m.name}) at ${m.address}${m.holders !== undefined ? ` [${m.holders} holders]` : ""}`)
-          .join("; ")}. Holder counts can be inflated and do not show which token is genuine: confirm the address with the user, then pass it instead.`,
+        `Token symbol "${ref}" is ambiguous on Incentiv: ${[...addresses].sort().join(", ")}. Confirm the address with the user, then pass it directly.`,
       );
     }
-    return this.resolveToken(matches[0].address);
+    if (search.items.length > searchLimit) throw unverifiable();
+    return this.resolveToken([...addresses][0], { loadExplorer: false, client });
   }
 
   /** Token discovery metadata; resolve a token before using its units. */

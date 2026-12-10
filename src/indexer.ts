@@ -86,24 +86,28 @@ export class IndexerClient {
   }
 
   /** Follow cursor pagination up to `max` items. */
-  private async getPaged(path: string, params: Rec, max: number): Promise<Rec[]> {
+  private async getPaged(path: string, params: Rec, max: number, requireCompletePages = false): Promise<Rec[]> {
     const out: Rec[] = [];
     let cursor: Rec | undefined;
     for (let page = 0; page < 200 && out.length < max; page++) {
       const body = await this.get(path, { ...params, ...(cursor ?? {}) });
-      const batch = Array.isArray(body.items) ? (body.items as Rec[]) : [];
-      out.push(...batch);
-      const next = body.next_page_params;
-      if (!next || batch.length === 0) break;
+      const batch = Array.isArray(body?.items) ? (body.items as Rec[]) : undefined;
+      const next = body?.next_page_params;
+      if (requireCompletePages && (!batch || (next != null && (
+        !batch.length || typeof next !== "object" || Array.isArray(next) || !Object.keys(next).length
+      )))) throw new Error("Explorer returned an invalid list or pagination cursor");
+      if (batch) out.push(...batch);
+      if (!next || !batch?.length) return out.slice(0, max);
       cursor = next as Rec;
     }
+    if (requireCompletePages && cursor && out.length < max) throw new Error("Explorer pagination did not finish");
     return out.slice(0, max);
   }
 
   // Tokens
-  async listAssets(params: { type?: string; q?: string; max?: number } = {}) {
+  async listAssets(params: { type?: string; q?: string; max?: number; requireCompletePages?: boolean } = {}) {
     const max = params.max ?? 50;
-    const raw = await this.getPaged("/tokens", { type: toBsType(params.type), q: params.q }, max);
+    const raw = await this.getPaged("/tokens", { type: toBsType(params.type), q: params.q }, max, params.requireCompletePages);
     return { total: undefined as number | undefined, items: raw.map(mapToken) };
   }
 
