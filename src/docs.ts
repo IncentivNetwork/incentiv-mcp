@@ -107,7 +107,7 @@ export function renderMarkdown(cfg: Config, tools: ToolDoc[]): string {
     ``,
     `For a smart-account UserOperation from \`build_transfer\` or \`build_swap\`, sign the 32 bytes of \`sign_hash\` as an EIP-191 personal message with the account owner key. Submit the operation and signature with \`broadcast_user_operation\`. If the bundler returns an unexpected hash or leaves submission uncertain, check the expected operation hash from the error before retrying. By default the submission and the wait for confirmation against the canonical EntryPoint event across the configured RPCs share a 45-second budget. Use \`wait: false\` to return after submission.`,
     ``,
-    `For \`build_transaction\`, sign the returned EIP-1559 transaction with the source EOA key and send its raw bytes with \`broadcast_transaction\`.`,
+    `For \`build_transaction\`, sign the returned EIP-1559 transaction with the source EOA key and send its raw bytes with \`broadcast_transaction\`. A refusal covers only that attempt and still returns the transaction hash: an earlier send of the same bytes may be mined, so check it before replacing, and keep the same nonce.`,
     ``,
     `A smart-account address can receive funds before deployment. When building the account's first UserOperation, supply the owner so the operation can deploy the account.`,
     ``,

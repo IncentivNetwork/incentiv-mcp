@@ -56,7 +56,7 @@ permissions are never silently repaired. New secret files are protected before
 secret bytes are written.
 
 Windows ACL operations are in the inspectable
-[`windows-permissions.ps1`](../src/wallet/windows-permissions.ps1) asset, copied
+[`windows-permissions.ps1`](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/src/wallet/windows-permissions.ps1) asset, copied
 alongside compiled code by `npm run build`. It receives only public paths/actions
 on stdin and runs with `-File` under the normal execution policy. It does not use
 encoded commands, execution-policy bypasses, or antivirus exclusions. A blocked
