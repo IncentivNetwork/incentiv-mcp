@@ -839,7 +839,7 @@ export class WalletService {
       record.reservation = validated.spend;
       await this.revalidate(s, journal, record);
       // Requests waiting above the unused nonce this revocation fills may go through once their nonces come up, so the user is told.
-      const unblocks = journal.data.records.filter(o => o !== record && holdsMainNonce(o) && BigInt(o.nonce!) > state.nonce)
+      const unblocks = waitingAbove(journal, state.nonce)
         .map(o => ({ request_id: o.requestId, kind: o.intent.kind, status: o.status, nonce: o.nonce! }));
       return { record, registry, outstanding: this.consentsAt(journal, registry, nonce, state.timestamp), unblocks, policyDigest: digest(s.envelope.policy), expiresAt: Date.now() + 300_000 };
     });
@@ -852,12 +852,15 @@ export class WalletService {
       const current = await this.pendingMainNonce(s, journal, "retry revocation");
       assertNoPendingRegistry(journal, "retry revocation");
       const { record, registry } = review;
-      const changed = () => new WalletError("approval_required", "Registry consent, account nonce or wallet policy changed. Nothing was signed. Review revocation again");
+      const changed = () => new WalletError("approval_required", "Registry consent, account nonce, waiting requests or wallet policy changed. Nothing was signed. Review revocation again");
       const checkReview = async (state: ChainState) => {
         if (!state.deployed) throw new WalletError("validation_failed", "The agent account is no longer deployed. Nothing was signed. Review revocation again once the account is deployed");
         const nonce = (await this.chain.registryConsentNonce(s.envelope, state)).toString();
         if (record.nonce !== state.nonce.toString() || nonce !== record.intent.registryNonce ||
           digest(this.consentsAt(journal, registry, nonce, state.timestamp)) !== digest(review.outstanding)) throw changed();
+        // A request reopened since the review, say by a reorg, would wait above this nonce without the user having been told.
+        const shown = new Set(review.unblocks.map(o => o.request_id));
+        if (waitingAbove(journal, state.nonce).some(o => !shown.has(o.requestId))) throw changed();
       };
       if (record.intent.kind !== "revoke_agent_consent" || !record.operation || !record.userOpHash ||
         review.policyDigest !== digest(s.envelope.policy) || review.expiresAt <= Date.now() ||
@@ -2000,6 +2003,8 @@ export class WalletService {
     if (refusal) throw refusal.error;
   }
 }
+/** Main-lane requests holding a nonce above `nonce`, which a revocation signed at `nonce` lets go through. */
+const waitingAbove = (journal: Journal, nonce: bigint) => journal.data.records.filter(o => holdsMainNonce(o) && BigInt(o.nonce!) > nonce);
 const httpSucceeded = (status: number) => status >= 200 && status < 300;
 
 /** An unpaid error body is seller-written text the tool screens. A non-text body can't be screened, so it is only described. */

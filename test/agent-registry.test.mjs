@@ -2377,6 +2377,36 @@ test("revocation uses an unused account nonce and keeps the reopened transfer's 
   assert.equal(revocation.intent.kind, "revoke_agent_consent");
 });
 
+test("a request reopened above the nonce after review needs a fresh revocation review", async t => {
+  const f = await signedLinkFixture(t), id = randomUUID(), base = f.chain.state, build = f.chain.build;
+  const blockHash = `0x${"11".repeat(32)}`;
+  let nonce = 0n, canonical = blockHash, settled = true;
+  f.chain.state = async () => ({ ...await base(), nonce, block: 12n, deployed: true });
+  f.chain.registryConsentNonce = async () => 4n;
+  f.chain.canonicalBlockHash = async () => canonical;
+  f.chain.externalReceipt = async () => undefined;
+  f.chain.build = async (wallet, intent, state) => intent.kind === "transfer" ? unsigned(wallet, intent, state) : build(wallet, intent, state);
+  f.chain.receipt = async record => settled && record.requestId === id
+    ? { transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 200n, blockNumber: 10n, blockHash }
+    : undefined;
+
+  const review = await f.service.reviewAgentConsentRevocation();
+  assert.deepEqual(review.unblocks, []);
+  // While the user reads the notice, another signer uses nonce 0, a transfer settles at nonce 1, and a reorg reopens it.
+  nonce = 1n;
+  assert.equal((await f.service.send("transfer", transfer(id))).status, "submitted");
+  nonce = 2n;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  nonce = 0n; canonical = `0x${"33".repeat(32)}`; settled = false;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+
+  await assert.rejects(f.service.revokeAgentConsent(review, password), { code: "approval_required", message: /waiting requests/ });
+  assert.equal(f.submissions.length, 1);
+  const fresh = await f.service.reviewAgentConsentRevocation();
+  assert.deepEqual(fresh.unblocks.map(o => o.request_id), [id]);
+  assert.equal((await f.service.revokeAgentConsent(fresh, password)).status, "submitted");
+});
+
 test("a reopened registry request above an unused nonce blocks revocation", async t => {
   for (const kind of ["link_agent", "unlink_agent"]) await t.test(kind, async t => {
     const f = await signedLinkFixture(t), id = randomUUID(), base = f.chain.state, blockHash = `0x${"11".repeat(32)}`;
