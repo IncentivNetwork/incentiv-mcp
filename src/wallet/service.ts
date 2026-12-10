@@ -1,7 +1,7 @@
 import { AGENT_LINK_MIN_SECONDS, MAX_BLOCK_AGE_SECONDS, assertRegistryApproved, isRegistryIntent, registryCapability, linkBlocker } from "../agent-registry.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { BaseError, formatUnits, getAddress } from "viem";
+import { BaseError, ContractFunctionExecutionError, formatUnits, getAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { type Hex } from "viem";
 import { z } from "zod";
@@ -1868,9 +1868,6 @@ export class WalletService {
     // Exposure needs every policy-listed balance; sufficiency also needs the exact input and gas assets.
     return [...Object.keys(limits.tokens), token, gasToken];
   }
-  private balanceTokens(limits: Limits): string[] {
-    return ["native", ...Object.keys(limits.tokens), ...Object.values(this.ctx.config.manifest.canonicalTokens).map(p => p.address), this.ctx.config.manifest.contracts.wcent.address];
-  }
   async get() {
     return this.store.session(async s => {
       // Latch before reconciliation and status reads, which can fail after the wallet session opens.
@@ -1878,7 +1875,30 @@ export class WalletService {
       const journal = await Journal.open(s, !s.envelope.policy.configured);
       await this.reconcile(journal);
       const state = await this.chain.state(s.envelope).catch((error: unknown) => { throw rpcOutage(error); }), policy = s.envelope.policy;
-      const balances = await this.chain.balances(s.envelope, policy.configured ? this.balanceTokens(policy.limits) : ["native"]).catch((error: unknown) => { throw rpcOutage(error); });
+      const required = ["native", ...(policy.configured ? Object.keys(policy.limits.tokens).map(token => token.toLowerCase()) : [])];
+      const manifest = this.ctx.config.manifest;
+      const optional = policy.configured
+        ? [...new Set([...Object.values(manifest.canonicalTokens), manifest.contracts.wcent].map(pin => pin.address.toLowerCase()))]
+            .filter(token => !required.includes(token))
+        : [];
+      const [balances, extraBalances] = await Promise.all([
+        this.chain.balances(s.envelope, required).catch((error: unknown) => { throw rpcOutage(error); }),
+        Promise.all(optional.map(async token => {
+          try {
+            const values = await this.chain.balances(s.envelope, [token]);
+            return [token, values[token]] as const;
+          } catch (error) {
+            const outage = rpcOutage(error);
+            if (outage === error && !(error instanceof ContractFunctionExecutionError)) throw error;
+            return [token, undefined] as const;
+          }
+        })),
+      ]);
+      const unavailableBalanceAssets: string[] = [];
+      for (const [token, balance] of extraBalances) {
+        if (balance === undefined) unavailableBalanceAssets.push(token);
+        else balances[token] = balance;
+      }
       const reserved: Spend = {};
       for (const r of journal.data.records.filter(r => ownsNonce(r.status))) for (const [token, amount] of Object.entries(pendingReservation(r))) addSpend(reserved, token, BigInt(amount));
       const spendable = Object.fromEntries(Object.entries(balances).map(([token, amount]) => [token, (BigInt(amount) > BigInt(reserved[token] ?? "0") ? BigInt(amount) - BigInt(reserved[token] ?? "0") : 0n).toString()]));
@@ -1887,7 +1907,7 @@ export class WalletService {
       const disabled = latched || !policy.enabled || await latchDisabled(s);
       // release_approved is retained as a legacy alias for the local signing gate.
       // It never attests to public release review or npm publication.
-      return { ...publicWallet(s.envelope), reason: !policy.configured ? "policy_not_configured" : disabled ? "wallet_disabled" : "operation_required_for_gas_estimate", deployed: state.deployed, balances, entrypoint_gas_deposit_wei: gasDeposit, pending_reservations: reserved, spendable_before_new_gas: spendable, gas_options: policy.configured ? Object.keys(policy.limits.tokens) : [], estimated_max_gas_payment: null, pending_operations: journal.data.records.filter(r => !terminal(r.status)).map(statusResult(s, journal)), candidate_signing_enabled: this.signingEnabled, release_approved: this.signingEnabled, next_action: !policy.configured ? "Run incentiv-mcp setup in your own terminal" : disabled ? "Run incentiv-mcp setup to review permissions, back up and re-enable" : "Provide a transfer or swap intent to check exact transfer-plus-gas readiness" };
+      return { ...publicWallet(s.envelope), reason: !policy.configured ? "policy_not_configured" : disabled ? "wallet_disabled" : "operation_required_for_gas_estimate", deployed: state.deployed, balances, ...(unavailableBalanceAssets.length ? { unavailable_balance_assets: unavailableBalanceAssets } : {}), entrypoint_gas_deposit_wei: gasDeposit, pending_reservations: reserved, spendable_before_new_gas: spendable, gas_options: policy.configured ? Object.keys(policy.limits.tokens) : [], estimated_max_gas_payment: null, pending_operations: journal.data.records.filter(r => !terminal(r.status)).map(statusResult(s, journal)), candidate_signing_enabled: this.signingEnabled, release_approved: this.signingEnabled, next_action: !policy.configured ? "Run incentiv-mcp setup in your own terminal" : disabled ? "Run incentiv-mcp setup to review permissions, back up and re-enable" : "Provide a transfer or swap intent to check exact transfer-plus-gas readiness" };
     });
   }
   async operation(id: string) {

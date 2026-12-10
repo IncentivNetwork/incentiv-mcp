@@ -44,6 +44,27 @@ test("an unreadable unlisted balance does not block an unrelated transfer", asyn
   assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
 });
 
+test("get_agent_wallet reports an unavailable unlisted balance without hiding wallet status", async t => {
+  const f = await fixture(t), balances = f.chain.balances;
+  const weth = MAINNET.manifest.canonicalTokens.WETH.address.toLowerCase();
+  const usdc = MAINNET.manifest.canonicalTokens.USDC.address.toLowerCase();
+  f.chain.balances = async (wallet, tokens, block) => {
+    if (tokens.includes(weth)) throw new RpcDisagreementError("RPC balances disagree");
+    return balances(wallet, tokens, block);
+  };
+  const state = await f.service.get();
+  assert.equal(state.balances.native, "1000000");
+  assert.equal(state.balances[usdc], "0");
+  assert.equal(state.balances[weth], undefined);
+  assert.equal(state.spendable_before_new_gas[weth], undefined);
+  assert.deepEqual(state.unavailable_balance_assets, [weth]);
+
+  await f.store.session(s => s.savePolicy({
+    ...s.envelope.policy, limits: { ...limits, tokens: { ...limits.tokens, [weth]: limits.tokens.native } },
+  }));
+  await assert.rejects(f.service.get(), { code: "rpc_unavailable" });
+});
+
 test("spending an unlisted pinned token still requires exact-operation approval", async t => {
   const f = await fixture(t), id = randomUUID();
   const weth = MAINNET.manifest.canonicalTokens.WETH.address.toLowerCase();
