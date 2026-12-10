@@ -16,6 +16,53 @@ export const X402_MAX_TIMEOUT_SECONDS = 300;
 /** A shorter payment window could close while the payment is built, simulated and sent, after it was journaled. */
 export const X402_MIN_TIMEOUT_SECONDS = 30;
 export const DEFAULT_FACILITATOR_URL = "https://x402.incentiv.io";
+/** The most UTF-16 code units of listing extensions a payment repeats and journals, as large as `accepted` may be. */
+export const X402_EXTENSIONS_MAX_CHARS = 8192;
+/** The facilitator's catalog refuses a `bazaar` declaration longer than this as JSON (`CATALOG_LIMITS.maxExtensionChars`). */
+export const X402_BAZAAR_MAX_CHARS = 4096;
+/**
+ * The longest `PAYMENT-SIGNATURE` header line, name and CRLF included, that repeats listing extensions. Proxies
+ * commonly refuse a single header line over 8 KiB (nginx's default buffer), so listing data never takes a payment
+ * past it.
+ */
+export const X402_LISTING_HEADER_MAX_BYTES = 8192;
+const PAYMENT_SIGNATURE_LINE_BYTES = Buffer.byteLength("payment-signature: \r\n");
+
+/** A 402's extensions as a payment repeats them. */
+export type PaymentExtensions = Record<string, unknown>;
+
+/**
+ * The Bazaar extensions of a 402, which a payment repeats so that the facilitator can list or rank the resource in
+ * its catalog (`@incentiv/x402` SPEC 5.1): the seller's `bazaar` declaration and, with it, its signed
+ * `incentiv-listing` proof. They are repeated exactly as given, since the seller compares the copy with what it
+ * advertised. Other extensions are left out: one can ask the client to act (sign in, identify the payment), and a
+ * copy the seller did not expect fails its check. Without `bazaar` there is nothing to list, so nothing is repeated.
+ */
+export function listingExtensions(required: Pick<PaymentRequired, "extensions">): PaymentExtensions | undefined {
+  const all = required.extensions;
+  const object = (value: unknown) => !!value && typeof value === "object" && !Array.isArray(value);
+  if (!object(all) || !Object.hasOwn(all!, "bazaar") || !object(all!.bazaar)) return;
+  const proof = Object.hasOwn(all!, "incentiv-listing") ? all!["incentiv-listing"] : undefined;
+  return { bazaar: all!.bazaar, ...(object(proof) ? { "incentiv-listing": proof } : {}) };
+}
+
+/**
+ * The listing extensions a payment carries, as the JSON it journals so that every send repeats them exactly, or
+ * undefined to pay without them. They are the seller's own data and only help it be found, so they never cost a
+ * payment: they are left out when they cannot be serialized, when the catalog would refuse the declaration, when
+ * they are too large to journal, or when `header` (the payment header carrying them) would be a line a proxy may
+ * refuse or would not fit beside the request's own headers.
+ */
+export function listingToSend(listing: PaymentExtensions | undefined, request: Pick<X402Request, "url" | "headers"> | undefined, header: (extensions: PaymentExtensions) => string): string | undefined {
+  if (!listing) return;
+  try {
+    if (JSON.stringify(listing.bazaar).length > X402_BAZAAR_MAX_CHARS) return;
+    const json = JSON.stringify(listing);
+    if (json.length > X402_EXTENSIONS_MAX_CHARS) return;
+    const bytes = Buffer.byteLength(header(JSON.parse(json)));
+    return bytes + PAYMENT_SIGNATURE_LINE_BYTES <= X402_LISTING_HEADER_MAX_BYTES && paymentHeadersFit(request, bytes) ? json : undefined;
+  } catch { return; /* Optional listing JSON can be too deeply nested to serialize in the payment header. */ }
+}
 
 /** The `@incentiv/x402` contract set for this network, built from the verified local configuration. */
 export function x402Config(cfg: Config) {
@@ -126,16 +173,16 @@ function paymentHeaderBudget(request: Pick<X402Request, "url" | "headers"> | und
   const url = request && new URL(request.url);
   const targetBytes = url ? Buffer.byteLength(url.pathname + url.search) : 0;
   const bytes = Object.entries(request?.headers ?? {}).reduce((sum, [name, value]) => sum + Buffer.byteLength(name) + Buffer.byteLength(value) + 4, 0);
-  return PAYMENT_HEADERS_MAX_BYTES - targetBytes - bytes - Buffer.byteLength("payment-signature: \r\n");
+  return PAYMENT_HEADERS_MAX_BYTES - targetBytes - bytes - PAYMENT_SIGNATURE_LINE_BYTES;
 }
 
-function paymentPayload(accepted: PaymentRequirements, resource: PaymentRequired["resource"] | undefined, userOperation: Record<string, string>, userOpHash: Hex, paymentId: Hex, validUntil: number): PaymentPayload {
-  return { x402Version: 2, ...(resource ? { resource } : {}), accepted, payload: { userOperation, userOpHash, paymentId, validUntil } };
+function paymentPayload(accepted: PaymentRequirements, resource: PaymentRequired["resource"] | undefined, userOperation: Record<string, string>, userOpHash: Hex, paymentId: Hex, validUntil: number, extensions?: PaymentExtensions): PaymentPayload {
+  return { x402Version: 2, ...(resource ? { resource } : {}), accepted, payload: { userOperation, userOpHash, paymentId, validUntil }, ...(extensions ? { extensions } : {}) };
 }
 
-/** The `PAYMENT-SIGNATURE` header for a signed `incentiv-userop` payment (SPEC 4.2). */
-export function paymentHeader(accepted: PaymentRequirements, resource: PaymentRequired["resource"] | undefined, userOperation: Record<string, string>, userOpHash: Hex, paymentId: Hex, validUntil: number): string {
-  return encodePaymentSignatureHeader(paymentPayload(accepted, resource, userOperation, userOpHash, paymentId, validUntil));
+/** The `PAYMENT-SIGNATURE` header for a signed `incentiv-userop` payment (SPEC 4.2), with any listing extensions it repeats. */
+export function paymentHeader(accepted: PaymentRequirements, resource: PaymentRequired["resource"] | undefined, userOperation: Record<string, string>, userOpHash: Hex, paymentId: Hex, validUntil: number, extensions?: PaymentExtensions): string {
+  return encodePaymentSignatureHeader(paymentPayload(accepted, resource, userOperation, userOpHash, paymentId, validUntil, extensions));
 }
 
 /** The settlement the seller reports in `PAYMENT-RESPONSE`, or undefined when it sent none or it is unreadable. */
