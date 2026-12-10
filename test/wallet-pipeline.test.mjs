@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fixture, args, limits, password, unsigned } from "../scripts/wallet-pipeline-fixture.mjs";
 import { Journal, digest } from "../src/wallet/journal.ts";
@@ -1003,6 +1003,21 @@ test("reviewed same-nonce replacement retains reservations until its receipt and
   await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { native: "400" }));
   assert.equal((await f.service.send("transfer", args(id))).status, "superseded");
   assert.equal(f.submissions.length, 3);
+});
+
+test("a backup copied with ordinary permissions restores, and a non-file input is refused", async t => {
+  const f = await fixture(t), id = randomUUID(), recovery = Buffer.from("PUBLIC_RECOVERY_CANARY_2026");
+  await f.service.send("transfer", args(id));
+  f.setReceipt({ success: true, actualGasCost: 200n, transactionHash: `0x${"33".repeat(32)}` }); await f.service.operation(id);
+  const out = join(f.parent, "backup.json");
+  await backupWallet(MAINNET, f.store, out, password, recovery);
+  // A copy from a USB drive, download or sync folder arrives readable by others, not owner-only.
+  const copies = join(f.parent, "copies"); await mkdir(copies);
+  const copy = join(copies, "backup.json"); await copyFile(out, copy); await chmod(copy, 0o644);
+  const restored = new WalletStore(MAINNET, { ...f.deps, root: join(f.parent, "restored") });
+  await assert.rejects(restoreWallet(MAINNET, restored, copies, recovery), { code: "backup_authentication_failed" });
+  await assert.rejects(restoreWallet(MAINNET, restored, join(copies, "missing.json"), recovery), { code: "backup_authentication_failed" });
+  assert.equal((await restoreWallet(MAINNET, restored, copy, recovery)).account, (await f.service.get()).account);
 });
 
 test("encrypted backup restores identity, spend history and request IDs, starts disabled and refuses overwrite", async t => {

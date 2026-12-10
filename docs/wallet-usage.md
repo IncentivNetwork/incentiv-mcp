@@ -122,7 +122,7 @@ incentiv-mcp wallet restore --in /absolute/path/to/backup.json
 
 On Windows, use an absolute path such as `C:\Users\YOU\Documents\incentiv-backup.json`. Quote any path containing spaces. Disable works without network access or the administration password; it stops new signing and rebroadcast, but cannot revoke a transaction already submitted.
 
-Restore requires an empty wallet profile and starts disabled. Re-enable through setup only after disabling source copies. Never delete wallet files or credentials to force a restore or a new account. For a deliberately separate wallet, use the same profile on every command:
+Restore requires an empty wallet profile and starts disabled. The backup file itself needs no particular owner or permissions, so a copy from another computer, a USB drive or a sync folder restores as it is; its encryption and the recovery password protect it. Re-enable through setup only after disabling source copies. Never delete wallet files or credentials to force a restore or a new account. For a deliberately separate wallet, use the same profile on every command:
 
 ```sh
 incentiv-mcp --wallet-profile second setup

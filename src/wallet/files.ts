@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, realpath, rename, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath, rename, stat, unlink } from "node:fs/promises";
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { dirname, join, resolve } from "node:path";
@@ -152,6 +152,27 @@ export async function readPrivate(path: string, maxBytes = 65_536, permissionsCh
   try {
     const stat = await handle.stat();
     if (!stat.isFile() || stat.nlink !== 1 || stat.size > maxBytes) throw new WalletError("wallet_recovery_required", "Invalid wallet file type or size");
+    return await handle.readFile();
+  } finally { await handle.close(); }
+}
+
+/**
+ * Reads an encrypted backup the user supplies. A backup is usually copied from another computer, so it
+ * keeps whatever owner and permissions the copy gave it; its authenticated encryption, not the file's
+ * permissions, protects it. Only a bounded regular file is accepted.
+ */
+export async function readBackupFile(path: string, maxBytes: number): Promise<Buffer> {
+  // Checked before opening, since opening a FIFO or device could block or read without end.
+  let found;
+  try { found = await stat(path); } catch (error) {
+    if (isMissing(error)) throw new WalletError("backup_authentication_failed", "Backup file not found");
+    throw error;
+  }
+  if (!found.isFile() || found.size > maxBytes) throw new WalletError("backup_authentication_failed", "Backup must be a regular file of at most 24 MiB");
+  const handle = await open(path, constants.O_RDONLY);
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile() || opened.size > maxBytes) throw new WalletError("backup_authentication_failed", "Backup must be a regular file of at most 24 MiB");
     return await handle.readFile();
   } finally { await handle.close(); }
 }
