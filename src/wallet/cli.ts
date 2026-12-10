@@ -201,7 +201,7 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
     const review = await service.reviewAgentConsentRevocation();
     console.error("Revocation spends native gas and invalidates the registry nonce current at execution. If the nonce changes after submission, it can invalidate the newer nonce. Existing connections remain permanent.");
     console.error(JSON.stringify({ registry: review.registry, outstanding: review.outstanding, unblocks: review.unblocks, operation: review.record }, null, 2));
-    if (review.unblocks.length) console.error(`This revocation uses the unused nonce below ${review.unblocks.map(o => `${o.kind} ${o.request_id} (${o.status})`).join(", ")}. Once it lands, ${review.unblocks.length === 1 ? "that request" : "those requests"} can be sent again when the agent retries.`);
+    if (review.unblocks.length) console.error(`This revocation uses the unused nonce below ${review.unblocks.map(o => `${o.kind} ${o.request_id} (${o.status})`).join(", ")}. Once every earlier nonce is used, a waiting request may go through, or the agent may retry it unless it is a swap past its deadline.`);
     if (await textPrompt("Type REVOKE to authorize this registry operation: ") !== "REVOKE") throw new WalletError("policy_denied", "Revocation cancelled");
     const administration = await secretPrompt("Existing wallet administration passphrase: ");
     try { console.error(JSON.stringify(await service.revokeAgentConsent(review, administration), null, 2)); }
