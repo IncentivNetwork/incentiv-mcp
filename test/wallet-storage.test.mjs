@@ -12,7 +12,7 @@ import { MAINNET, configurationId } from "../src/config.ts";
 import { assertWalletNetwork, NetworkError } from "../src/network.ts";
 import { credentialNames, WalletStore } from "../src/wallet/store.ts";
 import { WalletError } from "../src/wallet/keystore.ts";
-import { exists, privateDirectory, verifyTree, writeNew } from "../src/wallet/files.ts";
+import { exists, privateDirectory, replacePrivate, verifyTree, writeNew } from "../src/wallet/files.ts";
 import { creationLock } from "../src/wallet/lock.ts";
 
 async function fixture(t, file = false) {
@@ -189,6 +189,16 @@ test("symlinks/junctions, hard links and permissive POSIX files are rejected", a
     await chmod(path, 0o644);
     await assert.rejects(f.store().createOrLoad(), { code: "wallet_permissions_invalid" });
   }
+});
+
+test("a replacement whose temporary copy cannot be written keeps the file and leaves no copy", async t => {
+  const f = await fixture(t), path = join(f.root, "journal.json");
+  await privateDirectory(f.root);
+  await writeNew(path, "saved");
+  // Content Node cannot write fails the copy after its file exists, as a full disk does.
+  await assert.rejects(replacePrivate(path, 42), { code: "ERR_INVALID_ARG_TYPE" });
+  assert.equal(await readFile(path, "utf8"), "saved");
+  assert.deepEqual(await readdir(f.root), ["journal.json"]);
 });
 
 test("a stale timestamp does not authorize stealing a live process's creation lock", async (t) => {
