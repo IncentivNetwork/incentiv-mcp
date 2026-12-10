@@ -582,7 +582,9 @@ export class WalletService {
         // approval's nonce, the agent may already have sent it under a new request ID, so the approval is kept, as in approve.
         if (record.approval && nonceUsedHere()) {
           const taken = takenBy();
-          throw taken ? nonceTakenError(taken) : new WalletError("operation_pending", nonceUsedByAction(record.nonceTakenBy!));
+          // With only the marker left, nothing settles that a retry could wait for, and status cannot tell this from a reorg
+          // that freed the nonce, so the request fails here, as the next retry on the moved nonce would.
+          throw taken ? nonceTakenError(taken) : new WalletError("validation_failed", nonceUsedByAction(record.nonceTakenBy!));
         }
         clearUnsignedReview(record);
         await journal.transition(record, "approval_required");
@@ -644,6 +646,8 @@ export class WalletService {
           // never be sent under this request ID, as its status says.
           clearUnsignedReview(r);
           await this.prepareUnsignedOperation(s, r, state);
+        } else if (!matchesAccountState(r.operation, state) && r.nonceTakenBy && !takenBy()) {
+          throw new WalletError("validation_failed", nonceUsedByAction(r.nonceTakenBy));
         }
         const validated = validateOperation(this.ctx.config, s.envelope, intent, r.operation!, { nonce: state.nonce, deployed: state.deployed, hash: r.userOpHash!, deadline: r.deadline });
         const assessment = assessPolicy(limits, { ...this.registryPolicy(intent), token: intent.token, tokenOut: intent.tokenOut, amount: intent.amount, to: intent.to, swap: kind === "swap", slippage: intent.slippageBps, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });

@@ -1014,7 +1014,7 @@ test("an approval whose nonce another request used is never rebuilt once that re
     });
     if (stage === "expired") assert.equal((await f.service.send("transfer", approvedArgs)).status, "expired");
     else {
-      await assert.rejects(f.service.send("transfer", approvedArgs), { code: "validation_failed" });
+      await assert.rejects(f.service.send("transfer", approvedArgs), { code: "validation_failed", message: /new request ID/ });
       assert.equal((await f.service.review(approved)).records[0].userOpHash, exact.userOpHash);
     }
     assert.equal(f.submissions.length, 1);
@@ -1163,10 +1163,14 @@ test("an account change during a retry keeps an approval whose nonce another req
   chain.nonce = 1n;
   const exact = await review(), simulate = f.chain.simulate.bind(f.chain);
   f.chain.simulate = async validated => { await simulate(validated); chain.nonce = 2n; };
-  await assert.rejects(f.service.send("transfer", approvedArgs), { code: "operation_pending", message: new RegExp(`Request ${other} was signed on the nonce`) });
+  // Nothing settles that a retry could wait for, so the request fails rather than telling status to retry this ID.
+  await assert.rejects(f.service.send("transfer", approvedArgs), { code: "validation_failed", message: new RegExp(`Request ${other} was signed on the nonce.*new request ID`) });
   assert.deepEqual((await review()).approval, exact.approval);
+  const status = await f.service.operation(c.approved);
+  assert.equal(status.status, "failed");
+  assert.equal(status.next_action, undefined);
   f.chain.simulate = simulate;
-  await assert.rejects(f.service.send("transfer", approvedArgs), { code: "validation_failed" });
+  assert.equal((await f.service.send("transfer", approvedArgs)).status, "failed");
   assert.equal((await review()).userOpHash, exact.userOpHash);
   assert.equal(f.submissions.length, 1);
 });
