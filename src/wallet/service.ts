@@ -128,12 +128,14 @@ export class WalletService {
       && a.intentHash === digest(r.intent) && a.userOpHash === r.userOpHash
       && a.operationDigest === digest({ ...r.operation, signature: "0x" }) && a.expiresAt > Date.now();
   }
-  /** `retry` marks a signed request sent again, not a draft or a first submission: only then are later reservations left out (see covers). */
+  /**
+   * `retry` marks a signed request sent again, not a draft or a first submission: only then are later reservations left out (see covers).
+   * `postSimulationRevocationState` is the state read after a revocation draft's simulation: its bytes are checked there without simulating again.
+   */
   private async revalidate(s: WalletSession, journal: Journal, r: OperationRecord, retry = false, postSimulationRevocationState?: ChainState): Promise<void> {
     await this.canSubmit(s, r);
     const limits = await this.enabled(s), state = postSimulationRevocationState ?? await this.chain.state(s.envelope);
     const revocationDraft = r.intent.kind === "revoke_agent_consent" && r.status === "preparing";
-    // Simulation is skipped only for a revocation draft whose reviewed bytes were just simulated by this same call path.
     if (postSimulationRevocationState && !revocationDraft) throw new Error("A post-simulation state applies only to a consent revocation draft");
     if (!r.operation || !r.userOpHash) throw new WalletError("wallet_recovery_required", revocationDraft ? "Revocation review is missing its prepared operation. Review revocation again" : "Signed operation is missing");
     assertCurrentNonce(journal, r, state, "retry this request");
