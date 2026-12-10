@@ -327,13 +327,16 @@ last hour is still being rechecked and an RPC cannot be read, reading or retryin
 a request fails with `rpc_unavailable`, as for x402 payments; older settlements
 still read from the journal. When a reorg leaves several main-lane requests
 pending, retrying or replacing the earliest checks the balance without the
-reservations of the later ones, since those requests cannot land before it
-settles. The reservations still count against the daily budget, and against a new
-request through its first submission. A later request this wallet retries is
-checked against the balance left then, but bytes already relayed before the reorg
-may land right after the earlier one without that check; the chain still limits
-them to the balance, so one the balance no longer covers fails, though it may
-still pay its gas.
+reservations of the later ones, since those requests cannot run before it. The
+reservations still count against the daily budget, and against a new request
+through its first submission. A later request this wallet retries is checked
+against the balance left then, but bytes already relayed before the reorg may
+land without that check, right after the earlier one or in the same bundle. The
+chain still limits them to the balance, so one the balance no longer covers
+fails, though it may still pay its gas. A bundle takes the gas paid in CENT
+before it runs any of its operations, so a later request that pays in CENT can
+also leave an earlier one in the same bundle short of CENT. The earlier one then
+fails too, and may still pay its gas.
 
 A signed token-paid replacement can become unsendable when the paymaster's terms
 move, since the bundler then refuses the same bytes. Use `--native-gas` to review

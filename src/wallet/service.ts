@@ -2242,10 +2242,12 @@ function reservedSpend(journal: Journal, skip: (o: OperationRecord) => boolean =
  * hold their own nonce lanes, so several can be pending beside each other and beside one main-nonce operation.
  * A payment the seller settled is counted against both until its receipt confirms it, which errs on refusing.
  * A retry or replacement of a main-lane request, `beforeLater`, leaves out main-lane requests at later nonces: they
- * cannot land before it settles, and each is checked against the balance left then when this wallet retries it
- * (bytes already relayed may land without that check: the chain limits them to the balance, though one that reverts
- * still pays its gas). The daily budget and the wallet status's pending reservations still count them, and so does a
- * new request through its first submission. x402 payments, on their own lanes, are always counted.
+ * cannot run before it, and each is checked against the balance left then when this wallet retries it. Bytes already
+ * relayed may land without that check: the chain limits them to the balance, though one that reverts may still pay
+ * its gas. EntryPoint takes a bundle's CENT gas before running any of it, so a later request that pays in CENT can
+ * make an earlier one in the same bundle revert too. The daily budget and the wallet status's pending reservations
+ * still count later requests, and so does a new request through its first submission. x402 payments, on their own
+ * lanes, are always counted.
  */
 function covers(balances: Spend, journal: Journal, spend: Spend, except?: OperationRecord, beforeLater = false): boolean {
   const later = (o: OperationRecord) => beforeLater && !!except && holdsMainNonce(except) && holdsMainNonce(o) && BigInt(o.nonce!) > BigInt(except.nonce!);
