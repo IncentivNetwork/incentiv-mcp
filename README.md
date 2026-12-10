@@ -15,6 +15,8 @@ incentiv-mcp setup
 
 Setup chooses your app, sets spending permissions, asks you to save two passwords (administration and backup recovery) and verifies your backup. Restart the app and ask: **“Show the Incentiv network status, then my wallet balance.”** Setup never sends funds.
 
+If you are upgrading, keep a verified encrypted backup. To reopen a wallet or restore its backup, use the build that last wrote it or a newer compatible build. See the [wallet upgrade guide](docs/wallet-usage.md#upgrade-an-existing-wallet).
+
 Rerun `incentiv-mcp setup` to finish an interrupted setup or reconnect an existing wallet. Use `incentiv-mcp --wallet-profile second setup` only to create a separate wallet. Stop new signing at any time with `incentiv-mcp wallet disable`.
 
 To run from a source checkout instead:
@@ -29,7 +31,12 @@ See the [setup walkthrough](https://github.com/IncentivNetwork/incentiv-mcp/blob
 
 ## Build, sign, broadcast
 
-Chain tools never hold keys. A `build_*` tool returns the fully populated **unsigned** operation and `sign_hash`, the exact hash to sign. Your wallet, or any external signer you choose, signs it. A `broadcast_*` tool then relays the signed operation to the bundler or RPC. Local wallet transfers and swaps do the same steps on this computer, within your policy.
+Chain builders never hold keys. Choose the signing flow for the object the builder returns.
+
+- **Smart-account UserOperations.** Use `build_transfer`, `build_swap`, or `build_bridge_transfer_out`. Sign the 32 bytes of `sign_hash` as an EIP-191 personal message with the account owner key, then submit the operation and signature with `broadcast_user_operation`. If the bundler returns an unexpected hash or leaves submission uncertain, check the expected hash from the error before retrying. By default submission and canonical EntryPoint confirmation across the configured RPCs share a 45-second budget. A pending result includes the hash to track with `get_user_operation`. That lookup reads the explorer, which can lag the chain. Use `wait: false` to return after submission.
+- **Ordinary EIP-1559 transactions.** Use `build_transaction` or `build_bridge_transfer`. Sign each unsigned transaction with the source EOA key and submit the signed raw transaction with `broadcast_transaction`. Network verification, submission and the receipt wait share a 45-second budget. A node refusal covers only that attempt: an earlier send of the same bytes may still be mined, so the result includes the transaction hash to check. Never sign a replacement with a different nonce. For bridge-in, pass the same source `chain` for every step. Before sending the next step, verify that the intended transaction succeeded. If the result is `replaced`, check which transaction used the nonce and whether it performed the intended step. An insufficient positive Ethereum USDT allowance may require a reset, then approval, then transfer.
+
+Local wallet transfers and swaps build, sign and submit automatically within your policy. Local wallet tools do not submit bridge operations.
 
 ## Tools
 
@@ -49,16 +56,15 @@ Notable behaviors:
 - Token arguments accept a symbol (`USDC`), an address, or `CENT` for native. Symbols resolve to the official bridged tokens. Ambiguous symbols return the candidate addresses.
 - `build_transfer` and `build_swap` run Incentiv's on-chain **TransferGate** check on each call. They warn if a transfer would be escrowed (`PENDING`) or rejected, and return the gas quote before anything is signed.
 - Swaps route through WCENT automatically, handle native CENT on either side (wrap and unwrap), and enforce `slippage_bps` (default 1%).
-- `gas_token` pays gas through the Unified Token Paymaster. `get_gas_payment_options` estimates a typical transfer, checks USDC and WCENT independently of the explorer, and samples additional ERC-20 tokens. Other tokens require paymaster approval and a usable pool quote.
+- `gas_token` pays gas through the Unified Token Paymaster. `get_gas_payment_options` estimates a typical transfer and returns the options it can price within 45 seconds. It checks USDC and WCENT independently of the explorer, and samples additional ERC-20 tokens from one explorer page. When `discovery_truncated` is true, the sample may omit eligible tokens. The `discovery_available`, `native_pricing_available`, and `token_pricing_available` flags show which sources responded. `temporarily_unavailable` lists individual tokens that could not be priced. If an account balance read fails, the estimate can still be returned with `balance_available: false` and no `sufficient` result. Other tokens require paymaster approval and a usable pool quote. Use the actual operation's quote for budgeting. Plain EVM transactions pay gas in the source chain's native token.
 - Gas is estimated without a key. The server signs the estimation call with a throwaway ephemeral key that is never returned. The real owner signature is produced only on the client.
-- For a smart-account operation, sign `sign_hash` as an EIP-191 personal message with the owner key and relay it with `broadcast_user_operation`. Sign plain transactions with the source-chain EOA key and relay them with `broadcast_transaction`.
-- `get_bridge_routes` lists configured routes offline. Set `include_gas: true` for live interchain fee quotes. For an inbound bridge build, submit each transaction with the source chain and wait for confirmation before the next. Ethereum USDT may require an allowance reset, then approval, then the bridge transfer.
+- `get_bridge_routes` lists configured routes offline. Set `include_gas: true` for live interchain fee quotes.
 
 EOAs appear only where raw EVM data does (balances, and the plain-transaction history behind `get_transactions`). `get_account_activity` covers user-operation history and is empty for EOAs.
 
 ## Connect an agent to Portal
 
-If the agent account is already deployed, call `sign_agent_link` with `parent` set to a Portal smart account that local policy allows. The agent signs its consent to that one parent and returns a Portal URL. The user trusts the agent in Portal and submits the connection from their own account, paying its fee. Do not call `link_agent` for this request. The consent expires after 24 hours, or earlier when local policy expires. Changing local policy afterwards does not withdraw it. To revoke outstanding consent, run `incentiv-mcp wallet agent-consent revoke` in your local terminal.
+If the agent account is already deployed, call `sign_agent_link` with `parent` set to a Portal smart account that local policy allows. The agent signs its consent to that one parent and returns a Portal URL. The user trusts the agent in Portal and submits the connection from their own account, paying its fee. Do not call `link_agent` for this request. The consent expires after 24 hours, or earlier when local policy expires. Changing local policy afterwards does not withdraw it. To revoke outstanding consent, run `incentiv-mcp wallet agent-consent revoke` in your local terminal; see [expiry and cancellation](docs/agent-registry.md#expiry-and-cancellation).
 
 Otherwise, call `prepare_agent_link` and open its Portal URL. Check the agent and parent smart-account addresses, approve the connection in Portal, and pass the returned approval JSON to `link_agent` with a fresh `request_id` UUID. Reuse that UUID for identical retries and check `get_agent_operation` for confirmation. The agent pays gas and can deploy in its first linking operation.
 
@@ -66,9 +72,9 @@ Existing wallets must approve the new capability manifest and review their polic
 
 ## Pay for x402 resources
 
-The wallet can pay websites and APIs that charge per request with [x402](https://x402.org), in USDC from its smart account, using the `incentiv-userop` scheme of [`@incentiv/x402`](https://github.com/IncentivNetwork/incentiv-x402-public). It is off until you allow it in `incentiv-mcp setup`, which asks for a maximum price per payment and which sites and sellers may be paid.
+The wallet can pay websites and APIs that charge per request with [x402](https://x402.org), in USDC from its smart account, using the `incentiv-userop` scheme of [`@incentiv/x402`](https://github.com/IncentivNetwork/incentiv-x402-public). It is off by default. In `incentiv-mcp setup`, choose to review permissions and set a maximum price and the sites and sellers the wallet may pay.
 
-Call `get_x402_payment_requirements` to see a resource's live price without paying, then `pay_x402_resource` with `max_amount` and a fresh `request_id`. The wallet refuses a price above `max_amount` or outside policy before signing. Payments also count against your USDC limits, and gas (about 0.03 USDC) is paid on top. Only the seller submits a payment; one that was sent but never settled stays reserved until it settles or you cancel it with `wallet operation resolve <request_id> --replace`. `discover_x402_resources` searches the facilitator's catalog. See [x402 payments](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/docs/x402.md).
+Use `discover_x402_resources` to search the facilitator's catalog and `get_x402_payment_requirements` to see a resource's live price without paying. An unpaid POST can still act on the resource. Use `pay_x402_resource` with `max_amount` and a fresh `request_id` for a new purchase. The wallet checks the price against your cap and policy before signing. Gas is paid on top, either in USDC through the paymaster (about 0.03 USDC) or in CENT with `gas_token: "native"`. If delivery is uncertain, check the original request with `get_agent_operation` before buying again. A payment the seller may hold stays reserved until its nonce is resolved. See the [x402 guide](docs/x402.md#after-the-payment-is-sent) for retry and cancellation.
 
 ## Optional text screening with Agent Wormhole
 
@@ -94,7 +100,7 @@ The server registers nine wallet tools and three x402 tools without touching sto
 
 Runtime dependencies are exact, and the full dependency graph is published in `npm-shrinkwrap.json`. Installation never runs a wallet migration.
 
-The built-in network is defined in [src/mainnet.json](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/src/mainnet.json): an immutable network identity, a versioned capability manifest, hash-pinned account creation bytecode, and independently replaceable endpoints. Local stdio startup verifies the Incentiv RPC chain ID, genesis, contract code hashes, factory beacon, account implementation and account derivation. A failed local check prevents startup. Live bridge tools verify the chains they use, and a remote broadcast verifies its selected chain.
+The built-in network is defined in [src/mainnet.json](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/src/mainnet.json): an immutable network identity, a versioned capability manifest, hash-pinned account creation bytecode, and independently replaceable endpoints. Local stdio startup verifies the Incentiv RPC chain ID, genesis, contract code hashes, factory beacon, account implementation and account derivation. A failed local check prevents startup. Live bridge tools verify the chains they use, and a remote broadcast verifies its selected chain. Registry checks run before registry operations and capability approval.
 
 Endpoint overrides keep that identity:
 
@@ -127,10 +133,12 @@ npm install
 npm run ci          # offline tests + typecheck
 npm run build       # tsc -> dist/
 node test-live.mjs  # live checks: keyless build yields a correct userOpHash; signing scheme
-node test-mcp.mjs   # end-to-end: read, build (unsigned), client signs, broadcast
+node test-mcp.mjs   # stdio smoke test, including bundler rejection of a wrong-owner signature
 ```
 
 Built on `@modelcontextprotocol/sdk` and `viem`. The ERC-4337 v0.7 build path (packing, hashing, paymaster math, keyless gas estimation) is implemented against Incentiv's deployed contracts. The user-op hash and EIP-191 signature scheme are verified against the on-chain EntryPoint and SignatureVerifier in `test-live.mjs`.
+
+See [contributor validation](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/.github/contributor-validation.md) for the local Agent Registry fork test and the opt-in x402 mainnet suite.
 
 ## Automated local wallet
 

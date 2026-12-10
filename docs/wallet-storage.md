@@ -1,9 +1,8 @@
 # Local wallet storage and CLI
 
-The local wallet is wired into stdio and the interactive CLI. HTTP remains
-keyless. Policy administration, backup/restore, validation, signing, authenticated
-journaling and retry/replacement handling are implemented. Signing happens only
-under the authenticated policy.
+The local wallet is available through stdio and the interactive CLI. Routine
+wallet signing follows the authenticated policy. Terminal administration covers
+policy changes, backup and restore, exact-operation review, and recovery.
 
 `localWalletStore(config).createOrLoad()` creates or authenticates the one wallet
 at `~/.incentiv-mcp/wallet`. It returns verified public metadata with
@@ -57,7 +56,7 @@ permissions are never silently repaired. New secret files are protected before
 secret bytes are written.
 
 Windows ACL operations are in the inspectable
-[`windows-permissions.ps1`](../src/wallet/windows-permissions.ps1) asset, copied
+[`windows-permissions.ps1`](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/src/wallet/windows-permissions.ps1) asset, copied
 alongside compiled code by `npm run build`. It receives only public paths/actions
 on stdin and runs with `-File` under the normal execution policy. It does not use
 encoded commands, execution-policy bypasses, or antivirus exclusions. A blocked
@@ -88,7 +87,7 @@ Old backups require `wallet restore --in FILE --upgrade-implementation`, recover
 and administration authentication, and an empty destination. The source backup is
 never rewritten. New backups retain the authenticated network/manifest lineage.
 
-The strict envelope schema is in [`keystore.ts`](../src/wallet/keystore.ts).
+The strict envelope schema is in [`keystore.ts`](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/src/wallet/keystore.ts).
 It accepts only schema version 1, HKDF-SHA256, AES-256-GCM, salt `"0"`, and a strict
 disabled or configured policy. Configured policies include a separate scrypt
 administration verifier authenticated by the envelope. Extra fields, unknown algorithms, and noncanonical
@@ -107,7 +106,7 @@ base64 or incorrect field lengths are rejected.
   and the network identity. After decryption, recompute the owner and smart-account
   address locally, then compare them with the authenticated metadata.
 
-[`test/fixtures/wallet-v1.json`](../test/fixtures/wallet-v1.json) publishes the
+[`test/fixtures/wallet-v1.json`](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/test/fixtures/wallet-v1.json) publishes the
 exact AAD, public test keys, derived AES key, nonce, ciphertext, and tag for
 interoperability. **Those test keys are public; never fund their account.**
 Regenerate the fixture with
@@ -195,19 +194,23 @@ Storage errors do not include raw credential-provider or filesystem error payloa
 
 ## Policy and recovery commands
 
+For terminal withdrawal of issued Portal consent, see
+[Agent Registry](agent-registry.md#expiry-and-cancellation).
+
 ```text
 incentiv-mcp wallet policy configure
 incentiv-mcp wallet doctor
 incentiv-mcp wallet init
 incentiv-mcp wallet capabilities approve [--previous <config.json>]
+incentiv-mcp wallet agent-consent revoke
+incentiv-mcp wallet upgrade-implementation
 incentiv-mcp wallet recover
 incentiv-mcp wallet approve <request-id>
-incentiv-mcp wallet agent-consent revoke
 incentiv-mcp wallet disable
 incentiv-mcp wallet operation resolve <request-id>
 incentiv-mcp wallet operation resolve <request-id> --replace [--native-gas]
 incentiv-mcp wallet backup --out <file>
-incentiv-mcp wallet restore --in <file>
+incentiv-mcp wallet restore --in <file> [--upgrade-implementation]
 incentiv-mcp wallet x402 clear-bindings [--older-than-days <n>]
 incentiv-mcp wallet x402 clear-archive [--older-than-days <n>]
 incentiv-mcp wallet migrate [1]
@@ -224,6 +227,13 @@ Token keys are `native` or pinned contract addresses. ERC-20 transfers need sele
 router/token selectors and either explicit `trustedRpcOrigins` or two
 administrator-attested independently operated RPC origins. Add the gas token to
 the token limits too.
+
+Saving policy through the CLI can re-enable a disabled wallet while an operation
+owns a nonce. Use this path when a pending operation blocks the backup that
+guided setup requires. Review the exact limits and pending records before
+authorizing the change. To re-enable solely for recovery, use a policy that
+grants only the intended ongoing permissions; terminal replacement is reviewed
+separately. See [x402 cancellation](x402.md#after-the-payment-is-sent).
 
 For automated use of the public RPC, add
 `"trustedRpcOrigins": ["https://rpc.incentiv.io"]` during authenticated policy
@@ -255,8 +265,11 @@ authenticated summaries with their request IDs, hashes, and daily spend. Records
 from older releases without a receipt block are eligible once outside the 24-hour
 spend window. Compacted request IDs remain bound and status can still be looked up
 by operation hash. New operations pause at 12 MiB so pending settlement and
-recovery can write within the 16 MiB journal limit. Older builds cannot open
-journals or backups with compacted main-lane history.
+recovery can write within the 16 MiB journal limit. Clearing archived x402
+payments can free space when they contribute to the limit. Compacted main-lane
+records are retained and can eventually reach the admission limit on their own.
+Use a build that supports compacted main-lane history to open journals or
+backups containing it.
 
 `wallet doctor` checks the network and the bundler without reading credentials
 or wallet storage.
@@ -273,7 +286,9 @@ operation/hash, gas/payment limits, and swap minimum/deadline for at most five
 minutes. Wallet policy expiry ends any remaining approval window. After expiry,
 the wallet refuses new approvals, signatures, and relay of original operations.
 Previously transmitted signatures can still settle. Status checks and locally
-reviewed same-nonce cancellation remain available. Approval covers the displayed
+reviewed same-nonce cancellation remain available. An enabled wallet can also
+[revoke outstanding agent consent](agent-registry.md#expiry-and-cancellation)
+after expiry. Approval covers the displayed
 policy exceptions, including the specific assets over their daily limits.
 The wallet checks for new exceptions before signing and relaying. If one
 appears, retrying an unsigned request with the same ID returns
@@ -299,9 +314,9 @@ whichever is later. A lapsed request is evaluated afresh on retry. Replacement
 review builds a zero-value self-transfer at the original nonce using the original operation’s gas token,
 or native gas with `--native-gas` when the token balance or paymaster cannot cover it;
 either original or replacement may win. For each asset, the wallet reserves the
-largest amount one candidate can spend until a verified receipt resolves the nonce. When the bundler no longer reports a receipt, the
-wallet searches the EntryPoint's events from the block the operation was signed at
-once its nonce has been used. Disabling prevents either from being rebroadcast by this wallet; an x402 payment the seller holds can still settle after its seller deadline if its nonce has yet to be consumed.
+largest amount one candidate can spend until a verified receipt resolves the nonce. When the bundler no longer reports a receipt and the nonce
+has been used, the wallet searches EntryPoint events starting up to 128 blocks
+before the signing block. Disabling prevents either from being rebroadcast by this wallet; an x402 payment the seller holds can still settle after its seller deadline if its nonce has yet to be consumed.
 For new settlements the wallet rechecks the receipt block and nonce until the
 settlement is 128 blocks deep. A reorg can reopen the request and restore its
 reservations. A reopened request can sit above the account's nonce, when another
