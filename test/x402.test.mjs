@@ -2795,6 +2795,23 @@ test("a payment window too short to prepare and send in is refused before anythi
   assert.equal(sizeRequirements({ x402Version: 2, accepts: [{ ...requirements, maxTimeoutSeconds: 30 }] }, MAINNET)[0].option.maxTimeoutSeconds, 30);
 });
 
+test("an unlisted gas asset refuses an x402 purchase without reading its balance", async t => {
+  const f = await x402Fixture(t), balances = f.chain.balances;
+  await f.store.session(s => {
+    const policy = s.envelope.policy;
+    return s.savePolicy({ ...policy, limits: { ...policy.limits, tokens: { [usdc]: policy.limits.tokens[usdc] } } });
+  });
+  f.chain.balances = async (wallet, tokens, block) => {
+    assert.ok(!tokens.includes("native"), "x402 cannot approve spending an unlisted gas balance");
+    return balances(wallet, tokens, block);
+  };
+  await assert.rejects(f.service.payX402({ url: URL_, gas_token: "native", max_amount: "0.05", request_id: randomUUID() }), {
+    code: "policy_denied", message: /gas_payment_limit/,
+  });
+  assert.equal((await f.records()).length, 0);
+  assert.equal(f.seen.payments.length, 0);
+});
+
 test("a balance above a listed token's exposure refuses a payment before anything is journaled", async t => {
   const f = await x402Fixture(t), balances = f.chain.balances;
   f.chain.balances = async (wallet, list) => ({ ...await balances(wallet, list), [usdc]: "100000001" });

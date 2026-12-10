@@ -1458,7 +1458,7 @@ export class WalletService {
     // The unpaid request can take a while; a settlement rolled back meanwhile must hold its reservation again
     // before the balance is counted, or the restored funds would pay twice.
     const state = await this.chain.state(s.envelope).catch(rethrowSnapshotError);
-    const balances = await this.spendingBalances(journal, this.spendBalanceTokens(limits, { token: xcfg.usdc, gasToken }), state);
+    const balances = await this.spendingBalances(journal, Object.keys(limits.tokens), state);
     assertDeploysOnce(state.deployed, journal);
     // Deployment and fees can change the encoded header. Spend state can make a refused offer affordable.
     const { baseFeePerGas, maxFeePerGas, maxPriorityFeePerGas } = state.fees;
@@ -1636,7 +1636,7 @@ export class WalletService {
     if (state.nonce !== BigInt(r.nonce!)) throw new WalletError("operation_pending", "This payment's nonce lane has moved; check get_agent_operation");
     const validated = validateOperation(this.ctx.config, s.envelope, r.intent, { ...r.operation!, signature: "0x" }, { nonce: state.nonce, deployed: state.deployed, hash: r.userOpHash! });
     if (digest(validated.spend) !== digest(r.reservation)) throw new WalletError("wallet_recovery_required", "Operation reservation does not match the signed spend");
-    const balances = await this.spendingBalances(journal, this.spendBalanceTokens(limits, r.intent), state).catch(rethrowSendCheckError), used = journal.used();
+    const balances = await this.spendingBalances(journal, Object.keys(limits.tokens), state).catch(rethrowSendCheckError), used = journal.used();
     for (const [token, amount] of Object.entries(pendingReservation(r))) addSpend(used, token, -BigInt(amount));
     const violations = policyViolations(limits, { token: r.intent.token, amount: r.intent.amount, swap: false, slippage: 0, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: r.intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls, x402: { origin: r.intent.x402!.origin, payTo: r.intent.to! } });
     if (violations.length) throw new WalletError("policy_denied", `Local wallet policy no longer allows this payment: ${violations.join(", ")}; ${consequence}`);
