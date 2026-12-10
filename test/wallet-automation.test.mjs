@@ -3,7 +3,8 @@ import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { ResourceNotFoundRpcError, encodeAbiParameters, encodeEventTopics, keccak256, parseAbiItem, zeroAddress } from "viem";
+import { ResourceNotFoundRpcError, encodeAbiParameters, encodeEventTopics, encodeFunctionData, keccak256, parseAbiItem, zeroAddress } from "viem";
+import { erc20Abi } from "../src/abi.ts";
 import { MAINNET } from "../src/config.ts";
 import { Ctx } from "../src/context.ts";
 import { operationEvent } from "../src/userop-receipt.ts";
@@ -31,6 +32,33 @@ test("dust in a token the policy does not list does not block spending", async t
   // Anyone can send an unlisted canonical token to the public account address.
   f.chain.balances = async (wallet, tokens) => ({ ...await balances(wallet, tokens), [weth]: "1" });
   assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
+});
+
+test("spending an unlisted pinned token still requires exact-operation approval", async t => {
+  const f = await fixture(t), id = randomUUID();
+  const weth = MAINNET.manifest.canonicalTokens.WETH.address.toLowerCase();
+  const request = { ...args(id), token: "WETH" };
+  const nativeToken = f.chain.token;
+  f.chain.token = ref => ref === "WETH" ? Promise.resolve({ address: weth, decimals: 18 }) : nativeToken(ref);
+  const balances = f.chain.balances;
+  f.chain.balances = async (...params) => ({ ...await balances(...params), [weth]: "1000" });
+  f.chain.build = async (wallet, intent, state) => {
+    const built = unsigned(wallet, intent, state);
+    const data = encodeFunctionData({ abi: erc20Abi, functionName: "transfer", args: [intent.to, BigInt(intent.amount)] });
+    built.op.callData = encodeExecuteBatch([{ to: weth, value: 0n, data }]);
+    built.userOpHash = computeUserOpHash(built.op, MAINNET.identity.entryPoint.address, MAINNET.identity.chainId);
+    return built;
+  };
+
+  const pending = await f.service.send("transfer", request);
+  assert.equal(pending.status, "approval_required");
+  assert.ok(pending.reasons.includes("per_transaction_limit"));
+  assert.ok(pending.reasons.includes("daily_limit"));
+  assert.equal(f.submissions.length, 0);
+  const [reviewed] = (await f.service.review(id, { forApproval: true })).records;
+  await f.service.approve(id, password, digest(reviewed));
+  assert.equal((await f.service.send("transfer", request)).status, "submitted");
+  assert.equal(f.submissions.length, 1);
 });
 
 test("trusted RPC policy is explicit, authenticated, and leaves legacy AAD unchanged", async () => {
