@@ -128,21 +128,27 @@ export class WalletService {
       && a.intentHash === digest(r.intent) && a.userOpHash === r.userOpHash
       && a.operationDigest === digest({ ...r.operation, signature: "0x" }) && a.expiresAt > Date.now();
   }
-  /** `retry` marks a signed request sent again, not a draft or a first submission: only then are later reservations left out (see covers). */
-  private async revalidate(s: WalletSession, journal: Journal, r: OperationRecord, retry = false): Promise<void> {
+  /**
+   * `retry` marks a signed request sent again, not a draft or a first submission: only then are later reservations left out (see covers).
+   * `postSimulationRevocationState` is the state read after a revocation draft's simulation: its bytes are checked there without simulating again.
+   */
+  private async revalidate(s: WalletSession, journal: Journal, r: OperationRecord, retry = false, postSimulationRevocationState?: ChainState): Promise<void> {
     await this.canSubmit(s, r);
-    const limits = await this.enabled(s), state = await this.chain.state(s.envelope);
+    const limits = await this.enabled(s), state = postSimulationRevocationState ?? await this.chain.state(s.envelope);
     const revocationDraft = r.intent.kind === "revoke_agent_consent" && r.status === "preparing";
+    if (postSimulationRevocationState && !revocationDraft) throw new Error("A post-simulation state applies only to a consent revocation draft");
     if (!r.operation || !r.userOpHash) throw new WalletError("wallet_recovery_required", revocationDraft ? "Revocation review is missing its prepared operation. Review revocation again" : "Signed operation is missing");
     assertCurrentNonce(journal, r, state, "retry this request");
     const validated = validateOperation(this.ctx.config, s.envelope, r.intent, { ...r.operation, signature: "0x" }, { nonce: state.nonce, deployed: state.deployed, hash: r.userOpHash, deadline: r.deadline });
     if (digest(validated.spend) !== digest(r.reservation)) throw new WalletError("wallet_recovery_required", "Operation reservation does not match the signed spend");
     const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state), used = journal.used();
     if (r.intent.kind === "revoke_agent_consent") {
-      // The spending read can reopen a settled operation. Never let revocation replace it at the same nonce.
-      const reopened = earliestMainNonce(journal, r);
-      if (reopened && (revocationDraft || BigInt(reopened.nonce!) <= validated.op.nonce)) {
-        throw mainNoncePending(reopened, "retry revocation");
+      // The spending read can reopen a settled operation.
+      if (revocationDraft) {
+        assertRevocationNonce(journal, state, "retry revocation");
+      } else {
+        const reopened = earliestMainNonce(journal, r);
+        if (reopened && BigInt(reopened.nonce!) <= validated.op.nonce) throw mainNoncePending(reopened, "retry revocation");
       }
     }
     assertDeploysOnce(state.deployed, journal, r);
@@ -177,7 +183,7 @@ export class WalletService {
       throw new WalletError(error.code, `${error.detail}. Signed request ${r.requestId} cannot be sent but still holds the account nonce, so first clear it with wallet operation resolve ${r.requestId} --replace in your local terminal${r.intent.kind === "link_agent" ? ", then use a fresh Portal approval with a new request ID" : ""}`);
     });
     if (r.intent.kind === "swap") await this.chain.verifySwap(s.envelope, r.intent, limits, state);
-    await this.chain.simulate(validated).catch((error: unknown) => {
+    if (!postSimulationRevocationState) await this.chain.simulate(validated).catch((error: unknown) => {
       // The same bytes may never pass again, for example once the paymaster stops accepting their gas payment, yet they still hold the nonce.
       if (!(error instanceof WalletError) || error.code !== "simulation_failed") throw error;
       if (revocationDraft) throw new WalletError(error.code, `${error.detail}. Nothing was signed`);
@@ -708,11 +714,9 @@ export class WalletService {
   }
   /**
    * Refuses a new request while a pending main-lane request holds the account nonce, and returns the state it read.
-   * Without that state, the earliest pending request is named, as before any gap below it could be filled. `gap`
-   * says what a request waiting above an unused nonce means here: the caller may fill that nonce, or, for a caller
-   * that never can, it waits and the refusal says which request has to use it.
+   * If the state cannot be read, the earliest pending request is named.
    */
-  private async pendingMainNonce(s: WalletSession, journal: Journal, next: string, gap: "fill" | "wait" = "fill"): Promise<ChainState> {
+  private async pendingMainNonce(s: WalletSession, journal: Journal, next: string): Promise<ChainState> {
     const earliest = earliestMainNonce(journal);
     const current = await this.chain.state(s.envelope).catch((error: unknown) => {
       const failure = rpcOutage(error);
@@ -723,7 +727,6 @@ export class WalletService {
     });
     const holder = mainNonceHolder(journal, current);
     if (holder) throw mainNoncePending(holder, next);
-    if (gap === "wait" && earliest) throw waitsForGap(earliest, next);
     return current;
   }
   private registryPolicy(intent: Intent) {
@@ -866,8 +869,8 @@ export class WalletService {
     return this.store.session(async s => {
       await this.canSubmit(s);
       const journal = await Journal.open(s); await this.reconcile(journal, true);
-      // Revocation is signed on the account nonce from this terminal alone, so it never fills a gap below a waiting request.
-      const state = await this.pendingMainNonce(s, journal, "review revocation", "wait");
+      const state = await this.pendingMainNonce(s, journal, "review revocation");
+      assertNoPendingRegistry(journal, "review revocation");
       if (!state.deployed) throw new WalletError("validation_failed", "The agent account must be deployed before it can revoke consent");
       const nonce = (await this.chain.registryConsentNonce(s.envelope, state)).toString();
       const registry = registryCapability(this.ctx.config).proxy.address.toLowerCase();
@@ -879,7 +882,10 @@ export class WalletService {
       const validated = validateOperation(this.ctx.config, s.envelope, intent, record.operation, { nonce: state.nonce, deployed: true, hash: built.userOpHash });
       record.reservation = validated.spend;
       await this.revalidate(s, journal, record);
-      return { record, registry, outstanding: this.consentsAt(journal, registry, nonce, state.timestamp), policyDigest: digest(s.envelope.policy), expiresAt: Date.now() + 300_000 };
+      // Requests waiting above the unused nonce this revocation fills may go through once their nonces come up, so the user is told.
+      const unblocks = waitingAbove(journal, state.nonce)
+        .map(o => ({ request_id: o.requestId, kind: o.intent.kind, status: o.status, nonce: o.nonce! }));
+      return { record, registry, outstanding: this.consentsAt(journal, registry, nonce, state.timestamp), unblocks, policyDigest: digest(s.envelope.policy), expiresAt: Date.now() + 300_000 };
     });
   }
 
@@ -887,14 +893,18 @@ export class WalletService {
     return this.store.session(async s => {
       await authorize(s.envelope.policy, passphrase);
       const journal = await Journal.open(s); await this.reconcile(journal, true);
-      const current = await this.pendingMainNonce(s, journal, "retry revocation", "wait");
+      const current = await this.pendingMainNonce(s, journal, "retry revocation");
+      assertNoPendingRegistry(journal, "retry revocation");
       const { record, registry } = review;
-      const changed = () => new WalletError("approval_required", "Registry consent, account nonce or wallet policy changed. Nothing was signed. Review revocation again");
+      const changed = () => new WalletError("approval_required", "Registry consent, account nonce, waiting requests or wallet policy changed. Nothing was signed. Review revocation again");
       const checkReview = async (state: ChainState) => {
         if (!state.deployed) throw new WalletError("validation_failed", "The agent account is no longer deployed. Nothing was signed. Review revocation again once the account is deployed");
         const nonce = (await this.chain.registryConsentNonce(s.envelope, state)).toString();
         if (record.nonce !== state.nonce.toString() || nonce !== record.intent.registryNonce ||
           digest(this.consentsAt(journal, registry, nonce, state.timestamp)) !== digest(review.outstanding)) throw changed();
+        // A request reopened since the review, say by a reorg, would wait above this nonce without the user having been told.
+        const shown = new Set(review.unblocks.map(o => o.request_id));
+        if (waitingAbove(journal, state.nonce).some(o => !shown.has(o.requestId))) throw changed();
       };
       if (record.intent.kind !== "revoke_agent_consent" || !record.operation || !record.userOpHash ||
         review.policyDigest !== digest(s.envelope.policy) || review.expiresAt <= Date.now() ||
@@ -905,10 +915,8 @@ export class WalletService {
       // Deployment or nonce state can change while the bundler simulates the reviewed bytes.
       const state = await this.chain.state(s.envelope);
       await checkReview(state);
-      await this.chain.assertCanonicalSnapshot(state).catch(rethrowSnapshotError);
-      if (state.fees.baseFeePerGas > BigInt(record.operation.maxFeePerGas)) {
-        throw new WalletError("validation_failed", "Gas fee no longer covers the current base fee. Nothing was signed. Review revocation again");
-      }
+      // Recheck reservations and policy at the same snapshot used to confirm the review.
+      await this.revalidate(s, journal, record, false, state);
       const checkExpiry = () => {
         if (review.expiresAt <= Date.now()) throw new WalletError("approval_required", "Revocation review expired. Review revocation again");
       };
@@ -2391,6 +2399,9 @@ function mainNonceHolder(journal: Journal, state: Pick<ChainState, "nonce" | "bl
   return BigInt(earliest.nonce!) <= state.nonce || anyLagging(journal, state) ? earliest : undefined;
 }
 
+/** Main-lane requests holding a nonce above `nonce`, which a revocation signed at `nonce` lets go through. */
+const waitingAbove = (journal: Journal, nonce: bigint) => journal.data.records.filter(o => holdsMainNonce(o) && BigInt(o.nonce!) > nonce);
+
 /** Whether a head is below where any pending main-lane request was signed, so it may lag: a gap below them is then not trusted. */
 function anyLagging(journal: Journal, state: Pick<ChainState, "block">): boolean {
   return journal.data.records.some(record => holdsMainNonce(record) && lagging(record, state));
@@ -2455,12 +2466,10 @@ function approvedNonceTaker(journal: Journal, record: OperationRecord, policyDig
 const nonceTakenAction = (taken: OperationRecord) => `Request ${taken.requestId} ${holdsMainNonce(taken) ? "holds" : "used"} the nonce this request was built on, so this request can never be sent. Send this operation under a new request ID instead.`;
 const nonceTakenError = (taken: OperationRecord) => new WalletError("operation_pending", nonceTakenAction(taken));
 
-/**
- * Why a caller that cannot fill an unused account nonce itself waits for `waiting`, which holds a nonce above it. A
- * consent revocation is one: it is only ever signed and sent from the local terminal, on the account's own nonce.
- */
-function waitsForGap(waiting: OperationRecord, next: string) {
-  return new WalletError("operation_pending", `Request ${waiting.requestId} waits above the account's unused nonce and cannot settle until another request uses that nonce. Have the agent send a request the user needs on it, then ${resendStep(waiting)}, then ${next}`);
+function assertRevocationNonce(journal: Journal, state: ChainState, next: string): void {
+  const holder = mainNonceHolder(journal, state);
+  if (holder) throw mainNoncePending(holder, next);
+  assertNoPendingRegistry(journal, next);
 }
 
 /**

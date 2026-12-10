@@ -22,6 +22,11 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run ci
+        if: runner.os != 'Windows'
+      - name: Run Windows checks with limited test concurrency
+        if: runner.os == 'Windows'
+        # Concurrent wallet suites start PowerShell ACL helpers that can contend on the runner.
+        run: npm run typecheck && npm test -- --test-concurrency=2
       - run: npm run build
       - run: npm run check:package
       - name: Native Windows/macOS credential round trip
