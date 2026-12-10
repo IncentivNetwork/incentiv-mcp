@@ -273,7 +273,7 @@ export class WalletService {
     await journal.transition(r, status);
   }
 
-  /** Returns the requests whose settlement was found but could not be written, which the caller must not act on. */
+  /** Returns the requests whose new status could not be written, which the caller must not act on. */
   private async reconcile(journal: Journal, forSpending = false, requestedOperation?: string): Promise<Set<OperationRecord>> {
     const unrecorded = new Set<OperationRecord>();
     await this.reconcileSettlements(journal, forSpending);
@@ -303,7 +303,28 @@ export class WalletService {
       // skip that lookup, and a missing receipt leaves the live delivery in submitting.
       if (delivering && (requestedOperation === undefined ||
         (requestedOperation !== r.requestId && requestedOperation !== r.userOpHash))) continue;
-      if (r.status === "signed" && r.intent.kind === "x402_payment") await this.reconcileSignedX402(journal, r, state);
+      // A status is reported only once the journal holds it. If its write fails, the record returns to the copy last
+      // written, which also drops search progress past a settlement, and the next reconciliation writes it again.
+      let journaled = structuredClone(r);
+      const write = async (change: () => Promise<unknown>): Promise<boolean> => {
+        const sequence = journal.data.sequence;
+        try { await change(); } catch (error) {
+          // A write that failed after replacing the journal left it holding the change.
+          if (!isCommittedWriteError(error)) {
+            restoreRecord(r, journaled);
+            journal.data.sequence = sequence;
+            // Only a failed write is absorbed, so it stops neither this call nor the other requests.
+            if (!systemError(error)) throw error;
+            unrecorded.add(r);
+            return false;
+          }
+          if (error instanceof WalletError) throw error;
+        }
+        journaled = structuredClone(r);
+        return true;
+      };
+      const submissionUnknown = () => journal.transition(r, "submission_unknown");
+      if (r.status === "signed" && r.intent.kind === "x402_payment" && !await write(() => this.reconcileSignedX402(journal, r, state))) continue;
       if (!ownsNonce(r.status)) continue;
       if (r.status === "signed") {
         if (r.intent.kind === "x402_payment") continue;
@@ -312,25 +333,9 @@ export class WalletService {
           return undefined;
         });
         if (!current || current.nonce <= BigInt(r.nonce!)) continue;
-        await journal.transition(r, "submission_unknown");
+        if (!await write(submissionUnknown)) continue;
       }
-      if (r.status === "submitting" && !delivering) await journal.transition(r, "submission_unknown");
-      // A settlement is reported only once the journal holds it. If its write fails, the record returns to the copy
-      // last written, which also drops search progress past the settlement, and the next reconciliation records it again.
-      const journaled = structuredClone(r);
-      const record = async (settle: () => Promise<void>) => {
-        const sequence = journal.data.sequence;
-        try { await settle(); } catch (error) {
-          // A write that failed after replacing the journal left it holding the settlement.
-          if (isCommittedWriteError(error)) { if (error instanceof WalletError) throw error; return; }
-          restoreRecord(r, journaled);
-          journal.data.sequence = sequence;
-          // Only a failed write is absorbed. Any other error reaches the handling below with the record as journaled,
-          // so a submitted request can become submission_unknown, as after a failed lookup.
-          if (!systemError(error)) throw error;
-          unrecorded.add(r);
-        }
-      };
+      if (r.status === "submitting" && !delivering && !await write(submissionUnknown)) continue;
       try {
         const searched = searchProgress(r);
         // Search each signed candidate independently. Report lookup failures only if none yields a receipt.
@@ -355,7 +360,7 @@ export class WalletService {
             progressChanged = true;
           }
           if (!replaced) continue;
-          await record(async () => {
+          await write(async () => {
             const gasToken = candidate.gasToken ?? "native";
             const blockHash = replaced.blockHash?.toLowerCase() as Hex | undefined;
             r.consumed = gasToken === "native" ? { native: replaced.actualGasCost.toString() } : { [gasToken]: candidate.gasCharge! };
@@ -369,17 +374,16 @@ export class WalletService {
           settled = true; break;
         }
         if (settled) continue;
-        if (!receipt && r.intent.kind !== "x402_payment" && await this.reconcileExternalNonce(journal, r, state, record)) continue;
+        if (!receipt && r.intent.kind !== "x402_payment" && await this.reconcileExternalNonce(journal, r, state, write)) continue;
         // Save progress only after checking all candidates. If one settles, its write also keeps the progress.
         if (!receipt && (progressChanged || digest(r.externalSearch ?? {}) !== digest(journaled.externalSearch ?? {}))) {
-          r.sequence = ++journal.data.sequence;
-          await journal.save();
+          if (!await write(async () => { r.sequence = ++journal.data.sequence; await journal.save(); })) continue;
         }
         if (lookupFailure) throw lookupFailure.error;
         // For an x402 payment, submitted means the seller reported its settlement; keep that until the receipt shows.
         const settledBySeller = r.intent.kind === "x402_payment" && r.status === "submitted";
-        if (!receipt) { if (r.status === "submitted" && !settledBySeller) await journal.transition(r, "submission_unknown"); continue; }
-        await record(async () => {
+        if (!receipt) { if (r.status === "submitted" && !settledBySeller) await write(submissionUnknown); continue; }
+        await write(async () => {
           const spend: Spend = {};
           if (receipt.success) addSpend(spend, r.intent.token, BigInt(r.intent.amount));
           // Token-paymaster refunds are not inferred from an untrusted relay. Retain the
@@ -401,23 +405,23 @@ export class WalletService {
         });
       } catch (error) {
         if (error instanceof WalletError && !(error instanceof RpcDisagreementError)) throw error;
-        if (r.status === "submitted" && r.intent.kind !== "x402_payment") await journal.transition(r, "submission_unknown");
+        if (r.status === "submitted" && r.intent.kind !== "x402_payment") await write(submissionUnknown);
       }
     }
-    // When a settlement could not be written, defer optional maintenance so another write failure cannot hide
-    // the journaled result. A later reconciliation can record the settlement and compact the journal.
+    // When a status could not be written, defer optional maintenance so another write failure cannot hide
+    // the journaled result. A later reconciliation can write the status and compact the journal.
     if (!unrecorded.size) await compactX402(journal);
     return unrecorded;
   }
   /** Only a canonical event for this account and full nonce can settle a request using a different hash. */
-  private async reconcileExternalNonce(journal: Journal, r: OperationRecord, state: () => Promise<ChainState>, record: (settle: () => Promise<void>) => Promise<void>): Promise<boolean> {
+  private async reconcileExternalNonce(journal: Journal, r: OperationRecord, state: () => Promise<ChainState>, write: (change: () => Promise<void>) => Promise<boolean>): Promise<boolean> {
     const current = await state().catch(() => undefined);
     if (!current || current.nonce <= BigInt(r.nonce!)) return false;
     const receipt = await this.chain.externalReceipt(r).catch(() => undefined);
     if (!receipt?.externalUserOpHash || receipt.blockNumber === undefined || !receipt.blockHash) return false;
     const blockHash = receipt.blockHash.toLowerCase() as Hex;
     // Without the write the request stays as the journal holds it, so a lookup by the other hash finds nothing yet.
-    await record(async () => {
+    await write(async () => {
       r.transactionHash = receipt.transactionHash;
       r.settledBlock = receipt.blockNumber!.toString();
       r.consumedAt = sameSettlement(r, blockHash) ? r.consumedAt : Date.now();
@@ -499,8 +503,8 @@ export class WalletService {
         if (terminal(r.status)) return result(r);
       }
       const unrecorded = await this.reconcile(journal, true);
-      // Reconciliation may have just settled it, so it is returned rather than prepared again. A settlement it found
-      // but could not write is not sent again either: the request is returned as the journal holds it.
+      // Reconciliation may have just settled it, so it is returned rather than prepared again. One whose new
+      // status could not be written is not sent again either: the request is returned as the journal holds it.
       if (r && (terminal(r.status) || unrecorded.has(r))) return result(r);
       if (r && ownsNonce(r.status)) {
         if (prepareOnly) return result(r);
@@ -1062,8 +1066,8 @@ export class WalletService {
         const unsaved = [...unrecorded].find(r => r.requestId === requestId);
         if (unsaved) {
           assertX402Binding(unsaved, request);
-          // Its settlement was found but could not be written, so it is shown as journaled: nothing is claimed or sent.
-          return { ...x402Result(unsaved), content_delivered: false, next_action: `This payment's settlement was found on chain but could not be recorded yet; nothing was sent. Retry this request ID. ${X402_UNKNOWN_ACTION(requestId)}` };
+          // Its new status could not be written, so it is shown as journaled: nothing is claimed or sent.
+          return { ...x402Result(unsaved), content_delivered: false, next_action: `This payment's latest status could not be recorded yet; nothing was sent. Retry this request ID. ${X402_UNKNOWN_ACTION(requestId)}` };
         }
         if (flights.length >= 64) throw new WalletError("operation_pending", "Too many x402 purchases in progress; retry with the same request ID");
         flight.startedAt = Date.now();
@@ -1857,7 +1861,7 @@ export class WalletService {
       const main = r ? undefined : journal.archivedMainOperation(id);
       if (main) return archivedMainResult(main);
       if (!r) throw new WalletError("operation_not_found", "Unknown request ID");
-      // A settlement found but not yet written is shown as journaled rather than resent.
+      // A status not yet written is shown as journaled rather than resent.
       if (unrecorded.has(r)) return operationResult(r);
       if (r.status === "superseding") await this.submitReplacement(s, journal, r);
       // Only the seller submits an x402 payment; this wallet never relays it, and cancels it only by replacement.
@@ -1925,7 +1929,7 @@ export class WalletService {
       const main = journal.archivedMainOperation(id);
       if (main) throw new WalletError("operation_pending", `Request ${id} already ended as ${main.status} and holds no nonce to replace`);
       const r = journal.data.records.find(r => r.requestId === id);
-      if (r && unrecorded.has(r)) throw new WalletError("operation_pending", UNRECORDED_REPLACEMENT_SETTLEMENT);
+      if (r && unrecorded.has(r)) throw new WalletError("operation_pending", UNRECORDED_STATUS);
       const archived = r ? undefined : journal.data.archived?.find(a => a.requestId === id);
       if (archived) throw new WalletError("operation_pending", `Request ${id} already ended as ${archived.status} and is archived; it holds no nonce, so there is nothing to replace`);
       if (!r || !ownsNonce(r.status)) throw new WalletError("operation_pending", "Replacement requires an unresolved original operation");
@@ -1971,7 +1975,7 @@ export class WalletService {
       await authorize(s.envelope.policy, passphrase); await this.canSubmit(s);
       const journal = await Journal.open(s); const unrecorded = await this.reconcile(journal, true);
       const r = journal.data.records.find(r => r.requestId === id);
-      if (r && unrecorded.has(r)) throw new WalletError("operation_pending", UNRECORDED_REPLACEMENT_SETTLEMENT);
+      if (r && unrecorded.has(r)) throw new WalletError("operation_pending", UNRECORDED_STATUS);
       if (!r || !ownsNonce(r.status) || !r.replacement || r.replacement.signed || r.replacement.expiresAt <= Date.now() || digest(r) !== reviewedDigest) throw new WalletError("approval_required", "Replacement changed or expired; review it again");
       const state = await this.chain.stateFor(s.envelope, r).catch((error: unknown) => { throw rpcOutage(error); });
       assertCurrentNonce(journal, r, state, "retry this replacement");
@@ -2031,7 +2035,7 @@ export class WalletService {
     if (refusal) throw refusal.error;
   }
 }
-const UNRECORDED_REPLACEMENT_SETTLEMENT = "This request's settlement could not be saved. Retry the same request ID after the journal can be written.";
+const UNRECORDED_STATUS = "This request's latest status could not be saved. Retry the same request ID after the journal can be written.";
 const httpSucceeded = (status: number) => status >= 200 && status < 300;
 
 /** An unpaid error body is seller-written text the tool screens. A non-text body can't be screened, so it is only described. */

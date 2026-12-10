@@ -1890,6 +1890,50 @@ test("a payment retry whose settlement write fails returns the payment as journa
   assert.equal((await f.service.operation(id)).status, "confirmed");
 });
 
+test("one payment's failed settlement write and another request's failed write still return the payment", async t => {
+  let failing = false, failures = 0;
+  const f = await x402Fixture(t, { checkpoint: async point => {
+    if (failing && /^journal_[a-z_]+:temporary_flushed$/.test(point)) { failures++; throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC", errno: -28, syscall: "write" }); }
+  } });
+  const state = f.chain.state, id = randomUUID(), other = randomUUID(), transactionHash = `0x${"ab".repeat(32)}`;
+  f.chain.state = async (...a) => ({ ...(await state(...a)), deployed: true });
+  f.seen.fail = 1;
+  assert.equal((await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: id })).status, "submission_unknown");
+  assert.equal((await f.service.send("transfer", args(other))).status, "submitted");
+  // The payment settles; the transfer's search only moves on, which is saved too.
+  f.chain.receipt = async record => {
+    if (record.requestId === id) return { success: true, actualGasCost: 1n, transactionHash };
+    record.searchedBlock = String(Number(record.searchedBlock ?? "0") + 1);
+  };
+  failing = true;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+  assert.equal((await f.service.operation(other)).status, "submitted");
+  assert.ok(failures >= 4);
+  failing = false;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+  assert.equal((await f.service.operation(other)).status, "submission_unknown");
+});
+
+test("an interrupted payment whose new status cannot be saved is not offered a second purchase", async t => {
+  let failing = false;
+  const f = await x402Fixture(t, { checkpoint: async point => {
+    if (failing && point === "journal_submission_unknown:temporary_flushed") throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC", errno: -28, syscall: "write" });
+  } });
+  const id = randomUUID(), purchase = { url: URL_, max_amount: "0.05", request_id: id };
+  f.seen.fail = 1;
+  await f.service.payX402(purchase);
+  // The process stopped while the seller held the payment.
+  await f.store.session(async s => { const journal = await Journal.open(s); journal.data.records[0].status = "submitting"; journal.data.sequence++; await journal.save(); });
+  failing = true;
+  const retried = await f.service.payX402(purchase);
+  assert.equal(retried.status, "submitting");
+  assert.match(retried.next_action, /could not be recorded/);
+  assert.doesNotMatch(retried.next_action, /new request ID/);
+  assert.equal(f.seen.payments.length, 1);
+  failing = false;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
+});
+
 test("ordinary reconciliation restores a rolled-back payment's reservation before any new spend", async t => {
   const f = await x402Fixture(t), state = f.chain.state, id = randomUUID();
   f.chain.state = async (...args) => ({ ...(await state(...args)), deployed: true, block: 100n });

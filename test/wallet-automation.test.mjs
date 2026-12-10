@@ -1679,7 +1679,7 @@ test("a settlement that could not be saved blocks replacement review and signing
   f.service.signRaw = (...params) => { signatures++; return sign(...params); };
   f.setReceipt({ transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n });
   control.failing = status => status === "confirmed";
-  const expected = { code: "operation_pending", message: /settlement could not be saved.*same request ID/ };
+  const expected = { code: "operation_pending", message: /status could not be saved.*same request ID/ };
   await assert.rejects(f.service.reviewReplacement(id), expected);
   await assert.rejects(f.service.replace(id, password, digest(reviewed)), expected);
   assert.equal(control.failures, 2);
@@ -1715,6 +1715,20 @@ test("a settlement write that fails after replacing the journal is reported, sin
   control.failing = () => false;
   assert.equal((await f.service.review(id)).records[0].status, "confirmed");
   });
+});
+
+test("a status that could not be saved is not reported, whatever change it was", async t => {
+  const { f, control } = await failingWrites(t), id = randomUUID();
+  assert.equal((await f.service.send("transfer", args(id))).status, "submitted");
+  // Without a receipt the request becomes submission_unknown, as after a failed lookup.
+  control.failing = status => status === "submission_unknown";
+  assert.equal((await f.service.operation(id)).status, "submitted");
+  f.chain.receipt = async () => { throw new Error("RPC failed"); };
+  assert.equal((await f.service.operation(id)).status, "submitted");
+  assert.equal(control.failures, 2);
+
+  control.failing = () => false;
+  assert.equal((await f.service.operation(id)).status, "submission_unknown");
 });
 
 test("a send that waits for confirmation still returns when the settlement's write fails", async t => {
