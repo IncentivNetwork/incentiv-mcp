@@ -608,6 +608,14 @@ test("a cached noncanonical symbol requires a successful, untruncated targeted l
     ...items, ...Array.from({ length: 49 }, () => ({ symbol: "OTHER" })),
   ] });
   await assert.rejects(ctx.resolveToken("WHOLE"), /Could not verify a unique address/);
+
+  // A cut-off search must not present the duplicates it happened to see as the complete candidate list.
+  ctx.indexer.listAssets = async () => ({ items: [
+    ...items, { contract: recipient, symbol: "WHOLE", type: "ERC20" }, ...Array.from({ length: 48 }, () => ({ symbol: "OTHER" })),
+  ] });
+  const cutOff = data(await (await connect(t, ctx)).callTool({ name: "search", arguments: { query: "WHOLE" } }));
+  assert.equal(cutOff.kind, "unverified_token");
+  assert.equal(cutOff.candidates, undefined);
 });
 
 test("symbol lookup checks the contract and does not wait for the global explorer catalog", async () => {

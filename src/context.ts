@@ -173,6 +173,8 @@ export class Ctx {
     const search = await this.indexer.listAssets({
       q: trimmed, type: "ERC20", max: searchLimit + 1, requireCompletePages: true, signal: AbortSignal.timeout(10_000),
     }).catch(() => { throw unverifiable(); });
+    // A cut-off search can miss a contract with this symbol, so neither a match nor a candidate list is complete.
+    if (search.items.length > searchLimit) throw unverifiable();
 
     const matches = new Map<Address, (typeof search.items)[number]>();
     for (const candidate of search.items) {
@@ -182,7 +184,6 @@ export class Ctx {
       matches.set(getAddress(contract), candidate);
     }
     if (matches.size === 0) {
-      if (search.items.length > searchLimit) throw unverifiable();
       throw new Error(
         `Unknown token "${ref}". Use list_assets to see available tokens, or pass the token's 0x address.`,
       );
@@ -199,7 +200,6 @@ export class Ctx {
         candidates,
       );
     }
-    if (search.items.length > searchLimit) throw unverifiable();
     const [address, candidate] = matches.entries().next().value!;
     // Explorer metadata can lag a contract update. Check the selected address's symbol before using it.
     const actualSymbol = await client.readContract({ address, abi: erc20Abi, functionName: "symbol" }).catch(() => { throw unverifiable(); });
