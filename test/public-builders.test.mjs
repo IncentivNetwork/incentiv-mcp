@@ -78,7 +78,7 @@ test("get_portfolio still reports canonical tokens, and says discovery failed, w
   assert.match(portfolio.warning, /could not list/);
   for (const pin of Object.values(MAINNET.manifest.canonicalTokens)) assert.ok(requested.some(token => token.toLowerCase() === pin.address.toLowerCase()), pin.address);
   assert.ok(requested.includes(getAddress(MAINNET.manifest.contracts.wcent.address)));
-  assert.ok(portfolio.positions.some(p => p.address?.toLowerCase() === weth.toLowerCase()));
+  assert.equal(portfolio.positions.find(p => p.address?.toLowerCase() === weth.toLowerCase())?.token, "WETH");
 
   const { ctx: healthy } = context();
   readBalances(healthy);
@@ -141,12 +141,34 @@ test("get_portfolio distinguishes truncated discovery from an invalid explorer r
   assert.equal(observedAbort, true);
 });
 
+test("get_portfolio reads decimals at the snapshot even when other units are cached", async t => {
+  const { ctx } = context();
+  assert.equal((await ctx.resolveToken(usdc)).decimals, 6);
+  const read = ctx.client.readContract;
+  ctx.client.readContract = async call => {
+    if (call.functionName !== "decimals") return read(call);
+    assert.equal(call.blockNumber, 42n);
+    return 3;
+  };
+  const client = await connect(t, ctx);
+  const portfolio = data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }));
+  const position = portfolio.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase());
+  assert.equal(position.balance, "1000");
+  assert.equal(position.value_usd, 2000);
+  assert.equal((await ctx.resolveToken(usdc)).decimals, 6);
+});
+
 test("get_portfolio refuses balances when the block hash changes at the same height", async t => {
   const { ctx } = context();
-  const getBlock = ctx.client.getBlock;
+  const getBlock = ctx.client.getBlock, read = ctx.client.readContract;
+  let reorganized = false;
+  ctx.client.readContract = async call => {
+    if (call.functionName === "decimals") reorganized = true;
+    return read(call);
+  };
   ctx.client.getBlock = async args => {
     const block = await getBlock();
-    return args.blockNumber === block.number ? { ...block, hash: "0x" + "cd".repeat(32) } : block;
+    return reorganized && args.blockNumber === block.number ? { ...block, hash: "0x" + "cd".repeat(32) } : block;
   };
   const client = await connect(t, ctx);
   const result = await client.callTool({ name: "get_portfolio", arguments: { address: account } });

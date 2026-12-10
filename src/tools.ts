@@ -373,15 +373,15 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const discovery = await ctx.indexer.accountAssets(address, batchSize, signal).catch(() => undefined);
       requestSignal?.throwIfAborted();
       const listed = new Map(discovery?.items.map(item => [item.assetId.toLowerCase(), item]));
-      const pinned = [
-        ...Object.values(cfg.manifest.canonicalTokens).map(token => token.address),
-        cfg.manifest.contracts.wcent.address,
-      ];
+      const pinned = new Map(Object.entries({
+        ...cfg.manifest.canonicalTokens,
+        WCENT: cfg.manifest.contracts.wcent,
+      }).map(([symbol, pin]) => [pin.address.toLowerCase(), symbol]));
       // Always check pinned holdings, including when the explorer is reachable but behind the chain.
       const fallback = !discovery || discovery.truncated
         ? ctx.cachedTokens().filter(token => token.address !== NATIVE).map(token => token.address)
         : [];
-      const tokens = [...new Set([...listed.keys(), ...pinned, ...fallback].map(token => token.toLowerCase()))];
+      const tokens = [...new Set([...listed.keys(), ...pinned.keys(), ...fallback].map(token => token.toLowerCase()))];
       const balances: bigint[] = [];
       const { number: blockNumber, hash: blockHash } = await ctx.client.getBlock({ blockTag: "latest" });
       if (blockNumber === null || !blockHash) throw new Error("Could not determine the portfolio balance snapshot");
@@ -398,8 +398,6 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         balances.push(...values);
       }
       const native = await ctx.client.getBalance({ address, blockNumber });
-      const canonical = await ctx.client.getBlock({ blockNumber });
-      if (canonical.hash !== blockHash) throw new Error("The portfolio balance snapshot changed during the read. Retry get_portfolio");
 
       const positions: Record<string, unknown>[] = [];
       let totalUsd = 0;
@@ -415,12 +413,15 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         if (bal === 0n) continue;
         const address = getAddress(tokens[i]);
         const holding = listed.get(tokens[i]);
+        const pinnedSymbol = pinned.get(tokens[i]);
+        const symbol = pinnedSymbol ?? holding?.symbol;
+        const name = holding?.name || pinnedSymbol;
         let info;
         try {
-          const metadata = ctx.readAddressToken(address);
-          info = await (holding?.symbol && holding.name ? metadata.token : metadata.withLabels());
+          const metadata = ctx.readAddressToken(address, ctx.client, blockNumber);
+          info = await (symbol && name ? metadata.token : metadata.withLabels());
         } catch {
-          positions.push({ token: address, address, balance: bal.toString(), note: "Token decimals unavailable (raw balance)" });
+          positions.push({ token: pinnedSymbol ?? address, address, raw: bal.toString(), balance: bal.toString(), note: "Token decimals unavailable (raw balance)" });
           continue;
         }
         const human = Number(formatUnits(bal, info.decimals));
@@ -431,8 +432,8 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           pricedCount++;
         }
         positions.push(screening.fields({
-          token: holding?.symbol || info.symbol,
-          name: holding?.name || info.name,
+          token: symbol || info.symbol,
+          name: name || info.name,
           address,
           balance: formatUnits(bal, info.decimals),
           raw: bal.toString(),
@@ -440,6 +441,8 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           value_usd: usd !== undefined ? Number(usd.toFixed(2)) : undefined,
         }, ["token", "name"]));
       }
+      const canonical = await ctx.client.getBlock({ blockNumber });
+      if (canonical.hash !== blockHash) throw new Error("The portfolio balance snapshot changed during the read. Retry get_portfolio");
       return ok({
         account: address,
         positions,
