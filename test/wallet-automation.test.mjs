@@ -1690,6 +1690,21 @@ test("a settlement that could not be saved blocks replacement review and signing
   assert.equal((await f.service.operation(id)).status, "confirmed");
 });
 
+test("only a system error counts as a failed settlement write", async t => {
+  const { f, control } = await failingWrites(t), id = randomUUID();
+  await f.service.send("transfer", args(id));
+  f.setReceipt({ transactionHash: `0x${"22".repeat(32)}`, success: true, actualGasCost: 100n });
+  control.failing = status => status === "confirmed";
+  // Node marks its own errors with a code but no errno. Such a defect is handled as a failed lookup, not absorbed.
+  for (const error of [new TypeError("defect"), Object.assign(new TypeError("defect"), { code: "ERR_INVALID_ARG_TYPE" })]) {
+    control.error = error;
+    assert.equal((await f.service.operation(id)).status, "submission_unknown");
+  }
+  assert.equal(control.failures, 2);
+  control.failing = () => false;
+  assert.equal((await f.service.operation(id)).status, "confirmed");
+});
+
 test("an immutable wallet error after a journal rename still propagates", async t => {
   const { f, control } = await failingWrites(t), id = randomUUID();
   await f.service.send("transfer", args(id));
