@@ -1155,6 +1155,35 @@ test("a review cleared after an account change tells a polling client to retry w
   assert.equal((await f.service.operation(id)).next_action, undefined);
 });
 
+test("an account change during a retry keeps an approval whose nonce another request was signed on", async t => {
+  const c = await takenNonceFixture(t), { f, other, approvedArgs, review, chain } = c;
+  assert.equal((await f.service.send("transfer", args(other))).status, "submitted");
+  await settleAndArchive(c);
+  // A reorg frees nonce 1 again, so the approved bytes match the account, then the nonce moves during simulation.
+  chain.nonce = 1n;
+  const exact = await review(), simulate = f.chain.simulate.bind(f.chain);
+  f.chain.simulate = async validated => { await simulate(validated); chain.nonce = 2n; };
+  await assert.rejects(f.service.send("transfer", approvedArgs), { code: "operation_pending", message: new RegExp(`Request ${other} was signed on the nonce`) });
+  assert.deepEqual((await review()).approval, exact.approval);
+  f.chain.simulate = simulate;
+  await assert.rejects(f.service.send("transfer", approvedArgs), { code: "validation_failed" });
+  assert.equal((await review()).userOpHash, exact.userOpHash);
+  assert.equal(f.submissions.length, 1);
+});
+
+test("a review an earlier build saved without its policy digest is not read as cleared", async t => {
+  const f = await fixture(t), id = randomUUID();
+  const intent = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  assert.equal((await f.service.send("transfer", intent)).status, "approval_required");
+  await f.store.session(async s => {
+    const journal = await Journal.open(s);
+    delete journal.data.records[0].reviewPolicyDigest; await journal.save();
+  });
+  const status = await f.service.operation(id);
+  assert.ok(status.reasons.length);
+  assert.equal(status.next_action, undefined);
+});
+
 test("rebuilding after a policy change voided the approval clears the nonce marker", async t => {
   const c = await takenNonceFixture(t), { f, other, approvedArgs, review } = c;
   assert.equal((await f.service.send("transfer", args(other))).status, "submitted");

@@ -578,6 +578,12 @@ export class WalletService {
       if (draft) { await journal.reserveNewOperation(); journal.pruneUnsigned(now); }
       r ??= draft ? journal.draft(requestId, intent) : await journal.create(requestId, intent);
       const requireFreshReview = async (record: OperationRecord, reason: string): Promise<never> => {
+        // Clearing lets the next retry build the request on another nonce. Once a request of this wallet was signed on this
+        // approval's nonce, the agent may already have sent it under a new request ID, so the approval is kept, as in approve.
+        if (record.approval && nonceUsedHere()) {
+          const taken = takenBy();
+          throw taken ? nonceTakenError(taken) : new WalletError("operation_pending", nonceUsedByAction(record.nonceTakenBy!));
+        }
         clearUnsignedReview(record);
         await journal.transition(record, "approval_required");
         throw new WalletError("approval_required", `${reason}. Retry with the same request ID to review the current operation`);
@@ -2715,7 +2721,9 @@ function result(r: OperationRecord, taken?: OperationRecord, expired = false) {
   // send it, whatever error the last attempt recorded: the refusal that says so comes before the record is touched.
   const nonceTaken = r.status === "approval_required" ? taken : undefined;
   // A review cleared because the account, fee or deadline changed keeps its bytes but no reasons; retrying reviews it again.
-  const staleReview = r.status === "approval_required" && !r.approval && !r.nonceTakenBy && r.operation !== undefined && r.reviewPolicyDigest === undefined;
+  // A review an earlier build saved without reviewPolicyDigest still has its reasons, so it is not read as cleared.
+  const staleReview = r.status === "approval_required" && !r.approval && !r.nonceTakenBy && r.operation !== undefined
+    && r.reviewPolicyDigest === undefined && r.reasons === undefined;
   const lapsed = unsignedReviewLapsed(r, Date.now());
   return { request_id: r.requestId, ...(r.externalUserOpHash ? { external_user_op_hash: r.externalUserOpHash } : {}), intent, registry_error: registryError, ...(policyExpired ? { next_action: `Have the user renew the local wallet policy with incentiv-mcp setup, then retry with the same request ID${r.intent.kind === "link_agent" ? " while the Portal approval is still valid" : ""}.` }
     : lapsed ? { next_action: LAPSED_REVIEW_ACTION } : eventMissing ? { next_action: REGISTRY_EVENT_MISSING_ACTION } : registryError ? { next_action: registryNextAction(r.intent.kind, registryError) } : nonceTaken ? { next_action: nonceTakenAction(nonceTaken) } : interrupted ? { next_action: `${r.lastError === "registry_factory_not_allowed" ? "The Agent Registry does not currently allow this account's factory. Retry with the same request ID once it does, while the Portal approval is still valid" : r.lastError === "registry_parent_not_eligible" ? "The Agent Registry does not currently accept this Portal account as a parent. Retry with the same request ID once it does, while the Portal approval is still valid"
