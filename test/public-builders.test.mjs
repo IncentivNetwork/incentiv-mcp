@@ -1050,6 +1050,39 @@ test("broadcast_transaction reports the local hash when the RPC cannot acknowled
   assert.equal(known.transaction_hash, keccak256(raw));
 });
 
+test("broadcast_transaction keeps the hash when the bytes of an unacknowledged send are refused", async t => {
+  const client = await connect(t, new Ctx(MAINNET));
+  const raw = serializeTransaction({
+    type: "eip1559", chainId: MAINNET.identity.chainId, nonce: 0, gas: 21_000n, to: recipient,
+    maxFeePerGas: 10n, maxPriorityFeePerGas: 1n,
+  }, { r: hash("11"), s: hash("22"), yParity: 0 });
+  const sent = [];
+  t.mock.method(globalThis, "fetch", async (_url, { body }) => {
+    const { method, params, id } = JSON.parse(body);
+    assert.equal(method, "eth_sendRawTransaction");
+    sent.push(params[0]);
+    // One node takes the bytes but its reply is lost. Another node behind the same URL then refuses them.
+    return sent.length === 1 ? new Response("Unavailable", { status: 503 })
+      : Response.json({ jsonrpc: "2.0", id, error: { code: -32000, message: "txpool is full" } });
+  });
+  const send = async () => {
+    const response = await client.callTool({ name: "broadcast_transaction", arguments: { signed_transaction: raw } });
+    assert.equal(response.isError, true);
+    const result = JSON.parse(response.content[0].text);
+    assert.equal(result.transaction_hash, keccak256(raw));
+    assert.equal(result.explorer, new Ctx(MAINNET).explorerTx(keccak256(raw)));
+    return result;
+  };
+
+  assert.match((await send()).status, /submission unknown/);
+  const refused = await send();
+  assert.equal(refused.status, "Broadcast rejected");
+  assert.equal(refused.rpc_error, "txpool is full");
+  assert.doesNotMatch(refused.next_step, /will not be mined/);
+  assert.match(refused.next_step, /check the transaction hash first.*keep the same nonce/);
+  assert.deepEqual(sent, [raw, raw]);
+});
+
 test("broadcast_transaction refuses malformed signed bytes without sending them", async t => {
   t.mock.method(globalThis, "fetch", async () => assert.fail("nothing may be sent"));
   // The fixed refusal stays visible when Wormhole screening is on but unavailable.
