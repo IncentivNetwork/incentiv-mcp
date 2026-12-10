@@ -581,6 +581,11 @@ test("a duplicate ticker is refused with its candidates, even when one has far m
   assert.equal(found.kind, "ambiguous_token");
   assert.deepEqual(found.candidates, [popular, copycat]);
   assert.match(found.note, /confirm the address with the user/i);
+  const searchClient = await connect(t, ctx);
+  // A symbol no candidate carries is still reported as missing.
+  assert.equal(data(await searchClient.callTool({ name: "search", arguments: { query: "NOPE" } })).kind, "none");
+  const { tools } = await searchClient.listTools();
+  assert.match(tools.find(tool => tool.name === "search").description, /ambiguous_token[\s\S]*unverified_token/);
 });
 
 test("a cached noncanonical symbol requires a successful, untruncated targeted lookup", async t => {

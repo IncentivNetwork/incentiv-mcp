@@ -871,7 +871,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     "search",
     {
       title: "Search Incentiv",
-      description: "Search the Incentiv explorer for a block, transaction, user operation, address, or token.",
+      description: "Search the Incentiv explorer for a block, transaction, user operation, address, or token. A token symbol that several contracts share returns kind `ambiguous_token` with candidate addresses, and one that cannot be checked returns `unverified_token`; confirm the token's address with the user before using either.",
       inputSchema: {
         query: z.string().describe("Hash, address, block number, or token symbol"),
         type: z.enum(["block", "transaction", "userOperation"]).optional().describe("Restrict lookup to one kind"),
@@ -926,7 +926,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         if (e instanceof TokenSymbolError) symbolError = e;
         return undefined;
       });
-      // The symbol exists but has no single verified address: say so rather than report it missing.
+      // The symbol is shared by several contracts, or the lookup could not verify one: say so rather than report it missing.
       if (symbolError) {
         return ok({
           kind: symbolError.reason === "ambiguous" ? "ambiguous_token" : "unverified_token",

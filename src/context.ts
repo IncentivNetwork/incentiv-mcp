@@ -231,7 +231,7 @@ export class Ctx {
   }
 }
 
-/** A symbol that exists on Incentiv but cannot be resolved to one verified address. */
+/** A symbol that several contracts share, or whose lookup could not verify a single address. */
 export class TokenSymbolError extends Error {
   constructor(
     readonly reason: "ambiguous" | "unverifiable",
