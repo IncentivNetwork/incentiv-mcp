@@ -836,7 +836,10 @@ export class WalletService {
       const validated = validateOperation(this.ctx.config, s.envelope, intent, record.operation, { nonce: state.nonce, deployed: true, hash: built.userOpHash });
       record.reservation = validated.spend;
       await this.revalidate(s, journal, record);
-      return { record, registry, outstanding: this.consentsAt(journal, registry, nonce, state.timestamp), policyDigest: digest(s.envelope.policy), expiresAt: Date.now() + 300_000 };
+      // Requests waiting above the unused nonce this revocation fills become sendable once it lands, so the user is told.
+      const unblocks = journal.data.records.filter(o => o !== record && holdsMainNonce(o) && BigInt(o.nonce!) > state.nonce)
+        .map(o => ({ request_id: o.requestId, kind: o.intent.kind, status: o.status, nonce: o.nonce! }));
+      return { record, registry, outstanding: this.consentsAt(journal, registry, nonce, state.timestamp), unblocks, policyDigest: digest(s.envelope.policy), expiresAt: Date.now() + 300_000 };
     });
   }
 

@@ -2325,6 +2325,8 @@ test("revocation uses an unused account nonce and keeps the reopened transfer's 
 
   const review = await f.service.reviewAgentConsentRevocation();
   assert.equal(review.record.nonce, "0");
+  // The review names the request this revocation lets be sent again.
+  assert.deepEqual(review.unblocks, [{ request_id: id, kind: "transfer", status: "submission_unknown", nonce: "1" }]);
   balance = review.record.reservation.native;
   await assert.rejects(f.service.reviewAgentConsentRevocation(), { code: "policy_denied", message: /balance cannot cover/ });
   await assert.rejects(f.service.revokeAgentConsent(review, password), { code: "policy_denied", message: /balance cannot cover/ });
