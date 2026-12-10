@@ -280,6 +280,7 @@ export class Journal {
   }
   async save(): Promise<void> {
     await this.session.assertOwned();
+    const { records, mainArchive, sequence } = this.data;
     if (this.bytes >= JOURNAL_COMPACTION_BYTES) this.compactMainHistory();
     journalSchema.parse(this.data);
     const content = canonicalJson({ data: this.data, mac: Journal.mac(this.session, this.data) });
@@ -292,6 +293,13 @@ export class Journal {
       });
     } catch (error) {
       if (isCommittedWriteError(error)) this.bytes = bytes;
+      else {
+        // The journal does not hold the compaction above, so the session does not either.
+        this.data.records = records;
+        this.data.sequence = sequence;
+        if (mainArchive) this.data.mainArchive = mainArchive;
+        else delete this.data.mainArchive;
+      }
       throw error;
     }
     this.bytes = bytes;
