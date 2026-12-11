@@ -441,8 +441,27 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           unreadable.push(...batch.map(token => getAddress(token)));
         }
       };
+      const metadata = new Map<string, TokenInfo>();
+      const readMetadata = async (candidates: string[]) => {
+        const held = candidates.filter(token => balances.get(token));
+        for (let start = 0; start < held.length && !reserved.aborted; start += 16) {
+          await Promise.all(held.slice(start, start + 16).map(async token => {
+            const holding = listed.get(token), pinnedSymbol = pinned.get(token);
+            const read = ctx.readAddressToken(getAddress(token), metadataClient, blockNumber);
+            const info = await ((pinnedSymbol ?? holding?.symbol) && (holding?.name || pinnedSymbol)
+              ? read.token : read.withLabels()).catch(() => undefined);
+            if (info) metadata.set(token, info);
+          }));
+        }
+      };
       const others = tokens.filter(token => !pinned.has(token));
-      for (let start = 0; start < others.length; start += batchSize) await readOthers(others.slice(start, start + batchSize));
+      const readOptionalBalances = async () => {
+        for (let start = 0; start < others.length; start += batchSize) await readOthers(others.slice(start, start + batchSize));
+      };
+      // Optional balance reads can use the entire remaining metadata budget.
+      await Promise.all([readMetadata([...pinned.keys()]), readOptionalBalances()]);
+      requestSignal?.throwIfAborted();
+      await readMetadata(others);
 
       const positions: Record<string, unknown>[] = [];
       let totalUsd = 0;
@@ -454,23 +473,14 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         balance: formatUnits(native, 18),
         raw: native.toString(),
       });
-      const nonzero = tokens.flatMap(token => {
+      for (const token of tokens) {
         const bal = balances.get(token);
-        return bal ? [{ token, bal, holding: listed.get(token), pinnedSymbol: pinned.get(token) }] : [];
-      });
-      // Snapshot decimals are not cached, so read metadata in bounded parallel groups.
-      const metadata: (TokenInfo | undefined)[] = [];
-      for (let start = 0; start < nonzero.length; start += 16) {
-        metadata.push(...await Promise.all(nonzero.slice(start, start + 16).map(({ token, holding, pinnedSymbol }) => {
-          const info = ctx.readAddressToken(getAddress(token), metadataClient, blockNumber);
-          return (pinnedSymbol ?? holding?.symbol) && (holding?.name || pinnedSymbol) ? info.token : info.withLabels();
-        }).map(info => info.catch(() => undefined))));
-      }
-      for (const [i, { token, bal, holding, pinnedSymbol }] of nonzero.entries()) {
+        if (!bal) continue;
+        const holding = listed.get(token), pinnedSymbol = pinned.get(token);
         const address = getAddress(token);
         const symbol = pinnedSymbol ?? holding?.symbol;
         const name = holding?.name || pinnedSymbol;
-        const info = metadata[i];
+        const info = metadata.get(token);
         if (!info) {
           // Without decimals the integer is not a display balance, so only `raw` carries it.
           positions.push({ token: pinnedSymbol ?? address, address, raw: bal.toString(), note: "Token decimals unavailable; raw is in base units and the balance could not be formatted." });

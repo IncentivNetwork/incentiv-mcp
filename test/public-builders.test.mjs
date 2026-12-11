@@ -302,6 +302,7 @@ test("get_portfolio isolates tokens whose balance cannot be read", async t => {
   const timeout = AbortSignal.timeout;
   t.mock.method(AbortSignal, "timeout", ms => timeout(ms === 15_000 ? 20 : ms));
   ctx.deadlineClient = signal => ({ ...ctx.client, readContract: async request => {
+    signal.throwIfAborted();
     const stalls = request.functionName === "readBalances" && request.args[1].includes(good);
     if (!stalls) return ctx.client.readContract(request);
     return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
@@ -316,7 +317,7 @@ test("get_portfolio isolates tokens whose balance cannot be read", async t => {
   const late = data(await call());
   assert.ok(Date.now() - started < 1_000, `${Date.now() - started} ms`);
   assert.equal(late.unreadable_tokens.length, 200);
-  assert.equal(late.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase()).raw, "1000000");
+  assert.equal(late.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase()).balance, "1");
 });
 
 test("get_portfolio preserves finite valuations when explorer prices overflow", async t => {
