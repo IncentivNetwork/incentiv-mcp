@@ -184,7 +184,8 @@ export class Ctx {
       matches.set(getAddress(contract), candidate);
     }
     if (matches.size === 0) {
-      throw new Error(
+      throw new TokenSymbolError(
+        "unknown",
         `Unknown token "${ref}". Use list_assets to see available tokens, or pass the token's 0x address.`,
       );
     }
@@ -231,10 +232,10 @@ export class Ctx {
   }
 }
 
-/** A symbol that several contracts share, or whose lookup could not verify a single address. */
+/** A symbol that no contract has, that several share, or whose lookup could not verify a single address. */
 export class TokenSymbolError extends Error {
   constructor(
-    readonly reason: "ambiguous" | "unverifiable",
+    readonly reason: "unknown" | "ambiguous" | "unverifiable",
     message: string,
     readonly candidates: Address[] = [],
   ) {

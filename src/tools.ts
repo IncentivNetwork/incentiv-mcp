@@ -923,7 +923,9 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       // Otherwise a token symbol.
       let symbolError: TokenSymbolError | undefined;
       const token = await ctx.resolveToken(q).catch(e => {
-        if (e instanceof TokenSymbolError) symbolError = e;
+        // Any other failure, such as an RPC outage, does not show that nothing matches.
+        if (!(e instanceof TokenSymbolError)) throw e;
+        if (e.reason !== "unknown") symbolError = e;
         return undefined;
       });
       // The symbol is shared by several contracts, or the lookup could not verify one: say so rather than report it missing.

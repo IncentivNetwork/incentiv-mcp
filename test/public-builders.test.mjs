@@ -618,6 +618,21 @@ test("a cached noncanonical symbol requires a successful, untruncated targeted l
   assert.equal(cutOff.candidates, undefined);
 });
 
+test("search reports a failed token read instead of saying nothing matches", async t => {
+  const { ctx } = context();
+  const read = ctx.client.readContract;
+  ctx.client.readContract = async call => {
+    if (call.functionName === "decimals") throw new Error("RPC unavailable");
+    return call.functionName === "symbol" ? "WHOLE" : read(call);
+  };
+  const client = await connect(t, ctx);
+  for (const query of ["USDC", "WHOLE"]) {
+    const result = await client.callTool({ name: "search", arguments: { query } });
+    assert.equal(result.isError, true, query);
+    assert.match(result.content[0].text, /RPC unavailable/);
+  }
+});
+
 test("symbol lookup checks the contract and does not wait for the global explorer catalog", async () => {
   const { ctx } = context();
   const list = ctx.indexer.listAssets;
