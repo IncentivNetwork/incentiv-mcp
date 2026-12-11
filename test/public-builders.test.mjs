@@ -342,6 +342,32 @@ test("get_portfolio formats completed batches and keeps metadata slots moving", 
   assert.ok(peak > 1 && peak <= 16, `peak ${peak}`);
 });
 
+test("get_portfolio releases a full set of stalled metadata slots", async t => {
+  const { ctx } = context();
+  const tokens = Array.from({ length: 17 }, (_, i) => getAddress("0x" + (1000 + i).toString(16).padStart(40, "0")));
+  const healthy = tokens.at(-1);
+  ctx.indexer.accountAssets = async () => ({ items: tokens.map(assetId => ({ assetId, symbol: "T", name: "Token" })) });
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => timeout(ms === 5_000 ? 20 : ms === 35_000 ? 150 : ms));
+  const read = ctx.client.readContract;
+  let timedOut = 0;
+  ctx.deadlineClient = signal => ({ ...ctx.client, readContract: async call => {
+    signal.throwIfAborted();
+    if (call.functionName === "readBalances") return call.args[1].map(token => tokens.includes(token) ? 5n : 0n);
+    if (call.functionName !== "decimals") return read(call);
+    if (call.address === healthy) return 0;
+    return new Promise((_, reject) => signal.addEventListener("abort", () => {
+      timedOut++;
+      reject(signal.reason);
+    }, { once: true }));
+  } });
+  const client = await connect(t, ctx);
+  const result = data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }, undefined, { timeout: 2_000 }));
+  assert.equal(timedOut, 16);
+  assert.equal(result.positions.find(p => p.address === tokens[0]).raw, "5");
+  assert.equal(result.positions.find(p => p.address === healthy).balance, "5");
+});
+
 test("get_portfolio isolates tokens whose balance cannot be read", async t => {
   const { ctx } = context();
   const addr = i => getAddress("0x" + (1000 + i).toString(16).padStart(40, "0"));

@@ -376,7 +376,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const signal = within(45_000), reserved = within(35_000);
       const stopped = new AbortController();
       const metadataSignal = AbortSignal.any([reserved, stopped.signal]);
-      const client = ctx.deadlineClient(signal), metadataClient = ctx.deadlineClient(metadataSignal);
+      const client = ctx.deadlineClient(signal);
       const read = <T>(pending: Promise<T>) => pending.catch(error => {
         requestSignal?.throwIfAborted();
         if (signal.aborted) throw new Error("The portfolio could not be read in time. Retry get_portfolio");
@@ -428,7 +428,9 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       let nextMetadata = 0;
       const readMetadata = async (token: string) => {
         const holding = listed.get(token), pinnedSymbol = pinned.get(token);
-        const read = ctx.readAddressToken(getAddress(token), metadataClient, blockNumber);
+        // Release the slot when a single token stalls, within the overall metadata deadline.
+        const slot = AbortSignal.any([metadataSignal, AbortSignal.timeout(5_000)]);
+        const read = ctx.readAddressToken(getAddress(token), ctx.deadlineClient(slot), blockNumber);
         const info = await ((pinnedSymbol ?? holding?.symbol) && (holding?.name || pinnedSymbol)
           ? read.token : read.withLabels());
         metadata.set(token, info);
