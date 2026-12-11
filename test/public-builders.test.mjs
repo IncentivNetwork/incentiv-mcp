@@ -6,7 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { MAINNET } from "../src/config.ts";
 import { Ctx } from "../src/context.ts";
-import { ContractFunctionRevertedError } from "viem";
+import { ContractFunctionExecutionError, ContractFunctionRevertedError, decodeFunctionResult } from "viem";
 import { IndexerClient } from "../src/indexer.ts";
 import { accountAbi, erc20Abi, swapRouterAbi } from "../src/abi.ts";
 import { computeUserOpHash, userOpToJson, waitForUserOp } from "../src/userop.ts";
@@ -655,6 +655,20 @@ test("search reports a failed token read instead of saying nothing matches", asy
     return read(call);
   };
   assert.equal(data(await client.callTool({ name: "search", arguments: { query: "WHOLE" } })).kind, "unverified_token");
+  // A symbol() that answers bytes32 instead of a string cannot be decoded, so it cannot be verified either.
+  const bytes32Symbol = `0x${Buffer.from("WHOLE").toString("hex").padEnd(64, "0")}`;
+  ctx.client.readContract = async call => {
+    if (call.functionName !== "symbol") return read(call);
+    try {
+      return decodeFunctionResult({ abi: erc20Abi, functionName: "symbol", data: bytes32Symbol });
+    } catch (cause) {
+      // viem's readContract wraps a decoding failure this way.
+      throw new ContractFunctionExecutionError(cause, { abi: erc20Abi, functionName: "symbol", contractAddress: call.address });
+    }
+  };
+  const undecodable = data(await client.callTool({ name: "search", arguments: { query: "WHOLE" } }));
+  assert.equal(undecodable.kind, "unverified_token");
+  await assert.rejects(ctx.resolveToken("WHOLE"), /Could not verify a unique address/);
   // An empty query is not a symbol, so it must not list the whole catalog as candidates.
   ctx.indexer.listAssets = async () => assert.fail("an empty query must not search");
   for (const query of ["", "  "]) assert.equal(data(await client.callTool({ name: "search", arguments: { query } })).kind, "none");

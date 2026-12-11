@@ -1,4 +1,5 @@
 import {
+  BaseError,
   createPublicClient,
   http,
   formatUnits,
@@ -11,7 +12,7 @@ import type { Config } from "./config.js";
 import { deriveSmartAccount } from "./network.js";
 import { IndexerClient, makeIndexer } from "./indexer.js";
 import { erc20Abi } from "./abi.js";
-import { isContractRejection } from "./agent-registry.js";
+import { isTransportFailure } from "./agent-registry.js";
 
 export const NATIVE = "native" as const;
 /** Zero P-256 public key selects the EOA-owner path in the factory. */
@@ -208,9 +209,10 @@ export class Ctx {
     if (matches.size === 0) throw unverifiable();
     const [address, candidate] = matches.entries().next().value!;
     // Explorer metadata can lag a contract update. Check the selected address's symbol before using it.
-    // A contract that rejects the read cannot be verified; an RPC failure is reported as itself, since retrying can succeed.
+    // An RPC failure is reported as itself, since retrying can succeed. A contract that rejects the read, or answers
+    // with something other than a string (some older tokens return bytes32), cannot be verified.
     const actualSymbol = await client.readContract({ address, abi: erc20Abi, functionName: "symbol" }).catch((error: unknown) => {
-      throw isContractRejection(error) ? unverifiable() : error;
+      throw error instanceof BaseError && !isTransportFailure(error) ? unverifiable() : error;
     });
     if (typeof actualSymbol !== "string" || actualSymbol.toUpperCase() !== symbol) throw unverifiable();
     const info = await this.readAddressToken(address, client).token;
