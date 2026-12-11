@@ -97,7 +97,7 @@ Replace the capitalized placeholders with your own choices. These prompts author
 
 > Send AMOUNT USDC to RECIPIENT and pay gas in USDC. Use a new request ID and check its status.
 
-Token-paid gas needs a nonzero gas allowance and sufficient daily budget in that token. Ask for `get_gas_payment_options` for a typical transfer estimate, then check the live operation quote. For `gas_token_unavailable`, choose a different gas token for a fresh operation. To replace a signed operation that still holds a nonce, follow [same-nonce recovery](wallet-storage.md#policy-and-recovery-commands) with the original request ID. Swaps need both assets in your policy and approved RPC trust. Your AI app may ask for its own confirmation in addition to the wallet policy.
+Token-paid gas needs a nonzero gas allowance and sufficient daily budget in that token. Ask for `get_gas_payment_options` for a typical transfer estimate, then check the live operation quote. For `gas_token_unavailable`, choose a different gas token for a fresh operation. To replace a signed operation that still holds a nonce, follow [same-nonce recovery](wallet-storage.md#policy-and-recovery-commands) with the original request ID. Swaps need approved RPC trust, and both assets in your policy to run without exact-operation approval. Your AI app may ask for its own confirmation in addition to the wallet policy.
 
 **Pending operation**
 
