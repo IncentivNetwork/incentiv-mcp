@@ -48,7 +48,7 @@ function context(t, {
     const path = url.pathname.slice(explorer.pathname.length);
     switch (path) {
       case "/tokens":
-        return Response.json({ items: [flagged, benign] });
+        return Response.json({ items: [flagged, benign], next_page_params: null });
       case `/tokens/${token}`:
         return Response.json(flagged);
       case `/tokens/${usdc}`:
@@ -56,7 +56,7 @@ function context(t, {
       case `/tokens/${onChainOnly}`:
         return new Response("Token absent from explorer", { status: 404 });
       case `/addresses/${account}/tokens`:
-        return Response.json({ items: [{ token: flagged, value: "12" }, { token: benign, value: "34" }] });
+        return Response.json({ items: [{ token: flagged, value: "12" }, { token: benign, value: "34" }], next_page_params: null });
       case `/proxy/account-abstraction/operations/${hash}`:
         return Response.json({ hash, sender: { hash: account }, status: false, revert_reason: canaryText, call_data: "0x1234", decoded_call_data: decodedCallData });
       case `/blocks/123`:

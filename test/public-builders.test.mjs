@@ -687,6 +687,8 @@ test("symbol lookup checks the contract and does not wait for the global explore
   assert.equal(searches[0].q, "WHOLE");
   assert.equal(searches[0].type, "ERC20");
   assert.equal(searches[0].requireCompletePages, true);
+  // One row past the limit is what shows a search was cut off.
+  assert.equal(searches[0].max, 51);
   const read = ctx.client.readContract;
   ctx.client.readContract = args => args.functionName === "symbol" ? Promise.resolve("RENAMED") : read(args);
   await assert.rejects(ctx.resolveToken("WHOLE"), /Could not verify a unique address/);
@@ -712,6 +714,28 @@ test("targeted explorer pagination preserves the filters and caps the decoded re
   assert.equal(queries[1].get("type"), "ERC-20");
   oversized = true;
   await assert.rejects(indexer.listAssets(params), /exceeds the byte limit/);
+});
+
+test("a symbol search refuses a page without a cursor or a repeated cursor as unverifiable", async t => {
+  const foo = "0x00000000000000000000000000000000000000f1";
+  let next;
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    items: Array.from({ length: 50 }, (_, i) => ({ address_hash: i ? `0x${(i + 1).toString(16).padStart(40, "0")}` : foo, symbol: i ? `OTHER${i}` : "FOO", type: "ERC-20" })),
+    ...(next === undefined ? {} : { next_page_params: next }),
+  }));
+  const indexer = new IndexerClient("https://explorer.example.test/api/v2");
+  // Above one page, as the 51-row symbol search is, so the cursor is followed.
+  const params = { q: "FOO", type: "ERC20", max: 200, requireCompletePages: true };
+  // The explorer ends a list with an explicit null; a page without the field could hide a second FOO on the next one.
+  next = undefined;
+  await assert.rejects(indexer.listAssets(params), /invalid list or pagination cursor/);
+  assert.equal((await indexer.listAssets({ q: "FOO", type: "ERC20" })).items.length, 50, "a plain listing still reads it");
+  const ctx = new Ctx(MAINNET);
+  await assert.rejects(ctx.resolveToken("FOO"), /Could not verify a unique address/);
+  next = { page: 2 };
+  await assert.rejects(indexer.listAssets(params), /repeated a pagination cursor/);
+  next = null;
+  assert.equal((await indexer.listAssets(params)).items.length, 50);
 });
 
 test("aborting explorer sampling cancels a stalled response body", async t => {

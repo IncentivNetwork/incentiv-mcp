@@ -86,19 +86,34 @@ export class IndexerClient {
   }
 
   /** Follow cursor pagination up to `max` items. */
-  private async getPaged(path: string, params: Rec, max: number, requireCompletePages = false, signal?: AbortSignal): Promise<Rec[]> {
+  private async getPaged(path: string, params: Rec, max: number, requireCompletePages = false, signal?: AbortSignal, onPage?: (items: Rec[]) => void): Promise<Rec[]> {
     const out: Rec[] = [];
     let cursor: Rec | undefined;
     const filters = Object.fromEntries(Object.entries(params).filter(([, value]) => value !== undefined));
     const maxBytes = requireCompletePages || signal ? 1024 * 1024 : undefined;
+    const visited = new Set<string>();
     for (let page = 0; page < 200 && out.length < max; page++) {
-      const body = await this.get(path, { ...cursor, ...filters }, { maxBytes, signal });
+      const params = { ...cursor, ...filters };
+      if (requireCompletePages) {
+        const key = JSON.stringify(Object.keys(params).sort().map(name => [name, String(params[name] ?? "")]));
+        if (visited.has(key)) throw new Error("Explorer repeated a pagination cursor");
+        visited.add(key);
+      }
+      const body = await this.get(path, params, { maxBytes, signal });
       const batch = Array.isArray(body?.items) ? (body.items as Rec[]) : undefined;
       const next = body?.next_page_params;
-      if (requireCompletePages && (!batch || (next != null && (
-        !batch.length || typeof next !== "object" || Array.isArray(next) || !Object.keys(next).length
-      )))) throw new Error("Explorer returned an invalid list or pagination cursor");
-      if (batch) out.push(...batch.slice(0, max - out.length));
+      const invalid = () => new Error("Explorer returned an invalid list or pagination cursor");
+      if (requireCompletePages && !batch) throw invalid();
+      // Keep a valid page's items even when its cursor is bad, so a caller can use what arrived.
+      if (batch) {
+        const items = batch.slice(0, max - out.length);
+        out.push(...items);
+        onPage?.(items);
+      }
+      // The last page says so with a null cursor; a page without one is malformed, not complete.
+      if (requireCompletePages && (next === undefined || (next !== null && (
+        !batch!.length || typeof next !== "object" || Array.isArray(next) || !Object.keys(next).length
+      )))) throw invalid();
       if (!next || !batch?.length) return out.slice(0, max);
       cursor = next as Rec;
     }
