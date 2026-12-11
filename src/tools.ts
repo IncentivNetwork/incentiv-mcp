@@ -391,7 +391,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         WCENT: cfg.manifest.contracts.wcent,
       }).map(([symbol, pin]) => [pin.address.toLowerCase(), symbol]));
       // Always check pinned holdings, including when the explorer is reachable but behind the chain.
-      const incomplete = !discovery || discovery.truncated;
+      const incomplete = !discovery || discovery.truncated || discovery.interrupted;
       if (incomplete) {
         // The catalog load is shared with other calls, so stop waiting for it instead of cancelling it.
         const wait = within(5_000);
@@ -545,9 +545,11 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         warning: [
           !discovery
             ? "The explorer could not list this account's tokens. Canonical and known tokens were checked. Other holdings may be missing."
-            : discovery.truncated
-              ? "Explorer token discovery reached its limit. Discovered, canonical and known tokens were checked. Other holdings may be missing."
-              : undefined,
+            : discovery.interrupted
+              ? "Explorer token discovery returned an incomplete list. Discovered, canonical and known tokens were checked. Other holdings may be missing."
+              : discovery.truncated
+                ? "Explorer token discovery reached its limit. Discovered, canonical and known tokens were checked. Other holdings may be missing."
+                : undefined,
           unreadable.length ? "Balances of the tokens in unreadable_tokens could not be read and are unknown, not zero." : undefined,
         ].filter(Boolean).join(" ") || undefined,
         explorer: ctx.explorerAddress(address),

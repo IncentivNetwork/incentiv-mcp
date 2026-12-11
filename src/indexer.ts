@@ -86,7 +86,7 @@ export class IndexerClient {
   }
 
   /** Follow cursor pagination up to `max` items. */
-  private async getPaged(path: string, params: Rec, max: number, requireCompletePages = false, signal?: AbortSignal): Promise<Rec[]> {
+  private async getPaged(path: string, params: Rec, max: number, requireCompletePages = false, signal?: AbortSignal, onPage?: (items: Rec[]) => void): Promise<Rec[]> {
     const out: Rec[] = [];
     let cursor: Rec | undefined;
     const filters = Object.fromEntries(Object.entries(params).filter(([, value]) => value !== undefined));
@@ -98,7 +98,11 @@ export class IndexerClient {
       if (requireCompletePages && (!batch || (next != null && (
         !batch.length || typeof next !== "object" || Array.isArray(next) || !Object.keys(next).length
       )))) throw new Error("Explorer returned an invalid list or pagination cursor");
-      if (batch) out.push(...batch.slice(0, max - out.length));
+      if (batch) {
+        const items = batch.slice(0, max - out.length);
+        out.push(...items);
+        onPage?.(items);
+      }
       if (!next || !batch?.length) return out.slice(0, max);
       cursor = next as Rec;
     }
@@ -148,25 +152,31 @@ export class IndexerClient {
   // Accounts
   async accountAssets(address: string, max = 200, signal?: AbortSignal) {
     // ERC-20 holdings only.
-    const raw = await this.getPaged(`/addresses/${address}/tokens`, { type: "ERC-20" }, max + 1, true, signal);
-    return {
-      total: undefined as number | undefined,
-      truncated: raw.length > max,
-      items: raw.slice(0, max).map((r) => {
-        const token = (r?.token ?? {}) as Rec;
-        if (typeof token.address_hash !== "string" || !isAddress(token.address_hash) || token.address_hash.toLowerCase() === zeroAddress) {
-          throw new Error("Explorer returned a holding without a valid token address");
-        }
-        return {
-          assetId: token.address_hash,
-          symbol: typeof token.symbol === "string" ? token.symbol : undefined,
-          name: typeof token.name === "string" ? token.name : undefined,
-          price: num(token.exchange_rate),
-          decimals: num(token.decimals),
-          balance: r.value, // display-only; caller re-reads on-chain
-        };
-      }),
-    };
+    const received: Rec[] = [];
+    let interrupted = false;
+    const raw = await this.getPaged(`/addresses/${address}/tokens`, { type: "ERC-20" }, max + 1, true, signal,
+      page => { received.push(...page); }).catch(error => {
+      if (received.length === 0) throw error;
+      interrupted = true;
+      return received;
+    });
+    const items = raw.slice(0, max).flatMap(r => {
+      const token = (r?.token ?? {}) as Rec;
+      if (typeof token.address_hash !== "string" || !isAddress(token.address_hash) || token.address_hash.toLowerCase() === zeroAddress) {
+        interrupted = true;
+        return [];
+      }
+      return [{
+        assetId: token.address_hash,
+        symbol: typeof token.symbol === "string" ? token.symbol : undefined,
+        name: typeof token.name === "string" ? token.name : undefined,
+        price: num(token.exchange_rate),
+        decimals: num(token.decimals),
+        balance: r.value, // display-only; caller re-reads on-chain
+      }];
+    });
+    if (interrupted && items.length === 0) throw new Error("Explorer returned no usable holdings");
+    return { total: undefined as number | undefined, truncated: raw.length > max, interrupted, items };
   }
 
   async accountTransfers(address: string, max = 25) {

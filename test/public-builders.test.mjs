@@ -93,7 +93,7 @@ test("get_portfolio still reports canonical tokens, and says discovery failed, w
   assert.ok(complete.positions.some(p => p.address?.toLowerCase() === weth.toLowerCase()));
 });
 
-test("get_portfolio distinguishes truncated discovery from an invalid explorer response", async t => {
+test("get_portfolio keeps completed pages when explorer discovery is interrupted", async t => {
   // Nothing has loaded the token catalog yet, as in a fresh server process.
   const { ctx } = context();
   const indexer = new IndexerClient("https://explorer.example.test/api/v2");
@@ -106,7 +106,8 @@ test("get_portfolio distinguishes truncated discovery from an invalid explorer r
   t.mock.method(AbortSignal, "timeout", ms => ms === 10_000 ? deadline.signal : timeout(ms));
   t.mock.method(globalThis, "fetch", async (url, { signal }) => {
     const next = new URL(url).searchParams.has("page");
-    if (failure === "malformed" && next) return Response.json({ error: "busy" });
+    if (failure === "initial" || (failure === "malformed" && next)) return Response.json({ error: "busy" });
+    if (failure === "invalid holding") return Response.json({ items: [{ token: { address_hash: "invalid" } }, ...holdings.slice(1, 200)] });
     if (failure === "timeout" && next) {
       deadline.abort(new DOMException("Discovery timed out", "TimeoutError"));
       observedAbort = signal.aborted;
@@ -117,11 +118,14 @@ test("get_portfolio distinguishes truncated discovery from an invalid explorer r
       : { items: holdings.slice(0, 200), next_page_params: { page: 2 } });
   });
   const batches = [];
-  ctx.client.readContract = async ({ functionName, args, blockNumber }) => {
-    assert.equal(functionName, "readBalances");
+  const verified = getAddress(holdings[199].token.address_hash);
+  const read = ctx.client.readContract;
+  ctx.client.readContract = async call => {
+    const { functionName, args, blockNumber } = call;
+    if (functionName !== "readBalances") return read(call);
     assert.equal(blockNumber, 42n);
     batches.push(args[1]);
-    return args[1].map(() => 0n);
+    return args[1].map(token => token === verified ? 3_000_000n : 0n);
   };
   ctx.client.getBalance = async ({ blockNumber }) => {
     assert.equal(blockNumber, 42n);
@@ -137,11 +141,18 @@ test("get_portfolio distinguishes truncated discovery from an invalid explorer r
   assert.ok(batches.flat().includes(getAddress(holdings[199].token.address_hash)));
   assert.ok(batches.flat().includes(getAddress(indivisible)));
 
-  for (const outcome of ["malformed", "timeout"]) {
+  failure = "initial";
+  const unavailable = await portfolio();
+  assert.equal(unavailable.discovery_available, false);
+  assert.match(unavailable.warning, /could not list/);
+  assert.ok(!unavailable.positions.some(position => position.address === verified));
+
+  for (const outcome of ["malformed", "invalid holding", "timeout"]) {
     failure = outcome;
-    const unavailable = await portfolio();
-    assert.equal(unavailable.discovery_available, false);
-    assert.match(unavailable.warning, /could not list/);
+    const incomplete = await portfolio();
+    assert.equal(incomplete.discovery_available, true);
+    assert.match(incomplete.warning, /incomplete list/);
+    assert.equal(incomplete.positions.find(position => position.address === verified)?.balance, "3");
   }
   assert.equal(observedAbort, true);
 });
