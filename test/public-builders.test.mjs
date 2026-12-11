@@ -264,6 +264,51 @@ test("get_portfolio bounds stalled reads and stops them when the caller cancels"
   }
 });
 
+test("get_portfolio isolates tokens whose balance cannot be read", async t => {
+  const { ctx } = context();
+  const addr = i => getAddress("0x" + (1000 + i).toString(16).padStart(40, "0"));
+  const bad = [addr(7), addr(150)], good = addr(8);
+  ctx.indexer.accountAssets = async () => ({ items: Array.from({ length: 200 }, (_, i) => ({ assetId: addr(i), symbol: "T" + i, name: "T" })) });
+  const read = ctx.client.readContract;
+  let reads = 0, failure = () => new Error("execution reverted");
+  ctx.client.readContract = async call => {
+    if (call.functionName !== "readBalances") return read(call);
+    reads++;
+    if (call.args[1].some(token => bad.includes(token))) throw failure();
+    return call.args[1].map(token => token === good || token.toLowerCase() === usdc.toLowerCase() ? 1000000n : 0n);
+  };
+  const client = await connect(t, ctx);
+  const call = () => client.callTool({ name: "get_portfolio", arguments: { address: account } });
+  const outOfGas = () => new RpcRequestError({ body: {}, url: "https://rpc.example", error: { code: -32000, message: "out of gas" } });
+  for (const next of [failure, outOfGas]) {
+    failure = next;
+    reads = 0;
+    const portfolio = data(await call());
+    assert.deepEqual(portfolio.unreadable_tokens, bad);
+    assert.match(portfolio.warning, /unknown, not zero/);
+    for (const held of [usdc, good]) assert.equal(portfolio.positions.find(p => p.address?.toLowerCase() === held.toLowerCase()).balance, "1");
+    assert.ok(reads < 40, `${reads} reads`);
+  }
+
+  // An RPC outage is not a bad token, so it fails the call without splitting.
+  failure = () => new HttpRequestError({ url: "https://rpc.example", status: 503 });
+  reads = 0;
+  assert.equal((await call()).isError, true);
+  assert.equal(reads, 2);
+
+  // When time runs out, unread tokens are named and the pinned balances still return.
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => timeout(ms === 15_000 ? 20 : ms));
+  ctx.deadlineClient = signal => ({ ...ctx.client, readContract: async request => {
+    const stalls = request.functionName === "readBalances" && request.args[1].includes(good);
+    if (!stalls) return ctx.client.readContract(request);
+    return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  } });
+  const partial = data(await call());
+  assert.equal(partial.unreadable_tokens.length, 200);
+  assert.equal(partial.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase()).balance, "1");
+});
+
 test("get_portfolio preserves finite valuations when explorer prices overflow", async t => {
   const { ctx } = context();
   let usdcPrice = 2, otherBalance = 2n;

@@ -18,6 +18,7 @@ import {
   TransactionReceiptNotFoundError,
   type Address,
   type Hex,
+  type PublicClient,
   type TransactionReceipt,
 } from "viem";
 import { waitForTransactionReceipt } from "viem/actions";
@@ -359,7 +360,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     {
       title: "Get portfolio",
       description:
-        "Get native and canonical token balances plus ERC-20 holdings discovered by the explorer, with USD prices where available. A warning indicates failed or incomplete discovery.",
+        "Get native and canonical token balances plus ERC-20 holdings discovered by the explorer, with USD prices where available. A warning indicates failed or incomplete discovery, or token balances that could not be read; those tokens are listed in `unreadable_tokens`.",
       inputSchema: {
         address: z.string().describe("Account address (0x...)"),
       },
@@ -402,21 +403,44 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         ? ctx.cachedTokens().filter(token => token.address !== NATIVE).map(token => token.address)
         : [];
       const tokens = [...new Set([...listed.keys(), ...pinned.keys(), ...fallback].map(token => token.toLowerCase()))];
-      const balances: bigint[] = [];
+      const balances = new Map<string, bigint>();
+      const unreadable: string[] = [];
       const { number: blockNumber, hash: blockHash } = await read(client.getBlock({ blockTag: "latest" }));
       if (blockNumber === null || !blockHash) throw new Error("Could not determine the portfolio balance snapshot");
-      for (let start = 0; start < tokens.length; start += batchSize) {
-        const batch = tokens.slice(start, start + batchSize);
-        const values = await read(client.readContract({
+      const readBalances = async (batch: string[], client: PublicClient) => {
+        const values = await client.readContract({
           address: cfg.manifest.contracts.bulkBalanceReader.address,
           abi: bulkBalanceReaderAbi,
           functionName: "readBalances",
           args: [address, batch.map(token => getAddress(token))],
           blockNumber,
-        }));
+        });
         if (values.length !== batch.length) throw new Error("Balance reader returned the wrong number of token balances");
-        balances.push(...values);
-      }
+        batch.forEach((token, i) => balances.set(token, values[i]));
+      };
+      await read(readBalances([...pinned.keys()], client));
+      // One bad contract reverts its whole batch, and anyone can send such a token. Split the batch to find it.
+      const othersSignal = within(15_000), othersClient = ctx.deadlineClient(othersSignal);
+      const readOthers = async (batch: string[]): Promise<void> => {
+        try {
+          await readBalances(batch, othersClient);
+        } catch (error) {
+          requestSignal?.throwIfAborted();
+          if (!othersSignal.aborted) {
+            // A token that uses up the call's gas is bad too, though some nodes report that like an RPC failure.
+            if (isTransportFailure(error) && !/out of gas/i.test(String(error))) throw error;
+            if (batch.length > 1) {
+              const middle = Math.ceil(batch.length / 2);
+              await readOthers(batch.slice(0, middle));
+              await readOthers(batch.slice(middle));
+              return;
+            }
+          }
+          unreadable.push(...batch.map(token => getAddress(token)));
+        }
+      };
+      const others = tokens.filter(token => !pinned.has(token));
+      for (let start = 0; start < others.length; start += batchSize) await readOthers(others.slice(start, start + batchSize));
       const native = await read(client.getBalance({ address, blockNumber }));
 
       const positions: Record<string, unknown>[] = [];
@@ -429,9 +453,10 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         balance: formatUnits(native, 18),
         raw: native.toString(),
       });
-      const nonzero = tokens.flatMap((token, i) => balances[i] === 0n ? [] : [{
-        token, bal: balances[i], holding: listed.get(token), pinnedSymbol: pinned.get(token),
-      }]);
+      const nonzero = tokens.flatMap(token => {
+        const bal = balances.get(token);
+        return bal ? [{ token, bal, holding: listed.get(token), pinnedSymbol: pinned.get(token) }] : [];
+      });
       // Snapshot decimals are not cached, so read metadata in bounded parallel groups.
       const metadata: (TokenInfo | undefined)[] = [];
       for (let start = 0; start < nonzero.length; start += 16) {
@@ -487,11 +512,15 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
             ? "USD values omit holdings whose valuation exceeds the supported numeric range."
             : undefined,
         discovery_available: discovery !== undefined,
-        warning: !discovery
-          ? "The explorer could not list this account's tokens. Canonical and known tokens were checked. Other holdings may be missing."
-          : discovery.truncated
-            ? "Explorer token discovery reached its limit. Discovered, canonical and known tokens were checked. Other holdings may be missing."
-            : undefined,
+        unreadable_tokens: unreadable.length ? unreadable : undefined,
+        warning: [
+          !discovery
+            ? "The explorer could not list this account's tokens. Canonical and known tokens were checked. Other holdings may be missing."
+            : discovery.truncated
+              ? "Explorer token discovery reached its limit. Discovered, canonical and known tokens were checked. Other holdings may be missing."
+              : undefined,
+          unreadable.length ? "Balances of the tokens in unreadable_tokens could not be read and are unknown, not zero." : undefined,
+        ].filter(Boolean).join(" ") || undefined,
         explorer: ctx.explorerAddress(address),
       });
     }),
