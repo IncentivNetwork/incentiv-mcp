@@ -374,7 +374,9 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       };
       // One deadline bounds the whole call. Metadata stops earlier, so a stalled token still leaves time to confirm the snapshot.
       const signal = within(45_000), reserved = within(35_000);
-      const client = ctx.deadlineClient(signal), metadataClient = ctx.deadlineClient(reserved);
+      const stopped = new AbortController();
+      const metadataSignal = AbortSignal.any([reserved, stopped.signal]);
+      const client = ctx.deadlineClient(signal), metadataClient = ctx.deadlineClient(metadataSignal);
       const read = <T>(pending: Promise<T>) => pending.catch(error => {
         requestSignal?.throwIfAborted();
         if (signal.aborted) throw new Error("The portfolio could not be read in time. Retry get_portfolio");
@@ -420,49 +422,64 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       };
       await read(readBalances([...pinned.keys()], client));
       const native = await read(client.getBalance({ address, blockNumber }));
-      // One bad contract reverts its whole batch, and anyone can send such a token. Split the batch to find it.
-      // The budget ends with the metadata deadline at the latest, which leaves time to confirm the snapshot.
+      const metadata = new Map<string, TokenInfo>();
+      const awaitingMetadata: string[] = [];
+      const pendingMetadata = new Set<Promise<void>>();
+      let nextMetadata = 0;
+      const readMetadata = async (token: string) => {
+        const holding = listed.get(token), pinnedSymbol = pinned.get(token);
+        const read = ctx.readAddressToken(getAddress(token), metadataClient, blockNumber);
+        const info = await ((pinnedSymbol ?? holding?.symbol) && (holding?.name || pinnedSymbol)
+          ? read.token : read.withLabels());
+        metadata.set(token, info);
+      };
+      const startMetadata = () => {
+        while (!metadataSignal.aborted && pendingMetadata.size < 16 && nextMetadata < awaitingMetadata.length) {
+          const job = readMetadata(awaitingMetadata[nextMetadata++]).catch(() => undefined).finally(() => {
+            pendingMetadata.delete(job);
+            startMetadata();
+          });
+          pendingMetadata.add(job);
+        }
+      };
+      const queueMetadata = (batch: string[]) => {
+        awaitingMetadata.push(...batch.filter(token => balances.get(token)));
+        startMetadata();
+      };
+      queueMetadata([...pinned.keys()]);
+
+      // One bad contract can revert a whole batch. Split it to preserve the other balances.
       const othersSignal = AbortSignal.any([within(15_000), reserved]), othersClient = ctx.deadlineClient(othersSignal);
       const readOthers = async (batch: string[]): Promise<void> => {
-        try {
-          await readBalances(batch, othersClient);
-        } catch (error) {
-          requestSignal?.throwIfAborted();
-          if (!othersSignal.aborted) {
-            // A token that uses up the call's gas is bad too, though some nodes report that like an RPC failure.
-            if (isTransportFailure(error) && !/out of gas/i.test(String(error))) throw error;
-            if (batch.length > 1) {
-              const middle = Math.ceil(batch.length / 2);
-              await readOthers(batch.slice(0, middle));
-              await readOthers(batch.slice(middle));
-              return;
+        if (!othersSignal.aborted) {
+          try {
+            await readBalances(batch, othersClient);
+            queueMetadata(batch);
+            return;
+          } catch (error) {
+            requestSignal?.throwIfAborted();
+            if (!othersSignal.aborted) {
+              // RPC providers can report a token that exhausts the call's gas as an RPC failure.
+              if (isTransportFailure(error) && !/out of gas/i.test(String(error))) throw error;
+              if (batch.length > 1) {
+                const middle = Math.ceil(batch.length / 2);
+                await readOthers(batch.slice(0, middle));
+                await readOthers(batch.slice(middle));
+                return;
+              }
             }
           }
-          unreadable.push(...batch.map(token => getAddress(token)));
         }
-      };
-      const metadata = new Map<string, TokenInfo>();
-      const readMetadata = async (candidates: string[]) => {
-        const held = candidates.filter(token => balances.get(token));
-        for (let start = 0; start < held.length && !reserved.aborted; start += 16) {
-          await Promise.all(held.slice(start, start + 16).map(async token => {
-            const holding = listed.get(token), pinnedSymbol = pinned.get(token);
-            const read = ctx.readAddressToken(getAddress(token), metadataClient, blockNumber);
-            const info = await ((pinnedSymbol ?? holding?.symbol) && (holding?.name || pinnedSymbol)
-              ? read.token : read.withLabels()).catch(() => undefined);
-            if (info) metadata.set(token, info);
-          }));
-        }
+        unreadable.push(...batch.map(token => getAddress(token)));
       };
       const others = tokens.filter(token => !pinned.has(token));
-      const readOptionalHoldings = async () => {
+      try {
         for (let start = 0; start < others.length; start += batchSize) await readOthers(others.slice(start, start + batchSize));
+        while (pendingMetadata.size) await Promise.all(pendingMetadata);
         requestSignal?.throwIfAborted();
-        await readMetadata(others);
-      };
-      // Let each set of holdings use the remaining metadata budget as soon as its balances are ready.
-      await Promise.all([readMetadata([...pinned.keys()]), readOptionalHoldings()]);
-      requestSignal?.throwIfAborted();
+      } finally {
+        stopped.abort();
+      }
 
       const positions: Record<string, unknown>[] = [];
       let totalUsd = 0;

@@ -295,6 +295,42 @@ test("get_portfolio formats optional holdings while canonical decimals are stall
   assert.equal(optional.value_usd, 14);
 });
 
+test("get_portfolio formats completed batches and keeps metadata slots moving", async t => {
+  const { ctx } = context();
+  const tokens = Array.from({ length: 40 }, (_, i) => getAddress("0x" + (1000 + i).toString(16).padStart(40, "0")));
+  ctx.indexer.accountAssets = async () => ({ items: tokens.map(assetId => ({ assetId, symbol: "T", name: "Token" })) });
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => timeout(ms === 35_000 ? 50 : ms));
+  const read = ctx.client.readContract;
+  let inFlight = 0, peak = 0;
+  ctx.deadlineClient = signal => ({ ...ctx.client, readContract: async call => {
+    signal.throwIfAborted();
+    const stall = () => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    if (call.functionName === "readBalances" && call.args[1].includes(tokens[20])) {
+      if (call.args[1].includes(tokens[0])) throw new RevertedError({ abi: [], functionName: "readBalances", message: "execution reverted" });
+      return stall();
+    }
+    if (call.functionName === "readBalances" && call.args[1].includes(tokens[0])) return call.args[1].map(() => 5n);
+    if (call.functionName !== "decimals") return read(call);
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    try {
+      if (call.address === tokens[0]) return await stall();
+      await sleep(2);
+      return 0;
+    } finally {
+      inFlight--;
+    }
+  } });
+
+  const client = await connect(t, ctx);
+  const result = data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }, undefined, { timeout: 2_000 }));
+  assert.equal(result.positions.find(p => p.address === tokens[0]).balance, undefined);
+  assert.equal(result.positions.find(p => p.address === tokens[19]).balance, "5");
+  assert.deepEqual(result.unreadable_tokens, tokens.slice(20));
+  assert.ok(peak > 1 && peak <= 16, `peak ${peak}`);
+});
+
 test("get_portfolio isolates tokens whose balance cannot be read", async t => {
   const { ctx } = context();
   const addr = i => getAddress("0x" + (1000 + i).toString(16).padStart(40, "0"));
