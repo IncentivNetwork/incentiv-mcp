@@ -34,6 +34,24 @@ test("dust in a token the policy does not list does not block spending", async t
   assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
 });
 
+test("a listed balance above its cap blocks a transfer that does not spend it", async t => {
+  const f = await fixture(t), balances = f.chain.balances;
+  const usdc = MAINNET.manifest.canonicalTokens.USDC.address.toLowerCase();
+  await f.store.session(s => s.savePolicy({
+    ...s.envelope.policy, limits: { ...limits, tokens: { ...limits.tokens, [usdc]: { ...limits.tokens.native, exposure: "5" } } },
+  }));
+  // The excess shows only if the listed USDC balance is read for a native transfer.
+  f.chain.balances = async (wallet, tokens, block) => {
+    const result = await balances(wallet, tokens, block);
+    if (tokens.some(token => token.toLowerCase() === usdc)) result[usdc] = "6";
+    return result;
+  };
+  const pending = await f.service.send("transfer", args(randomUUID()));
+  assert.equal(pending.status, "approval_required");
+  assert.ok(pending.reasons.includes("exposure_limit"));
+  assert.equal(f.submissions.length, 0);
+});
+
 test("an unreadable unlisted balance does not block an unrelated transfer", async t => {
   const f = await fixture(t), balances = f.chain.balances;
   const weth = MAINNET.manifest.canonicalTokens.WETH.address.toLowerCase();
