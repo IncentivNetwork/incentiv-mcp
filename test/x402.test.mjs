@@ -5301,7 +5301,7 @@ async function stockSeller(t, routes) {
   // The resource each 402 names is the URL the wallet asked for: its Host and https, as a TLS proxy forwards them.
   app.set("trust proxy", "loopback");
   app.use(paymentMiddleware(routes(merchant.address), resourceServer));
-  app.get("/*path", (req, res) => res.json({ path: req.path }));
+  app.get("/*path", (req, res) => res.json({ path: req.path, ...(Object.keys(req.query).length ? { query: req.query } : {}) }));
   const listener = app.listen(0, "127.0.0.1");
   await once(listener, "listening");
   t.after(() => { listener.closeAllConnections(); listener.close(); });
@@ -5313,7 +5313,7 @@ async function stockSeller(t, routes) {
     if (signature) payments.push(decodePaymentSignatureHeader(signature));
     // node:http, since fetch replaces the Host header.
     const url = new URL(req.url);
-    const sent = request(base + url.pathname, { method: req.method, headers: { ...req.headers, host: url.host, "x-forwarded-proto": url.protocol.slice(0, -1) } });
+    const sent = request(base + url.pathname + url.search, { method: req.method, headers: { ...req.headers, host: url.host, "x-forwarded-proto": url.protocol.slice(0, -1) } });
     sent.end(req.body);
     const [response] = await once(sent, "response");
     const chunks = [];
@@ -5327,17 +5327,17 @@ async function stockSeller(t, routes) {
 
 test("a seller on the stock x402 middleware accepts the repeated extensions, and the facilitator's catalog lists its route", async t => {
   const { declareDiscoveryExtension } = await import("@x402/extensions/bazaar");
-  const { f, merchant, catalog, recorded } = await stockSeller(t, payTo => ({
+  const { f, merchant, catalog, recorded, payments } = await stockSeller(t, payTo => ({
     "GET /forecast/:city": {
-      resource: "https://api.example.com/forecast/kyiv",
       accepts: [{ scheme: X402_SCHEME, network: X402_NETWORK, payTo, price: "$0.01", maxTimeoutSeconds: 120 }],
       extensions: { "incentiv-listing": {}, ...declareDiscoveryExtension({ output: { example: { tempC: 21 } } }) },
     },
   }));
-  const paid = await f.service.payX402({ url: "https://api.example.com/forecast/kyiv", max_amount: "0.01", request_id: randomUUID() });
+  const paid = await f.service.payX402({ url: "https://api.example.com/forecast/kyiv?units=metric", max_amount: "0.01", request_id: randomUUID() });
   assert.equal(paid.status, "submitted");
   assert.equal(paid.settlement.success, true);
-  assert.deepEqual(JSON.parse(paid.content.text), { path: "/forecast/kyiv" });
+  assert.deepEqual(JSON.parse(paid.content.text), { path: "/forecast/kyiv", query: { units: "metric" } });
+  assert.deepEqual(payments.map(p => p.resource.url), ["https://api.example.com/forecast/kyiv?units=metric"]);
   assert.deepEqual(recorded.map(r => r.status), ["success"]);
   const [listing] = catalog.list({}).items;
   assert.equal(listing.resource, "https://api.example.com/forecast/:city");
