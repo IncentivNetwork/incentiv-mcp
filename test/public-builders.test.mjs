@@ -6,6 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { MAINNET } from "../src/config.ts";
 import { Ctx } from "../src/context.ts";
+import { ContractFunctionRevertedError } from "viem";
 import { IndexerClient } from "../src/indexer.ts";
 import { accountAbi, erc20Abi, swapRouterAbi } from "../src/abi.ts";
 import { computeUserOpHash, userOpToJson, waitForUserOp } from "../src/userop.ts";
@@ -586,6 +587,17 @@ test("a duplicate ticker is refused with its candidates, even when one has far m
   assert.equal(data(await searchClient.callTool({ name: "search", arguments: { query: "NOPE" } })).kind, "none");
   const { tools } = await searchClient.listTools();
   assert.match(tools.find(tool => tool.name === "search").description, /ambiguous_token[\s\S]*unverified_token/);
+
+  // A duplicate already in the cache counts even when the targeted search misses it, and candidates are sorted.
+  const later = "0x0000000000000000000000000000000000000009";
+  ctx.indexer.listAssets = async ({ q } = {}) => ({ items: q
+    ? [{ contract: copycat, symbol: "SOLO", type: "ERC20" }]
+    : [{ contract: later, symbol: "SOLO", type: "ERC20" }] });
+  await ctx.knownTokens();
+  assert.deepEqual(data(await searchClient.callTool({ name: "search", arguments: { query: "SOLO" } })).candidates, [later, copycat].sort());
+  // A matching row without a usable address could hide a duplicate.
+  ctx.indexer.listAssets = async () => ({ items: [{ contract: popular, symbol: "DUP", type: "ERC20" }, { symbol: "DUP", type: "ERC20" }] });
+  assert.equal(data(await searchClient.callTool({ name: "search", arguments: { query: "DUP" } })).kind, "unverified_token");
 });
 
 test("a cached noncanonical symbol requires a successful, untruncated targeted lookup", async t => {
@@ -622,25 +634,41 @@ test("search reports a failed token read instead of saying nothing matches", asy
   const { ctx } = context();
   const read = ctx.client.readContract;
   ctx.client.readContract = async call => {
-    if (call.functionName === "decimals") throw new Error("RPC unavailable");
+    if (call.functionName === failing) throw new HttpRequestError({ url: "https://rpc.example", status: 503, details: "RPC unavailable" });
     return call.functionName === "symbol" ? "WHOLE" : read(call);
   };
+  let failing = "decimals";
   const client = await connect(t, ctx);
-  for (const query of ["USDC", "WHOLE"]) {
+  for (const [query, read] of [["USDC", "decimals"], ["WHOLE", "decimals"], ["WHOLE", "symbol"]]) {
+    failing = read;
     const result = await client.callTool({ name: "search", arguments: { query } });
-    assert.equal(result.isError, true, query);
+    assert.equal(result.isError, true, `${query} ${read}`);
     assert.match(result.content[0].text, /RPC unavailable/);
   }
+  // A contract that rejects symbol() still cannot be verified.
+  ctx.client.readContract = async call => {
+    if (call.functionName === "symbol") throw new ContractFunctionRevertedError({ abi: [], functionName: "symbol", message: "execution reverted" });
+    return read(call);
+  };
+  assert.equal(data(await client.callTool({ name: "search", arguments: { query: "WHOLE" } })).kind, "unverified_token");
+  // An empty query is not a symbol, so it must not list the whole catalog as candidates.
+  ctx.indexer.listAssets = async () => assert.fail("an empty query must not search");
+  for (const query of ["", "  "]) assert.equal(data(await client.callTool({ name: "search", arguments: { query } })).kind, "none");
 });
 
 test("symbol lookup checks the contract and does not wait for the global explorer catalog", async () => {
   const { ctx } = context();
-  const list = ctx.indexer.listAssets;
-  ctx.indexer.listAssets = ({ q } = {}) => {
-    assert.equal(q, "WHOLE");
+  const list = ctx.indexer.listAssets, searches = [];
+  ctx.indexer.listAssets = (params = {}) => {
+    searches.push(params);
     return list();
   };
   assert.equal((await ctx.resolveToken("WHOLE")).address, indivisible);
+  // A catalog load would call listAssets without q; its failures are swallowed, so record calls instead of asserting inside.
+  assert.equal(searches.length, 1);
+  assert.equal(searches[0].q, "WHOLE");
+  assert.equal(searches[0].type, "ERC20");
+  assert.equal(searches[0].requireCompletePages, true);
   const read = ctx.client.readContract;
   ctx.client.readContract = args => args.functionName === "symbol" ? Promise.resolve("RENAMED") : read(args);
   await assert.rejects(ctx.resolveToken("WHOLE"), /Could not verify a unique address/);

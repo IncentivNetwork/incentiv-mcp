@@ -11,6 +11,7 @@ import type { Config } from "./config.js";
 import { deriveSmartAccount } from "./network.js";
 import { IndexerClient, makeIndexer } from "./indexer.js";
 import { erc20Abi } from "./abi.js";
+import { isContractRejection } from "./agent-registry.js";
 
 export const NATIVE = "native" as const;
 /** Zero P-256 public key selects the EOA-owner path in the factory. */
@@ -159,6 +160,8 @@ export class Ctx {
       return this.readAddressToken(getAddress(trimmed), client).withLabels();
     }
     const symbol = trimmed.toUpperCase();
+    // An empty query would list every token rather than search for one.
+    if (!symbol) throw new TokenSymbolError("unknown", "Pass a token symbol or the token's 0x address.");
     const { canonicalTokens, contracts } = this.config.manifest;
     const canonical = symbol === "WCENT" ? contracts.wcent : canonicalTokens[symbol];
     if (canonical) return this.resolveToken(canonical.address, { loadExplorer, client });
@@ -203,7 +206,10 @@ export class Ctx {
     }
     const [address, candidate] = matches.entries().next().value!;
     // Explorer metadata can lag a contract update. Check the selected address's symbol before using it.
-    const actualSymbol = await client.readContract({ address, abi: erc20Abi, functionName: "symbol" }).catch(() => { throw unverifiable(); });
+    // A contract that rejects the read cannot be verified; an RPC failure is reported as itself, since retrying can succeed.
+    const actualSymbol = await client.readContract({ address, abi: erc20Abi, functionName: "symbol" }).catch((error: unknown) => {
+      throw isContractRejection(error) ? unverifiable() : error;
+    });
     if (typeof actualSymbol !== "string" || actualSymbol.toUpperCase() !== symbol) throw unverifiable();
     const info = await this.readAddressToken(address, client).token;
     return {
