@@ -109,14 +109,18 @@ export class IndexerClient {
       const body = await this.get(path, params, { maxBytes, signal });
       const batch = Array.isArray(body?.items) ? (body.items as Rec[]) : undefined;
       const next = body?.next_page_params;
-      if (requireCompletePages && (!batch || (next != null && (
-        !batch.length || typeof next !== "object" || Array.isArray(next) || !Object.keys(next).length
-      )))) throw new Error("Explorer returned an invalid list or pagination cursor");
+      const invalid = () => new Error("Explorer returned an invalid list or pagination cursor");
+      if (requireCompletePages && !batch) throw invalid();
+      // Keep a valid page's items even when its cursor is bad, so a caller can use what arrived.
       if (batch) {
         const items = batch.slice(0, max - out.length);
         out.push(...items);
         onPage?.(items);
       }
+      // The last page says so with a null cursor; a page without one is malformed, not complete.
+      if (requireCompletePages && (next === undefined || (next !== null && (
+        !batch!.length || typeof next !== "object" || Array.isArray(next) || !Object.keys(next).length
+      )))) throw invalid();
       if (!next || !batch?.length) return out.slice(0, max);
       cursor = next as Rec;
     }

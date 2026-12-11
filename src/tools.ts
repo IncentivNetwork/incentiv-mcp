@@ -360,7 +360,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     {
       title: "Get portfolio",
       description:
-        "Get native and canonical token balances plus ERC-20 holdings discovered by the explorer, with USD prices where available. A warning indicates failed or incomplete discovery, or token balances that could not be read or could not be read in time; those tokens are listed in `unreadable_tokens`.",
+        "Get native and canonical token balances plus ERC-20 holdings discovered by the explorer, with USD prices where available. `discovery_available` is false when the explorer could not list the account's tokens, and `discovery_truncated` is true when its list was cut off or incomplete; in both cases other holdings may be missing. Tokens whose balances could not be read, or not in time, are listed in `unreadable_tokens`; their balances are unknown, not zero. `warning` explains each of these. `valuation_warning` says when a USD value or the subtotal was left out because it exceeds the supported numeric range.",
       inputSchema: {
         address: z.string().describe("Account address (0x...)"),
       },
@@ -420,7 +420,31 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         if (values.length !== batch.length) throw new Error("Balance reader returned the wrong number of token balances");
         batch.forEach((token, i) => balances.set(token, values[i]));
       };
-      await read(readBalances([...pinned.keys()], client));
+      // One bad contract can revert a whole batch. Split it to preserve the other balances.
+      const readSplit = async (batch: string[], budget: AbortSignal, budgetClient: PublicClient, onRead: (batch: string[]) => void): Promise<void> => {
+        if (!budget.aborted) {
+          try {
+            await readBalances(batch, budgetClient);
+            onRead(batch);
+            return;
+          } catch (error) {
+            requestSignal?.throwIfAborted();
+            if (!budget.aborted) {
+              // RPC providers can report a token that exhausts the call's gas as an RPC failure.
+              if (isTransportFailure(error) && !/out of gas/i.test(String(error))) throw error;
+              if (batch.length > 1) {
+                const middle = Math.ceil(batch.length / 2);
+                await readSplit(batch.slice(0, middle), budget, budgetClient, onRead);
+                await readSplit(batch.slice(middle), budget, budgetClient, onRead);
+                return;
+              }
+            }
+          }
+        }
+        unreadable.push(...batch.map(token => getAddress(token)));
+      };
+      // Canonical tokens are split too, so one that reverts cannot hide the others.
+      await read(readSplit([...pinned.keys()], signal, client, () => {}));
       const native = await read(client.getBalance({ address, blockNumber }));
       const metadata = new Map<string, TokenInfo>();
       const awaitingMetadata: string[] = [];
@@ -450,30 +474,8 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       };
       queueMetadata([...pinned.keys()]);
 
-      // One bad contract can revert a whole batch. Split it to preserve the other balances.
       const othersSignal = AbortSignal.any([within(15_000), reserved]), othersClient = ctx.deadlineClient(othersSignal);
-      const readOthers = async (batch: string[]): Promise<void> => {
-        if (!othersSignal.aborted) {
-          try {
-            await readBalances(batch, othersClient);
-            queueMetadata(batch);
-            return;
-          } catch (error) {
-            requestSignal?.throwIfAborted();
-            if (!othersSignal.aborted) {
-              // RPC providers can report a token that exhausts the call's gas as an RPC failure.
-              if (isTransportFailure(error) && !/out of gas/i.test(String(error))) throw error;
-              if (batch.length > 1) {
-                const middle = Math.ceil(batch.length / 2);
-                await readOthers(batch.slice(0, middle));
-                await readOthers(batch.slice(middle));
-                return;
-              }
-            }
-          }
-        }
-        unreadable.push(...batch.map(token => getAddress(token)));
-      };
+      const readOthers = (batch: string[]) => readSplit(batch, othersSignal, othersClient, queueMetadata);
       const others = tokens.filter(token => !pinned.has(token));
       try {
         for (let start = 0; start < others.length; start += batchSize) await readOthers(others.slice(start, start + batchSize));
@@ -543,6 +545,8 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
             ? "USD values omit holdings whose valuation exceeds the supported numeric range."
             : undefined,
         discovery_available: discovery !== undefined,
+        // As in get_gas_payment_options: set whenever the listing is cut off or incomplete, so it need not be parsed from `warning`.
+        discovery_truncated: discovery === undefined ? undefined : Boolean(discovery.truncated || discovery.interrupted),
         unreadable_tokens: unreadable.length ? unreadable : undefined,
         warning: [
           !discovery

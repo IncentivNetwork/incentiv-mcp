@@ -77,6 +77,7 @@ test("get_portfolio still reports canonical tokens, and says discovery failed, w
   readBalances(ctx);
   const portfolio = data(await (await connect(t, ctx)).callTool({ name: "get_portfolio", arguments: { address: account } }));
   assert.equal(portfolio.discovery_available, false);
+  assert.equal(portfolio.discovery_truncated, undefined);
   assert.match(portfolio.warning, /could not list/);
   for (const pin of Object.values(MAINNET.manifest.canonicalTokens)) assert.ok(requested.some(token => token.toLowerCase() === pin.address.toLowerCase()), pin.address);
   assert.ok(requested.includes(getAddress(MAINNET.manifest.contracts.wcent.address)));
@@ -88,6 +89,7 @@ test("get_portfolio still reports canonical tokens, and says discovery failed, w
   readBalances(healthy);
   const complete = data(await (await connect(t, healthy)).callTool({ name: "get_portfolio", arguments: { address: account } }));
   assert.equal(complete.discovery_available, true);
+  assert.equal(complete.discovery_truncated, false);
   assert.equal(complete.warning, undefined);
   assert.equal(catalogLoads, 0, "complete discovery must not load the global catalog");
   assert.ok(complete.positions.some(p => p.address?.toLowerCase() === weth.toLowerCase()));
@@ -135,6 +137,7 @@ test("get_portfolio keeps completed pages when explorer discovery is interrupted
   const portfolio = async () => data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }));
   const partial = await portfolio();
   assert.equal(partial.discovery_available, true);
+  assert.equal(partial.discovery_truncated, true);
   assert.match(partial.warning, /reached its limit/);
   assert.ok(batches.length > 1);
   assert.ok(batches.every(batch => batch.length <= 200));
@@ -151,6 +154,7 @@ test("get_portfolio keeps completed pages when explorer discovery is interrupted
     failure = outcome;
     const incomplete = await portfolio();
     assert.equal(incomplete.discovery_available, true);
+    assert.equal(incomplete.discovery_truncated, true, outcome);
     assert.match(incomplete.warning, /incomplete list/);
     assert.equal(incomplete.positions.find(position => position.address === verified)?.balance, "3");
   }
@@ -448,6 +452,39 @@ test("get_portfolio preserves finite valuations when explorer prices overflow", 
   assert.equal(overflow.positions.find(p => p.address === indivisible).value_usd, 1e308);
   assert.equal(overflow.total_value_usd_excl_native, undefined);
   assert.match(overflow.valuation_warning, /subtotal exceeds/);
+});
+
+test("account discovery treats a missing or empty cursor as incomplete and keeps that page's holdings", async t => {
+  const indexer = new IndexerClient("https://explorer.example.test/api/v2");
+  let page;
+  t.mock.method(globalThis, "fetch", async () => Response.json(page));
+  for (const body of [{ items: [{ token: { address_hash: indivisible } }] }, { items: [{ token: { address_hash: indivisible } }], next_page_params: {} }]) {
+    page = body;
+    const holdings = await indexer.accountAssets(account);
+    assert.equal(holdings.interrupted, true, JSON.stringify(body));
+    assert.deepEqual(holdings.items.map(item => item.assetId), [indivisible]);
+  }
+  page = { items: [{ token: { address_hash: indivisible } }], next_page_params: null };
+  assert.equal((await indexer.accountAssets(account)).interrupted, false);
+});
+
+test("get_portfolio reports a canonical token that cannot report its balance and keeps the others", async t => {
+  const { ctx } = context();
+  const weth = getAddress(MAINNET.manifest.canonicalTokens.WETH.address);
+  const read = ctx.client.readContract;
+  ctx.client.readContract = async call => {
+    if (call.functionName !== "readBalances") return read(call);
+    if (call.args[1].includes(weth)) throw new RevertedError({ abi: [], functionName: "readBalances", message: "execution reverted" });
+    return call.args[1].map(token => token.toLowerCase() === usdc.toLowerCase() ? 1000000n : 0n);
+  };
+  const client = await connect(t, ctx);
+  const portfolio = data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }));
+  assert.deepEqual(portfolio.unreadable_tokens, [weth]);
+  assert.match(portfolio.warning, /unknown, not zero/);
+  assert.equal(portfolio.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase()).balance, "1");
+  const { tools } = await client.listTools();
+  const description = tools.find(tool => tool.name === "get_portfolio").description;
+  for (const field of ["discovery_available", "discovery_truncated", "unreadable_tokens", "valuation_warning"]) assert.match(description, new RegExp(field));
 });
 
 test("account discovery stops at a repeated cursor and keeps the received holdings", async t => {
