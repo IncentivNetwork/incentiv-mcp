@@ -5276,6 +5276,7 @@ test("a payment skips listing JSON that cannot be serialized", async t => {
 /** A seller on the stock `@x402/express` middleware whose facilitator settles into `@incentiv/x402`'s own catalog. */
 async function stockSeller(t, routes) {
   const { once } = await import("node:events");
+  const { request } = await import("node:http");
   const express = (await import("express")).default;
   const { x402ResourceServer } = await import("@x402/core/server");
   const { paymentMiddleware } = await import("@x402/express");
@@ -5297,8 +5298,10 @@ async function stockSeller(t, routes) {
   resourceServer.registerExtension(bazaarResourceServerExtension);
   resourceServer.registerExtension(incentiv.createMerchantListingExtension(merchant.address, data => merchant.signTypedData(data), "https://api.example.com"));
   const app = express();
+  // The resource each 402 names is the URL the wallet asked for: its Host and https, as a TLS proxy forwards them.
+  app.set("trust proxy", "loopback");
   app.use(paymentMiddleware(routes(merchant.address), resourceServer));
-  app.get("/*path", (_req, res) => res.json({ ok: true }));
+  app.get("/*path", (req, res) => res.json({ path: req.path }));
   const listener = app.listen(0, "127.0.0.1");
   await once(listener, "listening");
   t.after(() => { listener.closeAllConnections(); listener.close(); });
@@ -5308,8 +5311,14 @@ async function stockSeller(t, routes) {
   f.service.http = async req => {
     const signature = Object.entries(req.headers).find(([name]) => name.toLowerCase() === "payment-signature")?.[1];
     if (signature) payments.push(decodePaymentSignatureHeader(signature));
-    const response = await fetch(base + new URL(req.url).pathname, { method: req.method, headers: req.headers });
-    return { status: response.status, headers: Object.fromEntries(response.headers), body: Buffer.from(await response.arrayBuffer()), truncated: false };
+    // node:http, since fetch replaces the Host header.
+    const url = new URL(req.url);
+    const sent = request(base + url.pathname, { method: req.method, headers: { ...req.headers, host: url.host, "x-forwarded-proto": url.protocol.slice(0, -1) } });
+    sent.end(req.body);
+    const [response] = await once(sent, "response");
+    const chunks = [];
+    for await (const chunk of response) chunks.push(chunk);
+    return { status: response.statusCode, headers: response.headers, body: Buffer.concat(chunks), truncated: false };
   };
   return { f, merchant, catalog, recorded, payments };
 }
@@ -5326,7 +5335,7 @@ test("a seller on the stock x402 middleware accepts the repeated extensions, and
   const paid = await f.service.payX402({ url: "https://api.example.com/forecast/kyiv", max_amount: "0.01", request_id: randomUUID() });
   assert.equal(paid.status, "submitted");
   assert.equal(paid.settlement.success, true);
-  assert.deepEqual(JSON.parse(paid.content.text), { ok: true });
+  assert.deepEqual(JSON.parse(paid.content.text), { path: "/forecast/kyiv" });
   assert.deepEqual(recorded.map(r => r.status), ["success"]);
   const [listing] = catalog.list({}).items;
   assert.equal(listing.resource, "https://api.example.com/forecast/:city");
@@ -5340,7 +5349,6 @@ test("payments of different quotes to a dynamically priced route keep its one ca
   const price = async context => `$${(Number(context.path.split("/").pop()) * 0.001).toFixed(3)}`;
   const { f, catalog, recorded, payments } = await stockSeller(t, payTo => ({
     "GET /transcribe/:seconds": {
-      resource: "https://api.example.com/transcribe/10",
       accepts: [{ scheme: X402_SCHEME, network: X402_NETWORK, payTo, price, maxTimeoutSeconds: 120 }],
       extensions: { ...declareDiscoveryExtension({ output: { example: { text: "Hello" } } }), ...incentiv.declareMerchantListing({ pricing: "dynamic" }) },
     },
@@ -5352,8 +5360,9 @@ test("payments of different quotes to a dynamically priced route keep its one ca
     const paid = await f.service.payX402({ url: `https://api.example.com/transcribe/${seconds}`, max_amount: "0.02", request_id: randomUUID() });
     assert.equal(paid.status, "submitted");
     assert.equal(paid.settlement.success, true);
+    assert.deepEqual(JSON.parse(paid.content.text), { path: `/transcribe/${seconds}` });
   }
-  assert.deepEqual(payments.map(p => p.accepted.amount), ["10000", "20000"]);
+  assert.deepEqual(payments.map(p => [p.resource.url, p.accepted.amount]), [["https://api.example.com/transcribe/10", "10000"], ["https://api.example.com/transcribe/20", "20000"]]);
   for (const p of payments) assert.equal(p.extensions["incentiv-listing"].info.pricing, "dynamic");
   assert.deepEqual(recorded.map(r => r.status), ["success", "success"]);
   const items = catalog.list({}).items;
@@ -5361,6 +5370,19 @@ test("payments of different quotes to a dynamically priced route keep its one ca
   assert.equal(items[0].resource, "https://api.example.com/transcribe/:seconds");
   assert.equal(incentiv.isDynamicallyPriced(items[0]), true);
   assert.equal(items[0].accepts[0].amount, "20000", "the listing shows the last amount paid");
+
+  // discover_x402_resources reads the catalog's own entry as priced per request; a fixed-price entry is not.
+  const fixed = { ...items[0], resource: "https://api.example.com/forecast/kyiv", extensions: { bazaar: items[0].extensions.bazaar } };
+  const found = await discoverResources(MAINNET, async () => ({ status: 200, headers: {}, body: Buffer.from(JSON.stringify({ items: [items[0], fixed] })), truncated: false }), {});
+  assert.deepEqual(found.resources.map(r => [r.listed_price, r.dynamic_price]), [["0.02 USDC", true], ["0.02 USDC", undefined]]);
+  assert.match(found.note, /dynamic_price/);
+});
+
+test("discovery marks only the signed dynamic-pricing form as priced per request", async () => {
+  const listed = listing => ({ resource: URL_, accepts: [requirements], extensions: { "incentiv-listing": listing } });
+  const items = [{ info: { pricing: "dynamic" } }, { pricing: "dynamic" }, { info: { pricing: "fixed" } }, { info: {} }, "dynamic", null].map(listed);
+  const found = await discoverResources(MAINNET, async () => ({ status: 200, headers: {}, body: Buffer.from(JSON.stringify({ items })), truncated: false }), {});
+  assert.deepEqual(found.resources.map(r => r.dynamic_price), [true, undefined, undefined, undefined, undefined, undefined]);
 });
 
 test("discovery marks listings whose URL is a route template", async () => {
