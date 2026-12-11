@@ -5318,7 +5318,9 @@ async function stockSeller(t, routes) {
     const [response] = await once(sent, "response");
     const chunks = [];
     for await (const chunk of response) chunks.push(chunk);
-    return { status: response.statusCode, headers: response.headers, body: Buffer.concat(chunks), truncated: false };
+    // The transport's headers are strings, as the wallet's own client joins repeated ones.
+    const headers = Object.fromEntries(Object.entries(response.headers).filter(([, value]) => value !== undefined).map(([name, value]) => [name, Array.isArray(value) ? value.join(", ") : value]));
+    return { status: response.statusCode, headers, body: Buffer.concat(chunks), truncated: false };
   };
   return { f, merchant, catalog, recorded, payments };
 }
@@ -5371,11 +5373,17 @@ test("payments of different quotes to a dynamically priced route keep its one ca
   assert.equal(incentiv.isDynamicallyPriced(items[0]), true);
   assert.equal(items[0].accepts[0].amount, "20000", "the listing shows the last amount paid");
 
-  // discover_x402_resources reads the catalog's own entry as priced per request; a fixed-price entry is not.
+  // discover_x402_resources reads the catalog's own entry as priced per request, from both the listing and a
+  // search; a fixed-price entry is not.
   const fixed = { ...items[0], resource: "https://api.example.com/forecast/kyiv", extensions: { bazaar: items[0].extensions.bazaar } };
-  const found = await discoverResources(MAINNET, async () => ({ status: 200, headers: {}, body: Buffer.from(JSON.stringify({ items: [items[0], fixed] })), truncated: false }), {});
-  assert.deepEqual(found.resources.map(r => [r.listed_price, r.dynamic_price]), [["0.02 USDC", true], ["0.02 USDC", undefined]]);
-  assert.match(found.note, /dynamic_price/);
+  const served = body => async () => ({ status: 200, headers: {}, body: Buffer.from(JSON.stringify(body)), truncated: false });
+  const listed = await discoverResources(MAINNET, served({ items: [items[0], fixed] }), {});
+  assert.deepEqual(listed.resources.map(r => [r.listed_price, r.dynamic_price]), [["0.02 USDC", true], ["0.02 USDC", undefined]]);
+  assert.match(listed.note, /dynamic_price/);
+  const search = catalog.search({ query: "transcribe" });
+  assert.equal(search.resources.length, 1);
+  const searched = await discoverResources(MAINNET, served(search), { query: "transcribe" });
+  assert.deepEqual(searched.resources.map(r => [r.url, r.listed_price, r.dynamic_price]), [["https://api.example.com/transcribe/:seconds", "0.02 USDC", true]]);
 });
 
 test("discovery marks only the signed dynamic-pricing form as priced per request", async () => {
