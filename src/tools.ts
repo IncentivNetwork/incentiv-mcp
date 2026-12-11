@@ -360,7 +360,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     {
       title: "Get portfolio",
       description:
-        "Get native and canonical token balances plus ERC-20 holdings discovered by the explorer, with USD prices where available. A warning indicates failed or incomplete discovery, or token balances that could not be read; those tokens are listed in `unreadable_tokens`.",
+        "Get native and canonical token balances plus ERC-20 holdings discovered by the explorer, with USD prices where available. A warning indicates failed or incomplete discovery, or token balances that could not be read or could not be read in time; those tokens are listed in `unreadable_tokens`.",
       inputSchema: {
         address: z.string().describe("Account address (0x...)"),
       },
@@ -373,8 +373,8 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         return requestSignal ? AbortSignal.any([deadline, requestSignal]) : deadline;
       };
       // One deadline bounds the whole call. Metadata stops earlier, so a stalled token still leaves time to confirm the snapshot.
-      const signal = within(45_000);
-      const client = ctx.deadlineClient(signal), metadataClient = ctx.deadlineClient(within(35_000));
+      const signal = within(45_000), reserved = within(35_000);
+      const client = ctx.deadlineClient(signal), metadataClient = ctx.deadlineClient(reserved);
       const read = <T>(pending: Promise<T>) => pending.catch(error => {
         requestSignal?.throwIfAborted();
         if (signal.aborted) throw new Error("The portfolio could not be read in time. Retry get_portfolio");
@@ -419,8 +419,10 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         batch.forEach((token, i) => balances.set(token, values[i]));
       };
       await read(readBalances([...pinned.keys()], client));
+      const native = await read(client.getBalance({ address, blockNumber }));
       // One bad contract reverts its whole batch, and anyone can send such a token. Split the batch to find it.
-      const othersSignal = within(15_000), othersClient = ctx.deadlineClient(othersSignal);
+      // The budget ends with the metadata deadline at the latest, which leaves time to confirm the snapshot.
+      const othersSignal = AbortSignal.any([within(15_000), reserved]), othersClient = ctx.deadlineClient(othersSignal);
       const readOthers = async (batch: string[]): Promise<void> => {
         try {
           await readBalances(batch, othersClient);
@@ -441,7 +443,6 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       };
       const others = tokens.filter(token => !pinned.has(token));
       for (let start = 0; start < others.length; start += batchSize) await readOthers(others.slice(start, start + batchSize));
-      const native = await read(client.getBalance({ address, blockNumber }));
 
       const positions: Record<string, unknown>[] = [];
       let totalUsd = 0;

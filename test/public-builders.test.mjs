@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { concatHex, fromRlp, keccak256, serializeTransaction, toRlp, decodeFunctionData, encodeAbiParameters, encodeEventTopics, formatUnits, getAddress, HttpRequestError, RpcRequestError, zeroAddress } from "viem";
+import { ContractFunctionRevertedError as RevertedError, InvalidInputRpcError } from "viem";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { MAINNET } from "../src/config.ts";
@@ -270,7 +271,7 @@ test("get_portfolio isolates tokens whose balance cannot be read", async t => {
   const bad = [addr(7), addr(150)], good = addr(8);
   ctx.indexer.accountAssets = async () => ({ items: Array.from({ length: 200 }, (_, i) => ({ assetId: addr(i), symbol: "T" + i, name: "T" })) });
   const read = ctx.client.readContract;
-  let reads = 0, failure = () => new Error("execution reverted");
+  let reads = 0, failure = () => new RevertedError({ abi: [], functionName: "readBalances", message: "execution reverted" });
   ctx.client.readContract = async call => {
     if (call.functionName !== "readBalances") return read(call);
     reads++;
@@ -279,7 +280,8 @@ test("get_portfolio isolates tokens whose balance cannot be read", async t => {
   };
   const client = await connect(t, ctx);
   const call = () => client.callTool({ name: "get_portfolio", arguments: { address: account } });
-  const outOfGas = () => new RpcRequestError({ body: {}, url: "https://rpc.example", error: { code: -32000, message: "out of gas" } });
+  // Over HTTP, viem reports a -32000 answer as invalid input, which also covers RPC failures.
+  const outOfGas = () => new InvalidInputRpcError(new RpcRequestError({ body: {}, url: "https://rpc.example", error: { code: -32000, message: "out of gas" } }));
   for (const next of [failure, outOfGas]) {
     failure = next;
     reads = 0;
@@ -307,6 +309,14 @@ test("get_portfolio isolates tokens whose balance cannot be read", async t => {
   const partial = data(await call());
   assert.equal(partial.unreadable_tokens.length, 200);
   assert.equal(partial.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase()).balance, "1");
+
+  // The budget also ends at the metadata deadline, so a late start still leaves time to confirm the snapshot.
+  t.mock.method(AbortSignal, "timeout", ms => timeout(ms === 35_000 ? 50 : ms));
+  const started = Date.now();
+  const late = data(await call());
+  assert.ok(Date.now() - started < 1_000, `${Date.now() - started} ms`);
+  assert.equal(late.unreadable_tokens.length, 200);
+  assert.equal(late.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase()).raw, "1000000");
 });
 
 test("get_portfolio preserves finite valuations when explorer prices overflow", async t => {
