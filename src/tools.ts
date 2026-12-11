@@ -455,13 +455,14 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         }
       };
       const others = tokens.filter(token => !pinned.has(token));
-      const readOptionalBalances = async () => {
+      const readOptionalHoldings = async () => {
         for (let start = 0; start < others.length; start += batchSize) await readOthers(others.slice(start, start + batchSize));
+        requestSignal?.throwIfAborted();
+        await readMetadata(others);
       };
-      // Optional balance reads can use the entire remaining metadata budget.
-      await Promise.all([readMetadata([...pinned.keys()]), readOptionalBalances()]);
+      // Let each set of holdings use the remaining metadata budget as soon as its balances are ready.
+      await Promise.all([readMetadata([...pinned.keys()]), readOptionalHoldings()]);
       requestSignal?.throwIfAborted();
-      await readMetadata(others);
 
       const positions: Record<string, unknown>[] = [];
       let totalUsd = 0;

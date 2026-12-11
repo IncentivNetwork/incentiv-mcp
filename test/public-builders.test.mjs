@@ -265,6 +265,36 @@ test("get_portfolio bounds stalled reads and stops them when the caller cancels"
   }
 });
 
+test("get_portfolio formats optional holdings while canonical decimals are stalled", async t => {
+  const { ctx } = context();
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => timeout(ms === 35_000 ? 20 : ms));
+  const list = ctx.indexer.accountAssets;
+  ctx.indexer.accountAssets = async () => ({
+    items: [...(await list()).items, { assetId: indivisible, symbol: "WHOLE", name: "Indivisible", price: 2 }],
+  });
+  const read = ctx.client.readContract;
+  ctx.deadlineClient = signal => ({ ...ctx.client, readContract: async call => {
+    signal.throwIfAborted();
+    if (call.functionName === "readBalances" && call.args[1].includes(indivisible)) {
+      return call.args[1].map(token => token === indivisible ? 7n : 0n);
+    }
+    if (call.functionName === "decimals" && call.address.toLowerCase() === usdc.toLowerCase()) {
+      return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    }
+    return read(call);
+  } });
+
+  const client = await connect(t, ctx);
+  const result = data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }, undefined, { timeout: 2_000 }));
+  const canonical = result.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase());
+  assert.equal(canonical.raw, "1000000");
+  assert.equal(canonical.balance, undefined);
+  const optional = result.positions.find(p => p.address === indivisible);
+  assert.equal(optional.balance, "7");
+  assert.equal(optional.value_usd, 14);
+});
+
 test("get_portfolio isolates tokens whose balance cannot be read", async t => {
   const { ctx } = context();
   const addr = i => getAddress("0x" + (1000 + i).toString(16).padStart(40, "0"));
