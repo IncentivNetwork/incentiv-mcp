@@ -186,15 +186,15 @@ export class Ctx {
       if (typeof contract !== "string" || !isAddress(contract)) throw unverifiable();
       matches.set(getAddress(contract), candidate);
     }
-    if (matches.size === 0) {
+    const addresses = new Set(matches.keys());
+    for (const token of this.tokenCache.values()) {
+      if (token.address !== NATIVE && token.symbol.toUpperCase() === symbol) addresses.add(getAddress(token.address));
+    }
+    if (addresses.size === 0) {
       throw new TokenSymbolError(
         "unknown",
         `Unknown token "${ref}". Use list_assets to see available tokens, or pass the token's 0x address.`,
       );
-    }
-    const addresses = new Set(matches.keys());
-    for (const token of this.tokenCache.values()) {
-      if (token.address !== NATIVE && token.symbol.toUpperCase() === symbol) addresses.add(getAddress(token.address));
     }
     if (addresses.size > 1) {
       const candidates = [...addresses].sort();
@@ -204,6 +204,8 @@ export class Ctx {
         candidates,
       );
     }
+    // A token known only from the cache is missing from the search, so the search cannot confirm it.
+    if (matches.size === 0) throw unverifiable();
     const [address, candidate] = matches.entries().next().value!;
     // Explorer metadata can lag a contract update. Check the selected address's symbol before using it.
     // A contract that rejects the read cannot be verified; an RPC failure is reported as itself, since retrying can succeed.

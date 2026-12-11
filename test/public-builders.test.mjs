@@ -595,6 +595,10 @@ test("a duplicate ticker is refused with its candidates, even when one has far m
     : [{ contract: later, symbol: "SOLO", type: "ERC20" }] });
   await ctx.knownTokens();
   assert.deepEqual(data(await searchClient.callTool({ name: "search", arguments: { query: "SOLO" } })).candidates, [later, copycat].sort());
+  // A cached token the targeted search misses is not reported as nonexistent.
+  ctx.indexer.listAssets = async () => ({ items: [] });
+  assert.equal(data(await searchClient.callTool({ name: "search", arguments: { query: "SOLO" } })).kind, "unverified_token");
+  await assert.rejects(ctx.resolveToken("SOLO"), /Could not verify a unique address/);
   // A matching row without a usable address could hide a duplicate.
   ctx.indexer.listAssets = async () => ({ items: [{ contract: popular, symbol: "DUP", type: "ERC20" }, { symbol: "DUP", type: "ERC20" }] });
   assert.equal(data(await searchClient.callTool({ name: "search", arguments: { query: "DUP" } })).kind, "unverified_token");
