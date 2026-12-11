@@ -16,6 +16,13 @@ function num(v: unknown): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
+function exchangeRate(value: unknown): number | undefined {
+  if (typeof value === "string" && !/^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) return undefined;
+  if (typeof value !== "string" && typeof value !== "number") return undefined;
+  const rate = num(value);
+  return rate !== undefined && rate >= 0 ? rate : undefined;
+}
+
 /** "ERC-20" to "ERC20". */
 function normType(v: unknown): string | undefined {
   return typeof v === "string" ? v.replace(/-/g, "") : undefined;
@@ -91,8 +98,15 @@ export class IndexerClient {
     let cursor: Rec | undefined;
     const filters = Object.fromEntries(Object.entries(params).filter(([, value]) => value !== undefined));
     const maxBytes = requireCompletePages || signal ? 1024 * 1024 : undefined;
+    const visited = new Set<string>();
     for (let page = 0; page < 200 && out.length < max; page++) {
-      const body = await this.get(path, { ...cursor, ...filters }, { maxBytes, signal });
+      const params = { ...cursor, ...filters };
+      if (requireCompletePages) {
+        const key = JSON.stringify(Object.keys(params).sort().map(name => [name, String(params[name] ?? "")]));
+        if (visited.has(key)) throw new Error("Explorer repeated a pagination cursor");
+        visited.add(key);
+      }
+      const body = await this.get(path, params, { maxBytes, signal });
       const batch = Array.isArray(body?.items) ? (body.items as Rec[]) : undefined;
       const next = body?.next_page_params;
       if (requireCompletePages && (!batch || (next != null && (
@@ -170,7 +184,7 @@ export class IndexerClient {
         assetId: token.address_hash,
         symbol: typeof token.symbol === "string" ? token.symbol : undefined,
         name: typeof token.name === "string" ? token.name : undefined,
-        price: num(token.exchange_rate),
+        price: exchangeRate(token.exchange_rate),
         decimals: num(token.decimals),
         balance: r.value, // display-only; caller re-reads on-chain
       }];
@@ -278,7 +292,7 @@ function mapToken(t: Rec) {
     name: t.name,
     decimals: num(t.decimals),
     type: normType(t.type),
-    price: num(t.exchange_rate),
+    price: exchangeRate(t.exchange_rate),
     totalHolders: num(t.holders_count),
     totalSupply: t.total_supply,
   };

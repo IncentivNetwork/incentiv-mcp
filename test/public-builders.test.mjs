@@ -424,6 +424,31 @@ test("get_portfolio preserves finite valuations when explorer prices overflow", 
   assert.match(overflow.valuation_warning, /subtotal exceeds/);
 });
 
+test("account discovery stops at a repeated cursor and keeps the received holdings", async t => {
+  const indexer = new IndexerClient("https://explorer.example.test/api/v2");
+  let reads = 0;
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    items: [{ token: { address_hash: reads++ ? recipient : indivisible } }],
+    next_page_params: { page: 2 },
+  }));
+  const holdings = await indexer.accountAssets(account);
+  assert.equal(reads, 2);
+  assert.equal(holdings.interrupted, true);
+  assert.deepEqual(holdings.items.map(item => item.assetId), [indivisible, recipient]);
+});
+
+test("explorer valuations accept numeric prices and reject coerced values", async t => {
+  const indexer = new IndexerClient("https://explorer.example.test/api/v2");
+  const rates = [true, [2], "0x10", "-5", "2.5e-1", 2];
+  const tokens = rates.map(exchange_rate => ({ address_hash: indivisible, exchange_rate }));
+  t.mock.method(globalThis, "fetch", async url => Response.json({
+    items: new URL(url).pathname.includes("/addresses/") ? tokens.map(token => ({ token })) : tokens,
+  }));
+  const expected = [undefined, undefined, undefined, undefined, 0.25, 2];
+  assert.deepEqual((await indexer.accountAssets(account)).items.map(item => item.price), expected);
+  assert.deepEqual((await indexer.listAssets()).items.map(item => item.price), expected);
+});
+
 function data(response) {
   assert.ok(!response.isError, JSON.stringify(response));
   return JSON.parse(response.content[0].text);
