@@ -3,7 +3,7 @@ import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { MAINNET, canonicalJson, configurationId } from "../src/config.ts";
+import { MAINNET, canonicalJson, configurationId, withoutAgentRegistry } from "../src/config.ts";
 import { WalletStore, credentialNames } from "../src/wallet/store.ts";
 import { approveCapabilities, reviewCapabilities } from "../src/wallet/capabilities.ts";
 import { digest, Journal } from "../src/wallet/journal.ts";
@@ -113,6 +113,27 @@ async function creation(t, point, file = false) {
   const interrupted = new WalletStore(MAINNET, { ...deps, checkpoint: async name => { if (name === point) throw new Error("interrupted creation"); } });
   return { ...f, store, deps, values, interrupted };
 }
+
+test("oversized registry approval leaves pending reviews and the authenticated journal intact", async t => {
+  const previous = withoutAgentRegistry(MAINNET);
+  const f = await fixture(t, { config: previous });
+  const prefix = "https://example.org/";
+  const size = await f.store.session(async ({ envelope }) => Buffer.byteLength(canonicalJson({
+    ...envelope, policy: { ...envelope.policy, restored: false, limits: { ...limits, independentRpcOrigins: [prefix] } },
+  })));
+  // Leave room for restore flags and OS credentials, but not a new registryFreeManifestId.
+  const large = { ...limits, independentRpcOrigins: [prefix + "a".repeat(MAX_WALLET_JSON_BYTES - size - 32)] };
+  await f.service.configure(large, password, true, digest([]));
+  const id = randomUUID();
+  assert.equal((await f.service.send("transfer", { ...args(id), amount: "0.00000000000002" })).status, "approval_required");
+  const store = f.store.withConfig(MAINNET);
+  const review = await reviewCapabilities(store, previous, MAINNET);
+  const journal = join(f.root, "wallet", "operations", "journal.json");
+  const before = await readFile(journal);
+  await assert.rejects(approveCapabilities(store, previous, MAINNET, password, digest(review)), { code: "validation_failed" });
+  assert.equal(before.equals(await readFile(journal)), true);
+  assert.deepEqual(await reviewCapabilities(store, previous, MAINNET), review);
+});
 
 test("the largest accepted file-key policy can be backed up and restored into OS credentials", async t => {
   const template = await fixture(t), source = await fixture(t, { existing: true });

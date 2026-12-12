@@ -36,7 +36,7 @@ export interface WalletSession {
   wrappingKey: Buffer;
   assertOwned: () => Promise<void>;
   disabled: () => Promise<boolean>;
-  savePolicy: (policy: Policy) => Promise<void>;
+  savePolicy: (policy: Policy, transition?: { journal: Journal; checkpoint: string }) => Promise<void>;
   disableDigest: () => Promise<string | undefined>;
   clearDisabled: (reviewed: string) => Promise<void>;
   checkpoint?: (point: string) => Promise<void>;
@@ -503,17 +503,27 @@ export class WalletStore {
           const session: WalletSession = {
             directory: target, envelope, wrappingKey: key, assertOwned: lock.assertOwned, checkpoint,
             disabled: async () => await exists(stops[0]) || await exists(stops[1]) || await exists(claimedStop(target)),
-            savePolicy: async (policy) => {
+            savePolicy: async (policy, transition) => {
               await lock.assertOwned();
               const owner = unlockWallet(authenticationConfig, session.envelope, key);
+              let updated: WalletEnvelope;
               try {
-                const updated = sealWallet(this.config, binding, owner, key, policy, previous ? undefined : manifestApproval(session.envelope));
-                if (updated.account !== session.envelope.account || updated.owner !== session.envelope.owner || updated.walletId !== session.envelope.walletId) throw new WalletError("wallet_recovery_required", "Wallet update would change its owner or account");
-                await replacePrivate(join(target, "wallet.json"), walletJson(updated), { beforeRetry: lock.assertOwned });
-                authenticateWallet(this.config, parseEnvelope(await readJson(join(target, "wallet.json"))), key);
-                session.envelope = updated;
-                authenticationConfig = this.config;
+                updated = sealWallet(this.config, binding, owner, key, policy, previous ? undefined : manifestApproval(session.envelope));
               } finally { owner.fill(0); }
+              if (updated.account !== session.envelope.account || updated.owner !== session.envelope.owner || updated.walletId !== session.envelope.walletId) throw new WalletError("wallet_recovery_required", "Wallet update would change its owner or account");
+              const json = walletJson(updated);
+              if (transition) {
+                // Check the exact target before committing lineage or cancelling any pending reviews.
+                // An existing legacy implementation must still be upgradable to edit its limits.
+                if (!session.envelope.policy.configured || transitionScope === "capability") assertPortablePolicy(updated);
+                await transition.journal.save();
+                await checkpoint(transition.checkpoint);
+                await lock.assertOwned();
+              }
+              await replacePrivate(join(target, "wallet.json"), json, { beforeRetry: lock.assertOwned });
+              authenticateWallet(this.config, parseEnvelope(await readJson(join(target, "wallet.json"))), key);
+              session.envelope = updated;
+              authenticationConfig = this.config;
             },
             disableDigest: () => readStopEvidence(session, () => observeStops(session)),
             clearDisabled: async reviewed => {
