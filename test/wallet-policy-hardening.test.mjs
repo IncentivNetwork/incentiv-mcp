@@ -302,24 +302,35 @@ test("review tolerates a repeated disable replacing an open marker before stat",
   const f = await fixture(t);
   await f.store.disable();
   const target = join(f.root, "wallet", "disabled");
-  const { open } = fs;
-  let replaced = false;
+  const { open, rename } = fs;
+  const attempted = Promise.withResolvers();
+  let publishing;
+  const move = t.mock.method(fs, "rename", async (from, to) => {
+    try { return await rename(from, to); }
+    finally { if (to === target) attempted.resolve(); }
+  });
   const mock = t.mock.method(fs, "open", async (path, ...options) => {
     const handle = await open(path, ...options);
-    if (path === target && !replaced) {
-      replaced = true;
-      await f.store.disable();
+    if (path === target && !publishing) {
+      // POSIX replaces the open file. Windows may need the reader to close
+      // before its retry can succeed, so wait only for the first rename attempt.
+      publishing = f.store.disable();
+      publishing.catch(attempted.reject);
+      try { await attempted.promise; }
+      catch (error) { await handle.close(); throw error; }
     }
     return handle;
   });
   syncBuiltinESMExports();
   try {
     const review = await f.service.review();
-    assert.equal(replaced, true);
+    assert.ok(publishing);
     assert.equal(review.wallet.policy.enabled, false);
   } finally {
     mock.mock.restore();
+    move.mock.restore();
     syncBuiltinESMExports();
+    await publishing;
   }
   await removeStops(f.root);
   assert.equal((await f.service.review()).wallet.policy.enabled, false);
@@ -393,4 +404,47 @@ test("repeat observations preserve a fresh review and a lost receipt only forces
   await f.service.get();
   await activate(fresh);
   assert.equal((await f.service.review()).wallet.policy.enabled, true);
+});
+
+for (const damaged of ["disabled", "disabled.pending", "disabled.observed"]) {
+  test(`a failed read of ${damaged} still invalidates the previous review`, async t => {
+    const f = await fixture(t);
+    if (damaged === "disabled.observed") {
+      await f.store.disable();
+      await f.service.review();
+      await removeStops(f.root);
+    }
+    const stale = await f.service.review();
+    await f.store.disable();
+    const path = join(f.root, "wallet", damaged);
+    await fs.writeFile(path, Buffer.alloc(65_537), { mode: 0o600 });
+    await assert.rejects(f.service.review(), { code: "wallet_recovery_required" });
+    await removeStops(f.root);
+    const { service } = await fixture(t, { existing: true, root: f.root });
+    await assert.rejects(service.configure(limits, password, false, digest(stale.records), true, [], stale.activationDigest),
+      { code: "approval_required" });
+    assert.equal((await service.review()).wallet.policy.enabled, false);
+  });
+}
+
+test("a blocked first marker cannot leave an earlier activation valid", async t => {
+  const f = await fixture(t);
+  await f.store.disable();
+  const stale = await f.service.review();
+  const target = join(f.root, "wallet", "disabled");
+  const { rename } = fs;
+  const mock = t.mock.method(fs, "rename", async (from, to) => {
+    if (to === target) throw Object.assign(new Error("destination unavailable"), { code: "EBUSY" });
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(f.store.disable(), { code: "EBUSY" });
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  await assert.rejects(f.service.configure(limits, password, false, digest(stale.records), true, [], stale.activationDigest),
+    { code: "approval_required" });
+  assert.equal((await f.service.review()).wallet.policy.enabled, false);
 });

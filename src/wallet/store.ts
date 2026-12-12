@@ -100,14 +100,27 @@ async function readStops(paths: string[]) {
   return { ids, identity: ids.some(id => id !== null) ? digest(ids) : undefined };
 }
 
+// If a marker or receipt cannot be read, invalidate outstanding reviews before
+// reporting the error. Never treat damaged evidence as permission to continue.
+async function readStopEvidence<T>(s: WalletSession, read: () => Promise<T>): Promise<T> {
+  try { return await read(); }
+  catch (error) {
+    await s.savePolicy({ ...s.envelope.policy, enabled: false });
+    throw error;
+  }
+}
+
 // A disabled flag alone cannot distinguish two stops. Remember which exact
 // marker set this disabled envelope has already recorded. Losing the receipt
 // only forces another reseal. It never authorizes activation or marker removal.
 export async function recordStop(s: WalletSession, marker: string) {
   const receipt = join(s.directory, "disabled.observed");
   const policy = s.envelope.policy;
-  if (!policy.enabled && await exists(receipt) &&
-      (await readPrivate(receipt)).toString() === activationDigest(s.envelope, marker)) return;
+  if (!policy.enabled) {
+    const recorded = await readStopEvidence(s, async () =>
+      await exists(receipt) && (await readPrivate(receipt)).toString() === activationDigest(s.envelope, marker));
+    if (recorded) return;
+  }
   await s.savePolicy({ ...policy, enabled: false });
   await rememberStop(s, marker);
 }
@@ -202,7 +215,14 @@ export class WalletStore {
     // A journal commit or lock release can remove unrelated entries during a tree walk.
     await verifyPaths([this.deps.root, directory]);
     const id = randomUUID();
-    for (const path of stopPaths(directory)) await publishStop(path, id);
+    // An open destination can block replacement on Windows. Give the other
+    // path its own chance to invalidate a prior review, but report partial failure.
+    let failure: unknown;
+    for (const path of stopPaths(directory)) {
+      try { await publishStop(path, id); }
+      catch (error) { failure ??= error; }
+    }
+    if (failure) throw failure;
   }
 
   async restore(snapshot: RestoreSnapshot) {
@@ -402,7 +422,7 @@ export class WalletStore {
                 authenticationConfig = this.config;
               } finally { owner.fill(0); }
             },
-            disableDigest: async () => (await readStops(stops)).identity,
+            disableDigest: () => readStopEvidence(session, async () => (await readStops(stops)).identity),
             clearDisabled: async reviewed => {
               if (session.envelope.policy.enabled) throw new WalletError("wallet_locked", "Disable the policy before clearing its marker");
               await clearStops(target, stops, reviewed, lock.assertOwned);

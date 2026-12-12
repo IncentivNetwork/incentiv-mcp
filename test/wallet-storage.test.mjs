@@ -418,6 +418,9 @@ test("emergency disable still rejects unsafe directories and linked marker desti
     await link(external, marker);
     await assert.rejects(f.store().disable(), { code: "wallet_path_unsafe" });
     assert.equal(await readFile(external, "utf8"), "unchanged");
+    const other = join(directory, name === "disabled" ? "disabled.pending" : "disabled");
+    assert.equal(await exists(other), true);
+    await unlink(other);
     await unlink(marker);
   }
   if (process.platform !== "win32") {

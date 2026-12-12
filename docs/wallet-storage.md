@@ -172,6 +172,8 @@ records before allocating a nonce. Emergency disable writes two private files
 without waiting for this lock. Either file blocks signing and relay. This also
 supports older wallets and restored copies that have only `disabled`. The
 command checks the destination paths without walking the changing journal.
+It attempts both writes even if one fails. A partial failure still reports
+an error. Keep any stop file that was written and retry the command.
 
 The CLI then tries to save the disable in the authenticated policy. **Keep
 both files.** If the CLI cannot open a verified session, losing both files
@@ -185,7 +187,9 @@ activation reviews even if both stop files later disappear. After that write,
 checks of the same stop can preserve a fresh review. The receipt may remain
 after reactivation. It cannot enable or disable signing on its own. If it is
 missing while a stop is present, the next check records the stop again and
-the user may need to repeat the review.
+the user may need to repeat the review. If a verified session cannot read a
+stop file or its receipt, it tries to save a disabled policy and invalidate
+prior reviews before reporting the read error.
 
 To re-enable, review the wallet again and supply the administration passphrase.
 The review identifies the encrypted policy version and the exact set of stop
