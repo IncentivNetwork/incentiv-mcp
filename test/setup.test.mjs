@@ -339,7 +339,8 @@ test("an expired policy directs setup and wallet status to renewal and cannot be
   assert.match(keep.questions[0], /\[2\]/);
   assert.match(keep.output.join(" "), /has expired/);
   assert.equal(keep.secrets.length, 0);
-  await assert.rejects(f.service.configure(expired, password, false, digest([])), { code: "policy_expired", message: /new policy's expiresAt.*milliseconds/ });
+  // configure also saves the policy field of a wallet test-transfer request, so the remedy names both JSON sources.
+  await assert.rejects(f.service.configure(expired, password, false, digest([])), { code: "policy_expired", message: /new policy's expiresAt.*wallet policy configure or wallet test-transfer.*milliseconds/ });
   // A deadline written in seconds instead of milliseconds is in 1970, and the refusal says so.
   await assert.rejects(f.service.configure({ ...limits, expiresAt: Math.floor(Date.now() / 1000) + 3600 }, password, false, digest([])),
     { code: "policy_expired", message: /new policy's expiresAt.*milliseconds/ });
@@ -364,6 +365,13 @@ test("kept permissions that expire before ENABLE point setup at rebuilding them,
   await assert.rejects(setupWallet(f.service, f.root, kept.io), { code: "policy_expired", message: /not saved.*setup, rebuild permissions/ });
   assert.equal((await f.service.review()).wallet.policy.limits.expiresAt, expiresAt);
   assert.equal(f.submissions.length, 0);
+  // The backup survives, and rerunning setup with its defaults rebuilds permissions without the deadline.
+  await readFile(join(f.parent, "kept-expiring.json"));
+  assert.equal((await f.service.get()).reason, "policy_expired");
+  const renew = interaction(["", "", ...freshAnswers()], join(f.parent, "kept-renew.json"));
+  assert.equal((await setupWallet(f.service, f.root, renew.io)).activated, true);
+  assert.equal((await f.service.review()).wallet.policy.limits.expiresAt, undefined);
+  assert.equal((await f.service.get()).reason, "operation_required_for_gas_estimate");
 });
 
 test("activation reports expiry during the final policy write instead of reporting success", async t => {

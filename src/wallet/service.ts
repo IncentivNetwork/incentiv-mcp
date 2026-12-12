@@ -2799,10 +2799,10 @@ function assertSpendPolicyLive(limits: Limits, record?: OperationRecord, now = D
 
 /**
  * A policy being saved as enabled must not already be past its deadline. The wording points at the new limits,
- * not the stored policy, and covers setup too: permissions kept there can expire before ENABLE, and setup cannot edit expiresAt.
+ * not the stored policy. It names both JSON entry points (wallet policy configure and the test-transfer request) and covers setup too: permissions kept there can expire before ENABLE, and setup cannot edit expiresAt.
  */
 function assertNewDeadlineLive(limits: Limits) {
-  if (spendPolicyExpired(limits)) throw new SpendPolicyExpiredError("policy_expired", "The new policy's expiresAt has already passed, so it was not saved. With wallet policy configure, set expiresAt to a future Unix timestamp in milliseconds or remove it. With setup, rebuild permissions without a deadline.");
+  if (spendPolicyExpired(limits)) throw new SpendPolicyExpiredError("policy_expired", "The new policy's expiresAt has already passed, so it was not saved. In the policy JSON for wallet policy configure or wallet test-transfer, set expiresAt to a future Unix timestamp in milliseconds or remove it. With setup, rebuild permissions without a deadline.");
 }
 
 /** Policy expiry is checked again at the last moment before a payment is signed or first leaves this computer. */
