@@ -699,3 +699,26 @@ test("failure to restore an unreadable claim cannot overwrite a newer stop", asy
   assert.equal(await fs.readFile(target, "utf8"), newer);
   assert.equal(await fs.readFile(join(f.root, "wallet", "disabled.pending"), "utf8"), newer);
 });
+
+for (const written of [0, 1]) {
+  test(`CLI still attempts the policy disable after publishing ${written} of two stop files`, async t => {
+    const { runWalletCli } = await import("../src/wallet/cli.ts");
+    const { WalletStore } = await import("../src/wallet/store.ts");
+    const f = await fixture(t);
+    const stale = await f.service.review();
+    const session = f.store.session.bind(f.store);
+    const failure = Object.assign(new Error("stop file busy"), { code: "EBUSY" });
+    // Route both CLI storage calls to the fixture. No user profile or RPC is accessed.
+    t.mock.method(WalletStore.prototype, "session", session);
+    t.mock.method(WalletStore.prototype, "disable", async () => {
+      if (written) await writeNew(join(f.root, "wallet", "disabled"), randomUUID());
+      throw failure;
+    });
+    const output = t.mock.method(console, "error", () => {});
+    await assert.rejects(runWalletCli(["disable"], "disable-test"), failure);
+    if (written) await rm(join(f.root, "wallet", "disabled"));
+    assert.equal(await session(async s => s.envelope.policy.enabled), false);
+    await assert.rejects(activate(f.service, stale), { code: "approval_required" });
+    assert.match(output.mock.calls.flatMap(call => call.arguments).join(" "), /recorded in the wallet policy/i);
+  });
+}

@@ -173,15 +173,16 @@ records before allocating a nonce. Emergency disable writes two private files
 without waiting for this lock. Either file blocks signing and relay. This also
 supports older wallets and restored copies that have only `disabled`. The
 command checks the destination paths without walking the changing journal.
-It attempts both writes even if one fails. A partial failure still reports
-an error. Keep any stop file that was written and retry the command.
+It attempts both writes even if one fails. If the network configuration loads,
+the CLI also tries to record the stop in the wallet policy even when both
+writes fail. Any marker failure still reports an error because an in-flight
+request may have missed the stop. Keep any stop files and retry the command.
 
 Keep encrypted backups outside the wallet directory. The backup command
 reserves `disabled`, `disabled.pending`, `disabled.observed` and `disabled.claimed`
 there because stop handling can replace or remove those files.
 
-The CLI then tries to save the disable in the authenticated policy. **Keep
-both files.** If the CLI cannot open a verified session, losing both files
+**Keep both stop files.** If the CLI cannot open a verified session, losing both files
 before the policy is saved can undo the stop. The same applies if a later
 session sees the stop but cannot write the policy. A later status check, policy
 review, activation check, x402 check or signing attempt that sees a new stop

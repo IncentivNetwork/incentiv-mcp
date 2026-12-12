@@ -168,12 +168,23 @@ async function disableWallet(profile: string): Promise<void> {
   let config: Config | undefined;
   try { config = loadConfig(); } catch { /* reported below, without echoing configuration contents */ }
   const store = localWalletStore(config ?? MAINNET, profile);
-  await store.disable();
-  console.error("Wallet disabled. Already-submitted signatures cannot be revoked.");
+  // A busy marker destination need not prevent a verified policy write.
+  // Still report a failed publication: an in-flight signer may have missed it.
+  let publicationFailure: { error: unknown } | undefined;
+  try { await store.disable(); }
+  catch (error) { publicationFailure = { error }; }
+  if (!publicationFailure) console.error("Wallet disabled. Already-submitted signatures cannot be revoked.");
+  if (!config && publicationFailure) throw publicationFailure.error;
   if (!config) { console.error("The network configuration did not load, so the disable is not yet recorded in the wallet policy. Keep both stop files. Fix the configuration and run this command again."); return; }
   let latched: boolean | undefined, code: string | undefined;
   try { latched = await new WalletService(new Ctx(config), store).latchDisable(); }
   catch (error) { code = error instanceof WalletError || error instanceof NetworkError ? error.code : undefined; }
+  if (publicationFailure) {
+    console.error(latched !== undefined
+      ? "Disable recorded in the wallet policy, but writing the stop files failed. An in-flight request may have missed the stop. Keep any stop files and retry wallet disable."
+      : "Could not confirm the disable. Keep any stop files and retry wallet disable immediately.");
+    throw publicationFailure.error;
+  }
   console.error(latched ? "Recorded in the wallet policy: re-enabling requires the administration passphrase."
     : latched === false ? "No wallet policy is configured, so nothing can be signed until setup."
     : code === "wallet_recovery_required" ? "The wallet needs recovery, so the disable could not be recorded in its policy. Keep both stop files during recovery."
