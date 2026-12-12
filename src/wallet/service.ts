@@ -1966,6 +1966,11 @@ export class WalletService {
       await s.savePolicy({ schemaVersion: 1, configured: true, enabled, limits, administration: old.configured ? old.administration : await newAdministration(passphrase), ...(enabled ? { restored: false } : old.configured && old.restored !== undefined ? { restored: old.restored } : {}) });
       if (enabled) await s.clearDisabled();
     });
+    // Journal and policy writes, credential setup and lock release can outlast a short deadline.
+    // The save is durable at this point, so tell the administrator what actually happened.
+    if (enabled && spendPolicyExpired(limits)) {
+      throw new WalletError("policy_expired", "The policy was saved but has already expired. Renew it with wallet policy configure or rebuild permissions with setup.");
+    }
   }
   async approve(id: string, passphrase: Buffer, reviewedDigest: Hex, liveTest = false) {
     await this.store.session(async s => {

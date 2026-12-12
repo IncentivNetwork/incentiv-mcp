@@ -346,6 +346,26 @@ test("an expired policy directs setup and wallet status to renewal and cannot be
   assert.equal((await f.service.get()).reason, "operation_required_for_gas_estimate");
 });
 
+test("activation reports expiry during the final policy write instead of reporting success", async t => {
+  const f = await fixture(t);
+  let now = Date.now();
+  const expiresAt = now + 60_000;
+  t.mock.method(Date, "now", () => now);
+  const session = f.store.session.bind(f.store);
+  f.store.session = work => session(s => {
+    const save = s.savePolicy;
+    s.savePolicy = async policy => {
+      await save(policy);
+      now = expiresAt;
+    };
+    return work(s);
+  });
+  await assert.rejects(f.service.configure({ ...limits, expiresAt }, password, false, digest([])),
+    { code: "policy_expired", message: /saved.*expired/i });
+  assert.equal((await f.service.get()).reason, "policy_expired");
+  assert.equal(f.submissions.length, 0);
+});
+
 test("fresh setup verifies a backup before activation, does not send, and repeat setup preserves the account", async t => {
   const f = await fixture(t, { existing: true }), out = join(f.parent, "setup-backup.json");
   const interaction1 = interaction(freshAnswers(), out);
