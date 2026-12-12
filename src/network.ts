@@ -91,14 +91,29 @@ async function rpcRequest(url: string, method: string, params: unknown[], signal
   }
 }
 
-async function verifyPins(url: string, pins: ContractPin[], block: Hex, request: RpcRequest): Promise<void> {
+class ContractMismatch extends Error {}
+
+async function verifyPins(url: string, pins: ContractPin[], block: Hex, request: RpcRequest, signal?: AbortSignal): Promise<void> {
   const unique = new Map(pins.map((p) => [p.address.toLowerCase(), p]));
-  await Promise.all([...unique.values()].map(async (pin) => {
+  const checks = [...unique.values()].map(async (pin) => {
     const code = await request(url, "eth_getCode", [pin.address, block]);
     if (typeof code !== "string" || !/^0x(?:[0-9a-fA-F]{2})+$/.test(code) || keccak256(code as Hex) !== pin.codeHash) {
-      throw new Error(`Contract code mismatch at ${pin.address}`);
+      throw new ContractMismatch(`Contract code mismatch at ${pin.address}`);
     }
-  }));
+  });
+  await verifyChecks(checks, signal, error => error instanceof ContractMismatch);
+}
+
+// Only optional quotes have a shared deadline. Within it, prefer a verified mismatch over
+// a sibling outage, both among pins on one RPC and among RPCs on the selected networks.
+async function verifyChecks(checks: Promise<void>[], signal: AbortSignal | undefined, mismatch: (error: unknown) => boolean) {
+  if (!signal) {
+    await Promise.all(checks);
+    return;
+  }
+  const failures = (await Promise.allSettled(checks)).filter(result => result.status === "rejected");
+  const failure = failures.find(result => mismatch(result.reason)) ?? failures[0];
+  if (failure) throw failure.reason;
 }
 
 export type NetworkScope = "local" | "all" | "capability" | { remoteChain: string; includeLocal: boolean };
@@ -118,7 +133,7 @@ export async function verifyNetwork(cfg: Config, request?: RpcRequest, scope: Ne
       }
       const block = await read(url, "eth_blockNumber", []);
       if (typeof block !== "string" || !/^0x[0-9a-f]+$/i.test(block)) throw new Error("Invalid block height");
-      await verifyPins(url, pins, block as Hex, read);
+      await verifyPins(url, pins, block as Hex, read, signal);
       if (local) {
         const call = (to: Address, data: Hex) => read(url, "eth_call", [{ to, data }, block]);
         if (checkRegistry) {
@@ -159,14 +174,7 @@ export async function verifyNetwork(cfg: Config, request?: RpcRequest, scope: Ne
     ...remoteNames.flatMap(name => cfg.endpoints.remoteChains[name].rpcUrls.map((url, index) =>
       verifyChain(url, cfg.manifest.bridge.remoteChains[name].chainId, remoteContractPins(cfg, name), false, `${name} RPC ${index + 1}`))),
   ];
-  if (!signal) {
-    await Promise.all(checks);
-    return;
-  }
-  // The optional quote has an overall deadline. Prefer a verified mismatch to a sibling RPC's outage.
-  const failures = (await Promise.allSettled(checks)).filter(result => result.status === "rejected");
-  const failure = failures.find(result => result.reason instanceof NetworkError && result.reason.pinMismatch) ?? failures[0];
-  if (failure) throw failure.reason;
+  await verifyChecks(checks, signal, error => error instanceof NetworkError && error.pinMismatch);
 }
 
 export function networkStatusFields(cfg: Config) {

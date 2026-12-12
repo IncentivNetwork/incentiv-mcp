@@ -370,6 +370,27 @@ test("live bridge quotes and delivery checks keep network scopes independent", a
   assert.deepEqual(calls, []);
 });
 
+test("bridge quotes report a code mismatch even when another pin on the same RPC fails first", async () => {
+  const cfg = fixture(), good = mockedRpc(cfg);
+  cfg.endpoints.rpcUrls = cfg.endpoints.rpcUrls.slice(0, 1);
+  let reads = 0;
+  const request = async (url, method, params) => {
+    if (method === "eth_getCode") {
+      if (++reads === 1) throw new Error("unavailable");
+      if (reads === 2) {
+        await new Promise(resolve => setImmediate(resolve));
+        return "0x";
+      }
+    }
+    return good(url, method, params);
+  };
+  await assert.rejects(verifyNetwork(cfg, request, "local", AbortSignal.timeout(1000)), error => {
+    assert.equal(error.pinMismatch, true);
+    assert.match(error.message, /Contract code mismatch/);
+    return true;
+  });
+});
+
 test("deadline-bound verification reports a pinned mismatch over a sibling RPC failure and retries rate limits", async t => {
   const cfg = fixture(), good = mockedRpc(cfg), [first] = cfg.endpoints.rpcUrls;
   let scenario = "sibling", limited = 0;
