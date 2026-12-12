@@ -352,7 +352,8 @@ test("x402 checks for disable and expiry after the final wallet ownership read",
     if (stop === "disable") await assert.rejects(f.service.payX402(request), { code: "wallet_locked" });
     else if (stop === "policy") await assert.rejects(f.service.payX402(request), { code: "policy_denied", message: /policy expired/ });
     else assert.equal((await f.service.payX402(request)).status, "expired");
-    assert.equal(ownershipChecks, 2);
+    // Recording a stop checks ownership again before writing its receipt.
+    assert.equal(ownershipChecks, stop === "disable" ? 3 : 2);
     assert.equal(writes, 0);
     const [record] = await f.records();
     assert.equal(record.attempts, 0);
@@ -2587,7 +2588,7 @@ test("a quote starts before releasing the authorized wallet session and does not
   const session = {
     envelope: { policy: { configured: true, enabled: true, limits: { ...limits, x402: x402Policy } } },
     assertOwned: async () => {},
-    disabled: async () => false,
+    disableDigest: async () => undefined,
   };
   const store = { session: async work => {
     events.push("session opened");
