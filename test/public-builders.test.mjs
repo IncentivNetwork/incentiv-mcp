@@ -163,12 +163,13 @@ test("get_portfolio keeps completed pages when explorer discovery is interrupted
   assert.equal(observedAbort, true);
 });
 
-test("get_portfolio reads decimals at the snapshot even when other units are cached", async t => {
+test("get_portfolio keeps snapshot decimals separate from the latest units", async t => {
   const { ctx } = context();
   assert.equal((await ctx.resolveToken(usdc)).decimals, 6);
   const read = ctx.client.readContract;
   ctx.client.readContract = async call => {
     if (call.functionName !== "decimals") return read(call);
+    if (call.blockNumber === undefined) return 6;
     assert.equal(call.blockNumber, 42n);
     return 3;
   };
@@ -1221,7 +1222,7 @@ test("explorer token sampling reports a cut page or a following page as truncate
   }
 });
 
-test("temporary token metadata failures are retried without changing cached units", async t => {
+test("temporary metadata failures are retried and token units are refreshed", async t => {
   const ctx = new Ctx(MAINNET);
   let down = true, decimalsReads = 0;
   t.mock.method(ctx.indexer, "listAssets", async () => ({ items: [] }));
@@ -1237,7 +1238,7 @@ test("temporary token metadata failures are retried without changing cached unit
   const second = await ctx.resolveToken(usdc);
   assert.equal(second.symbol, "USDC");
   assert.equal(second.name, "USD Coin");
-  assert.equal(decimalsReads, 1);
+  assert.equal(decimalsReads, 2);
 });
 
 test("resolved token units come from chain and survive explorer refreshes, including zero decimals", async t => {
@@ -1250,7 +1251,7 @@ test("resolved token units come from chain and survive explorer refreshes, inclu
   now += 300001;
   assert.equal((await ctx.resolveToken("USDC")).decimals, 6);
   assert.equal((await ctx.resolveToken("WHOLE")).decimals, 0);
-  assert.equal(reads.filter(r => r.functionName === "decimals").length, 2);
+  assert.equal(reads.filter(r => r.functionName === "decimals").length, 6);
   assert.equal((await ctx.resolveToken("CENT")).decimals, 18);
 });
 
@@ -1263,6 +1264,42 @@ test("explorer metadata cannot bypass failed or invalid on-chain decimal reads",
   const { ctx } = context();
   ctx.client.readContract = async () => { throw new Error("RPC unavailable"); };
   await assert.rejects(ctx.resolveToken(usdc), /RPC unavailable/);
+});
+
+test("unsigned transfers and swaps refresh units and enforce slippage down to one base unit", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    result: { callGasLimit: "0x100", verificationGasLimit: "0x100", preVerificationGas: "0x100" },
+  }));
+  assert.equal((await ctx.resolveToken(usdc)).decimals, 6);
+  let quote = 1n;
+  const read = ctx.client.readContract;
+  ctx.client.readContract = async call => {
+    if (call.functionName === "decimals") return 3;
+    if (call.functionName === "quoteExactInputSingle") return [quote, 0n, 0, 100000n];
+    return read(call);
+  };
+  const batch = async (name, args) => {
+    const result = data(await client.callTool({ name, arguments: { account, ...args } }));
+    return decodeFunctionData({ abi: accountAbi, data: result.user_operation.callData }).args[2];
+  };
+  const transfer = await batch("build_transfer", { to: recipient, token: "USDC", amount: "1" });
+  assert.equal(decodeFunctionData({ abi: erc20Abi, data: transfer[0] }).args[1], 1000n);
+  for (const [out, expected] of [[1n, 1n], [10n, 10n], [100n, 99n], [101n, 100n]]) {
+    quote = out;
+    const swap = await batch("build_swap", { token_in: "USDC", token_out: "CENT", amount_in: "1", slippage_bps: 100 });
+    const trade = decodeFunctionData({ abi: swapRouterAbi, data: swap[1] }).args[0];
+    assert.equal(trade.amountIn, 1000n);
+    assert.equal(trade.amountOutMinimum, expected);
+    assert.equal(decodeFunctionData({ abi: swapRouterAbi, data: swap[2] }).args[0], expected);
+  }
+});
+
+test("build_transaction selects the nonce after pending transactions", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  ctx.client.getTransactionCount = async ({ blockTag }) => blockTag === "pending" ? 8 : 7;
+  const tx = data(await client.callTool({ name: "build_transaction", arguments: { from: account, to: recipient } }));
+  assert.equal(tx.unsigned_transaction.nonce, "0x8");
 });
 
 test("public transfers, swaps and portfolio use authoritative units instead of explorer decimals", async t => {

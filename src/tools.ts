@@ -195,7 +195,9 @@ async function buildSwapPlan(ctx: Ctx, args: SwapArgs, routeSymbol: (token: Toke
   if (amountOut === 0n) {
     return { error: `No liquidity for ${route.description} at the ${feeTier / 10_000}% fee tier. The quote is zero, so this swap cannot execute. Try another route, fee tier, or amount.` };
   }
-  const minOut = route.kind === "wrap" || route.kind === "unwrap" ? amountOut : (amountOut * (10_000n - slippageBps)) / 10_000n;
+  // Round the required output up to a whole base unit so slippage never exceeds the requested cap.
+  const minOut = route.kind === "wrap" || route.kind === "unwrap" ? amountOut
+    : (amountOut * (10_000n - slippageBps) + 9_999n) / 10_000n;
   const gasToken = args.gas_token ? await ctx.resolveToken(args.gas_token) : undefined;
   const calls = buildSwapCalls(ctx, tokenIn, tokenOut, route, amountIn, minOut, account, true);
   return { account, tokenIn, tokenOut, amountIn, amountOut, minOut, route, slippageBps, gasToken, calls };
