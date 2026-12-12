@@ -26,6 +26,10 @@ function sessionFailure(error: unknown, message: string): never {
   throw new WalletError("wallet_recovery_required", message, { cause: error });
 }
 
+// Each policy save reseals the authenticated envelope with a fresh nonce.
+export const activationDigest = (envelope: WalletEnvelope, marker?: string) =>
+  digest({ nonce: envelope.cipher.nonce, marker: marker ?? null });
+
 export interface WalletSession {
   directory: string;
   envelope: WalletEnvelope;
@@ -76,9 +80,15 @@ export class WalletStore {
     }
   }
 
-  async initialize(limits: Limits, passphrase: Buffer) {
+  async initialize(limits: Limits, passphrase: Buffer, onCreated?: (activation: ReturnType<typeof activationDigest>) => void) {
     const policy: Policy = { schemaVersion: 1, configured: true, enabled: false, limits: limitsSchema.parse(limits), administration: await newAdministration(passphrase) };
-    try { return await this.run(undefined, undefined, undefined, policy); } catch (error) {
+    try {
+      return await this.run(async s => {
+        // Setup has never reviewed a marker on a newly created wallet.
+        onCreated?.(activationDigest(s.envelope));
+        return publicWallet(s.envelope);
+      }, undefined, undefined, policy);
+    } catch (error) {
       sessionFailure(error, "Initialization failed; creation evidence was preserved");
     }
   }

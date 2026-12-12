@@ -13,7 +13,7 @@ import { BundlerEstimateRejectedError, BundlerUnavailableError, userOpToJson } f
 import { publicWallet, unlockWallet, WalletError } from "./keystore.js";
 import { RpcDisagreementError, WalletLockBusyError } from "./errors.js";
 import { rpcOutage } from "./outage.js";
-import { localWalletStore, type WalletSession, type WalletStore } from "./store.js";
+import { activationDigest, localWalletStore, type WalletSession, type WalletStore } from "./store.js";
 import { archivedSchema, Journal, digest, holdsMainNonce, intentSchema, ownsNonce, pendingReservation, signedReplacements, terminal, unsignedReviewLapsed, type ArchivedMainOperation, type Intent, type OperationRecord } from "./journal.js";
 import { addSpend, assessPolicy, authorize, limitsSchema, newAdministration, policyViolations, registryParentAllowed, x402QuoteViolations, x402Violations, type Limits, type PolicyAssessment, type Spend } from "./policy.js";
 import { MIN_SWAP_REMAINING_SECONDS, REORG_MARGIN_BLOCKS, SWAP_DEADLINE_SECONDS, WalletChain, isTransportFailure, type ChainState } from "./chain.js";
@@ -79,10 +79,6 @@ async function flightActive(flight: X402Flight): Promise<boolean> {
 }
 const dispatch = (dispatch: X402Dispatch) => ({ dispatch });
 
-// The authenticated policy can remain disabled after the marker has been removed.
-// A review from before that disable must never authorize a later activation.
-const activationDigest = (enabled: boolean, marker?: string) => digest({ enabled, marker: marker ?? null });
-
 export class WalletService {
   constructor(readonly ctx: Ctx, readonly store: WalletStore = localWalletStore(ctx.config), readonly chain: WalletChain = new WalletChain(ctx), private readonly signingEnabled = WALLET_CANDIDATE_SIGNING_ENABLED, readonly http: HttpTransport = httpsTransport) {}
   /** Loads `@incentiv/x402` on first payment; tests replace it. */
@@ -102,7 +98,8 @@ export class WalletService {
     return this.store.session(async s => {
       const policy = s.envelope.policy;
       if (!policy.configured) return false;
-      if (policy.enabled) await s.savePolicy({ ...policy, enabled: false });
+      // A repeated disable must invalidate older reviews even if its marker disappears.
+      await s.savePolicy({ ...policy, enabled: false });
       return true;
     });
   }
@@ -1942,12 +1939,12 @@ export class WalletService {
         assertApprovalReview(record, digest(s.envelope.policy));
         if (!record.operation || !record.userOpHash) throw new WalletError("approval_required", "Review the current locally validated operation first");
       }
-      return { wallet: publicWallet(s.envelope), records, activationDigest: activationDigest(s.envelope.policy.enabled, await s.disableDigest()) };
+      return { wallet: publicWallet(s.envelope), records, activationDigest: activationDigest(s.envelope, await s.disableDigest()) };
     });
   }
   async configure(limits: Limits, passphrase: Buffer, acknowledgedRestored: boolean, reviewedDigest: Hex, enabled = true, reviewedConsentParents: readonly string[] = [], reviewedActivation?: string) {
     limitsSchema.parse(limits);
-    await this.store.session(async s => {
+    return this.store.session(async s => {
       const old = s.envelope.policy;
       if (old.configured) await authorize(old, passphrase);
       const journal = await Journal.open(s, !old.configured); await this.reconcile(journal);
@@ -1957,10 +1954,10 @@ export class WalletService {
       }
       if (enabled && old.configured && old.restored && !acknowledgedRestored) throw new WalletError("policy_denied", "Confirm the source wallet is disabled or destroyed before re-enabling this restored wallet");
       const checkDisable = async () => {
-        if (!enabled) return;
+        if (!enabled && reviewedActivation === undefined) return;
         const marker = await s.disableDigest();
-        // Internal callers without a review can never clear a marker.
-        if (reviewedActivation === undefined ? marker !== undefined : activationDigest(old.enabled, marker) !== reviewedActivation) {
+        // Unreviewed edits may only update an already active policy.
+        if (reviewedActivation === undefined ? !old.enabled || marker !== undefined : activationDigest(s.envelope, marker) !== reviewedActivation) {
           throw new WalletError("approval_required", "Wallet disable status changed. Review permissions before re-enabling");
         }
         return marker;
@@ -1975,6 +1972,8 @@ export class WalletService {
         await s.clearDisabled(reviewedDisable);
       }
       await s.savePolicy({ schemaVersion: 1, configured: true, enabled, limits, administration: old.configured ? old.administration : await newAdministration(passphrase), ...(enabled ? { restored: false } : old.configured && old.restored !== undefined ? { restored: old.restored } : {}) });
+      // Carry the original marker through setup's own disabled policy write.
+      if (!enabled && reviewedActivation !== undefined) return activationDigest(s.envelope, reviewedDisable);
       if (enabled && await latchDisabled(s)) throw new WalletError("wallet_locked", "Wallet disabled during configuration. Review permissions before re-enabling");
     });
   }

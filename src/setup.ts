@@ -47,7 +47,7 @@ export async function setupWallet(service: WalletService, root: string, io: Setu
   const { ask, tell } = io, config = service.ctx.config;
   const existing = await exists(join(root, "wallet"));
   let review = existing ? await service.review() : undefined;
-  const reviewedActivation = review?.activationDigest;
+  let reviewedActivation = review?.activationDigest;
   if (review) {
     tell(`Existing wallet: ${review.wallet.account}. Setup will keep this account and its history.`);
     if (review.wallet.policy.configured) {
@@ -107,10 +107,10 @@ export async function setupWallet(service: WalletService, root: string, io: Setu
     : await io.newSecret("Choose administration password (at least 12 bytes): ");
   try {
     if (!review) {
-      await service.store.initialize(limits, administration);
+      await service.store.initialize(limits, administration, activation => { reviewedActivation = activation; });
       review = await service.review();
     } else if (!review.wallet.policy.configured) {
-      await service.configure(limits, administration, false, digest(review.records), false);
+      reviewedActivation = await service.configure(limits, administration, false, digest(review.records), false, [], reviewedActivation);
       review = await service.review();
     } else {
       await service.store.session(s => authorize(s.envelope.policy, administration));

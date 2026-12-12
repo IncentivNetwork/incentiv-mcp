@@ -344,6 +344,25 @@ test("fresh setup verifies a backup before activation, does not send, and repeat
   assert.equal(again.secrets.length, 0); assert.equal(f.submissions.length, 0);
 });
 
+test("setup cannot re-enable after a repeated disable during backup even if the marker disappears", async t => {
+  for (const createdByMcp of [false, true]) {
+    const f = await fixture(t, { existing: true });
+    if (createdByMcp) await f.store.createOrLoad();
+    const { io } = interaction(freshAnswers(), join(f.parent, "backup.json"));
+    const ask = io.ask;
+    io.ask = async label => {
+      if (label.startsWith("Encrypted backup path")) {
+        await f.store.disable();
+        await f.service.latchDisable();
+        await rm(join(f.root, "wallet", "disabled"));
+      }
+      return ask(label);
+    };
+    await assert.rejects(setupWallet(f.service, f.root, io), { code: "approval_required" });
+    assert.equal((await f.service.review()).wallet.policy.enabled, false);
+  }
+});
+
 test("failed backup and interrupted activation leave new wallets disabled; resume keeps the same key", async t => {
   const f = await fixture(t, { existing: true });
   const broken = interaction(freshAnswers(), join(f.parent, "missing-parent", "backup.json"));

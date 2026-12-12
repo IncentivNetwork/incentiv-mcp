@@ -167,3 +167,18 @@ test("a review from before a latched disable cannot enable signing after marker 
   await activate(await f.service.review());
   assert.equal((await f.service.review()).wallet.policy.enabled, true);
 });
+
+test("repeating a latched disable invalidates an already-disabled review even after marker removal", async t => {
+  const f = await fixture(t);
+  await f.service.latchDisable();
+  const stale = await f.service.review();
+  await f.store.disable();
+  await f.service.latchDisable();
+  await rm(join(f.root, "wallet", "disabled"));
+  const activate = review => f.service.configure(limits, password, false, digest(review.records), true, [], review.activationDigest);
+  await assert.rejects(f.service.configure(limits, password, false, digest(stale.records)), { code: "approval_required" });
+  await assert.rejects(activate(stale), { code: "approval_required" });
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
+  await activate(await f.service.review());
+  assert.equal((await f.service.review()).wallet.policy.enabled, true);
+});

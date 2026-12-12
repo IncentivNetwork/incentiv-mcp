@@ -18,7 +18,7 @@ import { nativeCredentials } from "../dist/wallet/credentials.js";
 import { syncDirectory } from "../dist/wallet/files.js";
 import { digest } from "../dist/wallet/journal.js";
 import { WalletService } from "../dist/wallet/service.js";
-import { localWalletStore } from "../dist/wallet/store.js";
+import { activationDigest, localWalletStore } from "../dist/wallet/store.js";
 import { walletProfile } from "../dist/wallet-profile.js";
 import { NETWORK, PRICE, SCHEME, preflightSeller, startSeller, startTunnel } from "./x402-mainnet-seller.mjs";
 import { installTestPackage } from "./install-test-package.mjs";
@@ -219,7 +219,9 @@ async function configureBuyer(run, policy, enabled = true) {
   assert.ok(passphrase, "The isolated test wallet's administration credential is unavailable");
   try {
     const service = new WalletService(new Ctx(MAINNET), localWalletStore(MAINNET, run.buyerProfile));
-    await service.configure(policy, passphrase, false, digest([]), enabled);
+    // Automated checks must never authorize clearing an emergency marker.
+    const activation = await service.store.session(async s => activationDigest(s.envelope));
+    await service.configure(policy, passphrase, false, digest([]), enabled, [], activation);
   } finally { passphrase.fill(0); }
 }
 
