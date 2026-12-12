@@ -48,6 +48,13 @@ export async function textPrompt(question: string): Promise<string> {
   requireTerminal(); const input = createInterface({ input: process.stdin, output: process.stderr });
   try { return (await input.question(question)).trim(); } finally { input.close(); }
 }
+export async function confirmSingleInstance(ask = textPrompt): Promise<true> {
+  if (await ask("Type SINGLE ACTIVE INSTANCE to confirm every source/restored copy is disabled or destroyed: ") !== "SINGLE ACTIVE INSTANCE") {
+    throw new WalletError("policy_denied", "Activation cancelled. Confirm a single active wallet before enabling signing.");
+  }
+  return true;
+}
+
 export async function confirmedSecret(label: string): Promise<Buffer> {
   const first = await secretPrompt(label);
   try {
@@ -325,7 +332,7 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
   const administration = review.wallet.policy.configured ? await secretPrompt("Existing wallet administration passphrase: ") : await confirmedSecret("Choose administration passphrase (at least 12 bytes): ");
   try {
     if (configure) {
-      const acknowledged = await textPrompt("Type SINGLE ACTIVE INSTANCE to confirm every source/restored copy is disabled or destroyed: ") === "SINGLE ACTIVE INSTANCE";
+      const acknowledged = await confirmSingleInstance();
       await service.configure(limits!, administration, acknowledged, digest(review.records), true, outstanding, "activationDigest" in review && typeof review.activationDigest === "string" ? review.activationDigest : undefined);
       console.error(WALLET_CANDIDATE_SIGNING_ENABLED ? "Policy saved. Permitted MCP transfers and swaps execute automatically within these limits." : "Policy saved. Candidate signing is disabled in this build.");
     } else if (approve) { await service.approve(id!, administration, digest(review.records[0])); console.error("Exact operation approved for at most five minutes. Retry the same request ID."); }

@@ -133,9 +133,9 @@ export async function setupWallet(service: WalletService, root: string, io: Setu
     const recovery = await io.newSecret("Choose a separate backup recovery password (at least 12 bytes): ");
     try {
       if (administration.equals(recovery)) throw new WalletError("policy_denied", "Choose a backup recovery password different from the administration password");
-      await backupWallet(config, service.store, out, administration, recovery);
+      await backupWallet(config, service.store, out, administration, recovery, limits);
     } finally { recovery.fill(0); }
-    tell(`Encrypted backup written, reloaded and verified: ${out}. Store a copy somewhere separate from this computer; keep both passwords separately.`);
+    tell(`Encrypted backup written, reloaded and verified: ${out}. It contains the reviewed permissions even if you skip activation. Store a copy somewhere separate from this computer; keep both passwords separately.`);
     // Review again after backup. configure compares this journal digest under the wallet lock.
     review = await service.review();
     tell(policySummary(limits, tokens, config.identity.nativeSymbol));

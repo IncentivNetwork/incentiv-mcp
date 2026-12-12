@@ -13,6 +13,7 @@ import { approveCapabilities, reviewCapabilities } from "../src/wallet/capabilit
 import { erc20Abi, swapRouterAbi, wcentAbi } from "../src/abi.ts";
 import { allowance, answer, linkGasWarning, MAX_POLICY_LIST, policySummary, promptAgentRegistry, promptPolicy, promptX402, setupTargets, technicalLimits, X402_MIN_USDC_GAS } from "../src/setup-policy.ts";
 import { connectionFor, clientConfigPath, mergeConnection, saveClientConfig, connectClient } from "../src/setup-client.ts";
+import { confirmSingleInstance } from "../src/wallet/cli.ts";
 import { setupWallet, checkRuntime } from "../src/setup.ts";
 import { parseWalletProfileArgs } from "../src/wallet-profile.ts";
 import { backupWallet, restoreWallet } from "../src/wallet/backup.ts";
@@ -343,7 +344,13 @@ test("an expired policy directs setup to renewal and cannot be reactivated uncha
     { code: "policy_expired", message: /new policy's expiresAt.*milliseconds/ });
   const renew = interaction(["", "", ...freshAnswers()], join(f.parent, "renew.json"));
   assert.equal((await setupWallet(f.service, f.root, renew.io)).activated, true);
-  assert.equal((await f.service.review()).wallet.policy.limits.expiresAt, undefined);
+  const renewed = (await f.service.review()).wallet;
+  assert.equal(renewed.policy.limits.expiresAt, undefined);
+  const restored = new WalletStore(MAINNET, { ...f.deps, root: join(f.parent, "restored-renewal") });
+  const backup = await restoreWallet(MAINNET, restored, join(f.parent, "renew.json"), Buffer.from(recoveryPassword));
+  assert.equal(backup.account, renewed.account);
+  assert.equal(backup.policy.enabled, false);
+  assert.deepEqual(backup.policy.limits, renewed.policy.limits);
   assert.equal((await f.service.get()).reason, "operation_required_for_gas_estimate");
 });
 
@@ -820,4 +827,31 @@ test("encrypted backups cannot use the wallet's emergency stop filenames", async
   const outside = join(f.parent, "disabled.claimed");
   await backupWallet(MAINNET, f.store, outside, password, Buffer.from(recoveryPassword));
   assert.ok((await readFile(outside)).length > 0);
+});
+
+test("oversized policies leave no creation evidence and preserve existing wallets and stops", async t => {
+  const addresses = Array.from({ length: 1500 }, (_, i) => "0x" + (i + 1).toString(16).padStart(40, "0"));
+  const oversized = { ...limits, recipients: { mode: "allowlist", addresses } };
+  const empty = await fixture(t, { existing: true });
+  const refusal = { code: "validation_failed", message: /64 KiB/ };
+  await assert.rejects(empty.store.initialize(oversized, password), refusal);
+  assert.deepEqual(await readdir(empty.root), []);
+  const f = await fixture(t);
+  for (const stopped of [false, true]) {
+    if (stopped) await f.store.disable();
+    const review = await f.service.review();
+    const file = join(f.root, "wallet", "wallet.json");
+    const before = await readFile(file);
+    await assert.rejects(f.service.configure(oversized, password, true, digest(review.records), true, [], review.activationDigest), refusal);
+    assert.deepEqual(await readFile(file), before);
+    assert.deepEqual(await f.service.review(), review);
+    assert.equal(await f.service.signingDisabled(), stopped);
+  }
+});
+
+test("policy configure requires explicit single-instance confirmation", async () => {
+  for (const reply of ["", "no", "cancel", "APPROVE"]) {
+    await assert.rejects(confirmSingleInstance(async () => reply), { code: "policy_denied" });
+  }
+  assert.equal(await confirmSingleInstance(async () => "SINGLE ACTIVE INSTANCE"), true);
 });
