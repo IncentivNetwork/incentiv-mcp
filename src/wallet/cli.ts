@@ -57,8 +57,11 @@ export async function confirmedSecret(label: string): Promise<Buffer> {
     return first;
   } catch (error) { first.fill(0); throw error; }
 }
-async function policyPrompt() {
-  const path = await textPrompt("Policy JSON path (the file replaces all limits; to keep current permissions, copy wallet.policy.limits shown above, otherwise see docs/wallet-policy.example.json; amounts are raw token units): ");
+async function policyPrompt(configured = false) {
+  console.error(configured
+    ? "The file replaces all limits and permissions. To keep existing settings, copy the wallet.policy.limits object shown above and edit only the fields you want to change."
+    : "For an initial policy, copy docs/wallet-policy.example.json and adjust the limits.");
+  const path = await textPrompt("Policy JSON path (amounts in raw token units): ");
   try { return limitsSchema.parse(JSON.parse(await readFile(resolve(path), "utf8"))); }
   catch { throw new WalletError("policy_denied", "Invalid policy JSON; no policy changed"); }
 }
@@ -299,7 +302,7 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
   let limits;
   let outstanding: string[] = [];
   if (configure) {
-    limits = await policyPrompt();
+    limits = await policyPrompt(review.wallet.policy.configured);
     console.error(JSON.stringify(limits, null, 2));
     outstanding = await service.agentConsentsRemovedBy(limits);
     if (outstanding.length) console.error(`Outstanding consent for ${outstanding.join(", ")} may remain usable until it expires or you run wallet agent-consent revoke.`);

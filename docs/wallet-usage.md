@@ -99,7 +99,7 @@ Replace the capitalized placeholders with your own choices. These prompts author
 
 Token-paid gas needs a nonzero gas allowance and sufficient daily budget in that token. Ask for `get_gas_payment_options` for a typical transfer estimate, then check the live operation quote. For `gas_token_unavailable`, choose a different gas token for a fresh operation. To replace a signed operation that still holds a nonce, follow [same-nonce recovery](wallet-storage.md#policy-and-recovery-commands) with the original request ID. Swaps need approved RPC trust, and both assets in your policy to run without exact-operation approval. Your AI app may ask for its own confirmation in addition to the wallet policy.
 
-**Expired policy**
+#### Expired policy
 
 If a transfer or swap returns `policy_expired`, the wallet stops approval, signing and submission of the original operation. `wallet approve` cannot override expiry. For x402 payments, policy expiry is reported as `policy_denied`.
 
@@ -117,7 +117,7 @@ To **rebuild permissions without a deadline**, run `incentiv-mcp setup`, choose 
 
 After renewal, retry an unsigned transfer or swap with the same request ID and arguments. Review any new approval request. A signed but unsent operation can be retried only if it needed no exception approval and the renewed policy permits it. Otherwise, review [same-nonce cancellation](wallet-storage.md#policy-and-recovery-commands), which is also available before renewal.
 
-**Pending operation**
+#### Pending operation
 
 > Check Incentiv request REQUEST_ID. If it is still pending, keep the same request ID and arguments.
 

@@ -216,11 +216,17 @@ incentiv-mcp wallet x402 clear-archive [--older-than-days <n>]
 incentiv-mcp wallet migrate [1]
 ```
 
-`policy configure` reads a policy JSON path interactively, displays its contents
-and pending operations, asks for explicit confirmation, and requires the existing
-administration passphrase (or establishes it on first setup). Copy and adjust
-[wallet-policy.example.json](wallet-policy.example.json). Its empty recipient
-allowlist permits no autonomous recipient; replace sample amounts with your explicit limits.
+`wallet policy configure` displays the wallet and pending operations before
+asking for a JSON file path. **The file replaces all limits and permissions.**
+
+- For an existing policy, copy only the displayed `wallet.policy.limits` object
+  and edit the fields you want to change. Omitting `x402` or `agentRegistry`
+  removes that permission. See [renewing an expired policy](wallet-usage.md#expired-policy).
+- For a first policy, copy [wallet-policy.example.json](wallet-policy.example.json)
+  and set your own limits. Its empty recipient allowlist permits no autonomous transfers.
+
+The command displays the proposed limits for confirmation and requires the
+administration passphrase (or establishes one on first setup).
 All amounts are integer raw token units: `1000000` is one unit of a 6-decimal token.
 Token keys are `native` or pinned contract addresses. ERC-20 transfers need selector
 `0xa9059cbb` under the token's `targets` entry; swaps additionally need the exact
@@ -228,8 +234,8 @@ router/token selectors and either explicit `trustedRpcOrigins` or two
 administrator-attested independently operated RPC origins. Add the gas token to
 the token limits too.
 
-Saving policy through the CLI can re-enable a disabled wallet while an operation
-owns a nonce. Use this path when a pending operation blocks the backup that
+Saving with `wallet policy configure` enables signing even if the wallet was
+disabled. Use this path when a pending operation blocks the backup that
 guided setup requires. Review the exact limits and pending records before
 authorizing the change. To re-enable solely for recovery, use a policy that
 grants only the intended ongoing permissions; terminal replacement is reviewed
