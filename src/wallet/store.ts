@@ -121,12 +121,12 @@ async function readStops(paths: string[]) {
   };
 }
 
-// An interrupted upgrade must stay visible to automated clients that can
+// An interrupted claim must stay visible to automated clients that can
 // enable a disabled policy only when there are no emergency stops.
-const reissuing = (directory: string) => join(directory, "disabled.reissuing");
+const claimedStop = (directory: string) => join(directory, "disabled.claimed");
 
-async function recoverReissue(s: WalletSession, path: string) {
-  const claimed = reissuing(s.directory);
+async function recoverClaim(s: WalletSession, path: string) {
+  const claimed = claimedStop(s.directory);
   if (!await exists(claimed)) return false;
   await s.assertOwned();
   // Restore the primary marker for older clients without replacing a newer stop.
@@ -139,7 +139,7 @@ async function recoverReissue(s: WalletSession, path: string) {
 // a disabled policy so a crash while claiming the only marker is safe.
 async function observeStops(s: WalletSession) {
   const paths = stopPaths(s.directory);
-  const recovered = await recoverReissue(s, paths[0]);
+  const recovered = await recoverClaim(s, paths[0]);
   const stops = await readStops(paths);
   if (!stops.fixed.some(Boolean)) return stops.identity ?? (recovered ? digest({ unrecorded: randomUUID() }) : undefined);
   const id = randomUUID();
@@ -200,28 +200,23 @@ const stopChanged = () => new WalletError("approval_required", "Wallet disabled 
 // a concurrent disable keeps ownership of the live path.
 async function claimStop(directory: string, path: string, expected: string, assertOwned: () => Promise<void>, replacement?: string) {
   await assertOwned();
-  const claimed = replacement ? reissuing(directory) : join(directory, `.commit-${randomUUID()}.tmp`);
+  const claimed = claimedStop(directory);
   await renameWalletPath(path, claimed, assertOwned);
-  let matches = false, returned = false;
-  try {
-    try { matches = markerIdentity(await readPrivate(claimed)) === expected; }
-    finally {
-      const id = matches ? replacement : randomUUID();
-      if (id !== undefined) {
-        try { await writeNew(path, id); }
-        catch (error) {
-          if (isExists(error)) throw stopChanged();
-          // Preserve the claim if no live stop exists and restoring it fails.
-          if (!await exists(path)) {
-            returned = true;
-            await renameWalletPath(claimed, path, assertOwned);
-          }
-          throw error;
-        }
-      }
+  let matches = false;
+  try { matches = markerIdentity(await readPrivate(claimed)) === expected; }
+  finally {
+    const id = matches ? replacement : randomUUID();
+    if (id !== undefined) {
+      // If creation fails, leave the claim for recovery. A fallback rename
+      // onto the live path could overwrite a disable published in between.
+      await writeNew(path, id).catch(error => {
+        if (isExists(error)) throw stopChanged();
+        throw error;
+      });
     }
-    if (!matches) throw stopChanged();
-  } finally { if (!returned) await removeOwned(claimed); }
+    await removeOwned(claimed);
+  }
+  if (!matches) throw stopChanged();
 }
 
 async function clearStops(directory: string, paths: string[], reviewed: string, assertOwned: () => Promise<void>) {
@@ -484,7 +479,7 @@ export class WalletStore {
           const stops = stopPaths(target);
           const session: WalletSession = {
             directory: target, envelope, wrappingKey: key, assertOwned: lock.assertOwned, checkpoint,
-            disabled: async () => await exists(stops[0]) || await exists(stops[1]) || await exists(reissuing(target)),
+            disabled: async () => await exists(stops[0]) || await exists(stops[1]) || await exists(claimedStop(target)),
             savePolicy: async (policy) => {
               await lock.assertOwned();
               const owner = unlockWallet(authenticationConfig, session.envelope, key);

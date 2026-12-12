@@ -131,7 +131,7 @@ and native credential APIs do not guarantee complete memory zeroization.
     disabled                    # emergency-stop marker, when present
     disabled.pending            # second stop file until reviewed reactivation
     disabled.observed           # optional receipt for the last recorded stop
-    disabled.reissuing          # interrupted upgrade of a legacy stop
+    disabled.claimed            # interrupted stop removal or upgrade
     operations/
       journal.json              # authenticated atomic history and spend ledger
 ```
@@ -199,7 +199,7 @@ A session that sees fixed text saves a disabled policy before moving the file,
 checks that it still contains the observed text and creates a fresh identifier
 only if the original path is free. It leaves other stop files alone, so an older
 client can still clear a stop that an older client wrote. If interrupted, leave
-`disabled.reissuing` in place. The next stop check restores the primary marker
+`disabled.claimed` in place. The next stop check restores the primary marker
 without overwriting a newer stop. If the replacement
 fails, the session still refuses, and activation stays refused until the
 replacement succeeds and the wallet is reviewed again. An older client still

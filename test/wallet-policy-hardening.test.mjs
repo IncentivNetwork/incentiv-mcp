@@ -515,7 +515,7 @@ test("activation puts a stop back when it cannot read a claimed marker", async t
   const { open } = fs;
   const mock = t.mock.method(fs, "open", async (path, flags, ...rest) => {
     const reading = typeof flags === "number" && (flags & (constants.O_WRONLY | constants.O_RDWR)) === 0;
-    if (/[\\/]\.commit-[0-9a-f-]{36}\.tmp$/.test(path) && reading) throw Object.assign(new Error("read failed"), { code: "EIO" });
+    if (path.endsWith("disabled.claimed") && reading) throw Object.assign(new Error("read failed"), { code: "EIO" });
     return open(path, flags, ...rest);
   });
   syncBuiltinESMExports();
@@ -566,7 +566,7 @@ test("a blocked reissue of an older-client stop still refuses with wallet_locked
   assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
 });
 
-test("activation moves a claimed stop back when it cannot write a replacement", async t => {
+test("activation retains a recoverable claim when it cannot write a replacement", async t => {
   const f = await fixture(t);
   await f.store.disable();
   const review = await f.service.review();
@@ -575,15 +575,17 @@ test("activation moves a claimed stop back when it cannot write a replacement", 
   const { open } = fs;
   const mock = t.mock.method(fs, "open", async (path, flags, ...rest) => {
     const writing = typeof flags === "number" && (flags & (constants.O_WRONLY | constants.O_RDWR)) !== 0;
-    if (/[\\/]\.commit-[0-9a-f-]{36}\.tmp$/.test(path) && !writing) throw Object.assign(new Error("read failed"), { code: "EIO" });
+    if (path.endsWith("disabled.claimed") && !writing) throw Object.assign(new Error("read failed"), { code: "EIO" });
     if (path === target && writing) throw Object.assign(new Error("write failed"), { code: "EIO" });
     return open(path, flags, ...rest);
   });
   syncBuiltinESMExports();
   try { await assert.rejects(activate(f.service, review), { code: "wallet_recovery_required" }); }
   finally { mock.mock.restore(); syncBuiltinESMExports(); }
-  assert.equal(await fs.readFile(target, "utf8"), original);
+  assert.equal(await fs.readFile(join(f.root, "wallet", "disabled.claimed"), "utf8"), original);
+  assert.equal(await f.store.session(s => s.disabled()), true);
   await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
+  assert.match(await fs.readFile(target, "utf8"), /^[0-9a-f-]{36}$/);
   await activate(f.service, await f.service.review());
   assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
 });
@@ -597,7 +599,7 @@ test("losing a legacy marker during reissue cannot let the observing transfer si
   let lost = false;
   const mock = t.mock.method(fs, "unlink", async path => {
     await unlink(path);
-    if (path.endsWith("disabled.reissuing") && !lost) {
+    if (path.endsWith("disabled.claimed") && !lost) {
       lost = true;
       await rm(target);
     }
@@ -624,7 +626,7 @@ test("a legacy review does not absorb a newer disable published immediately afte
   let replaced = false;
   const mock = t.mock.method(fs, "unlink", async path => {
     await unlink(path);
-    if (path.endsWith("disabled.reissuing") && !replaced) {
+    if (path.endsWith("disabled.claimed") && !replaced) {
       replaced = true;
       await f.store.disable();
     }
@@ -663,4 +665,37 @@ test("legacy reissue cannot overwrite both copies of a concurrent emergency stop
   assert.equal(await fs.readFile(join(f.root, "wallet", "disabled.pending"), "utf8"), newer);
   await assert.rejects(activate(f.service, review), { code: "approval_required" });
   await activate(f.service, await f.service.review());
+});
+
+test("failure to restore an unreadable claim cannot overwrite a newer stop", async t => {
+  const f = await fixture(t);
+  await f.store.disable();
+  const review = await f.service.review();
+  const target = join(f.root, "wallet", "disabled");
+  const { open, rename } = fs;
+  let claimed, newer;
+  const moving = t.mock.method(fs, "rename", async (from, to) => {
+    if (from === target) claimed = to;
+    if (claimed && from === claimed && to === target) {
+      await f.store.disable();
+      newer = await fs.readFile(target, "utf8");
+    }
+    return rename(from, to);
+  });
+  const opening = t.mock.method(fs, "open", async (path, flags, ...args) => {
+    const writing = typeof flags === "number" && (flags & (constants.O_WRONLY | constants.O_RDWR)) !== 0;
+    if (claimed && (path === claimed || (path === target && writing))) throw Object.assign(new Error("unavailable"), { code: "EIO" });
+    return open(path, flags, ...args);
+  });
+  syncBuiltinESMExports();
+  try { await assert.rejects(activate(f.service, review), { code: "wallet_recovery_required" }); }
+  finally { moving.mock.restore(); opening.mock.restore(); syncBuiltinESMExports(); }
+  assert.ok(claimed);
+  if (!newer) {
+    await f.store.disable();
+    newer = await fs.readFile(target, "utf8");
+  }
+  await f.service.review();
+  assert.equal(await fs.readFile(target, "utf8"), newer);
+  assert.equal(await fs.readFile(join(f.root, "wallet", "disabled.pending"), "utf8"), newer);
 });
