@@ -370,6 +370,162 @@ test("live bridge quotes and delivery checks keep network scopes independent", a
   assert.deepEqual(calls, []);
 });
 
+test("malformed contract responses cannot outrank a verified mismatch", async () => {
+  const cfg = fixture(), good = mockedRpc(cfg);
+  const verify = code => verifyNetwork(cfg, (url, method, params) =>
+    method === "eth_getCode" ? code(params[0]) : good(url, method, params), "local", AbortSignal.timeout(1000));
+  for (const invalid of [null, "0x1", "not bytecode"]) {
+    await assert.rejects(verify(() => invalid), { code: "wallet_network_mismatch", pinMismatch: false });
+  }
+  const pins = localContractPins(cfg);
+  const target = pins.at(-1).address;
+  await assert.rejects(verify(address => address === target ? "0x" : null), error => {
+    assert.equal(error.pinMismatch, true);
+    assert.ok(error.message.endsWith(target));
+    return true;
+  });
+});
+
+test("malformed chain ID and genesis responses count as outages, not mismatches", async () => {
+  const cfg = fixture(), good = mockedRpc(cfg), [first, second] = cfg.endpoints.rpcUrls;
+  const invalid = { eth_chainId: [null, 1, "", "0x", "chain"], eth_getBlockByNumber: [null, {}, { hash: null }, { hash: "0x1234" }] };
+  for (const [method, replies] of Object.entries(invalid)) {
+    for (const reply of replies) {
+      const label = `${method} ${JSON.stringify(reply)}`;
+      const answer = bad => async (url, m, params) => m === method && url === bad ? reply : good(url, m, params);
+      await assert.rejects(verifyNetwork(cfg, answer(first), "local"), error => {
+        assert.equal(error.code, "wallet_network_mismatch", label);
+        assert.equal(error.pinMismatch, false, label);
+        assert.match(error.message, new RegExp(`local RPC 1: ${method} returned an invalid response`), label);
+        return true;
+      });
+      // A sibling RPC's verified code mismatch outranks the malformed reply on a deadline-bound check.
+      const request = async (url, m, params) => {
+        if (url === second && m === "eth_getCode") {
+          await new Promise(resolve => setImmediate(resolve));
+          return "0x";
+        }
+        return answer(first)(url, m, params);
+      };
+      await assert.rejects(verifyNetwork(cfg, request, "local", AbortSignal.timeout(1000)), error => {
+        assert.equal(error.pinMismatch, true, label);
+        assert.match(error.message, /local RPC 2: Contract code mismatch/, label);
+        return true;
+      });
+    }
+  }
+  // Equal values in another valid encoding are not mismatches; different valid values still are.
+  await verifyNetwork(cfg, async (url, m, params) => m === "eth_chainId" ? toHex(cfg.identity.chainId).toUpperCase().replace("0X", "0x")
+    : m === "eth_getBlockByNumber" ? { hash: cfg.identity.genesisHash.toUpperCase().replace("0X", "0x") } : good(url, m, params), "local");
+  await assert.rejects(verifyNetwork(cfg, async (url, m, params) => m === "eth_chainId" ? "0x1" : good(url, m, params), "local"),
+    { pinMismatch: true, message: /Chain ID mismatch/ });
+});
+
+test("malformed contract call and registry slot responses count as outages, not mismatches", async () => {
+  const cfg = fixture(), good = mockedRpc(cfg), [first, second] = cfg.endpoints.rpcUrls;
+  const { accountFactory, accountBeacon } = cfg.identity;
+  const isBeaconCall = params => params[0].to === accountFactory.address && params[0].data.length === 10;
+  const isDerivationCall = params => params[0].to === accountFactory.address && params[0].data.length > 10;
+  const cases = [
+    ["Factory beacon", "eth_call", isBeaconCall],
+    ["Account implementation", "eth_call", params => params[0].to === accountBeacon.address],
+    ["Factory derivation", "eth_call", isDerivationCall],
+    ["Registry implementation", "eth_getStorageAt", () => true],
+  ];
+  for (const [name, method, matches] of cases) {
+    const scope = method === "eth_getStorageAt" ? "capability" : "local";
+    for (const reply of [null, 1, "", "not hex", ...(method === "eth_call" ? ["0x1"] : ["0x"])]) {
+      const label = `${name} ${JSON.stringify(reply)}`;
+      const answer = async (url, m, params) => url === first && m === method && matches(params) ? reply : good(url, m, params);
+      await assert.rejects(verifyNetwork(cfg, answer, scope), error => {
+        assert.equal(error.code, "wallet_network_mismatch", label);
+        assert.equal(error.pinMismatch, false, label);
+        assert.match(error.message, new RegExp(`local RPC 1: ${method} returned an invalid response`), label);
+        return true;
+      });
+      if (scope !== "local") continue;
+      // On a deadline-bound check, the malformed reply must not settle the check ahead of a sibling's verified mismatch.
+      const request = async (url, m, params) => {
+        if (url === second && m === "eth_getCode") {
+          await new Promise(resolve => setImmediate(resolve));
+          return "0x";
+        }
+        return answer(url, m, params);
+      };
+      await assert.rejects(verifyNetwork(cfg, request, "local", AbortSignal.timeout(1000)), error => {
+        assert.equal(error.pinMismatch, true, label);
+        assert.match(error.message, /local RPC 2: Contract code mismatch/, label);
+        return true;
+      });
+    }
+  }
+  // Well-formed values that differ remain mismatches, including an empty call result and a zero slot, as on main.
+  for (const [name, method, matches] of cases) {
+    const scope = method === "eth_getStorageAt" ? "capability" : "local";
+    for (const reply of method === "eth_call" ? ["0x", encoded("0x0000000000000000000000000000000000000009")] : ["0x0", zeroSlot()]) {
+      const answer = async (url, m, params) => m === method && matches(params) ? reply : good(url, m, params);
+      await assert.rejects(verifyNetwork(cfg, answer, scope), { pinMismatch: true, message: new RegExp(`${name} mismatch`) });
+    }
+  }
+  // The same values in upper-case hex still verify.
+  const upper = value => typeof value === "string" ? `0x${value.slice(2).toUpperCase()}` : value;
+  await verifyNetwork(cfg, async (url, m, params) => {
+    const value = await good(url, m, params);
+    return m === "eth_call" || m === "eth_getStorageAt" ? upper(value) : value;
+  }, "capability");
+});
+
+function zeroSlot() {
+  return `0x${"00".repeat(32)}`;
+}
+
+test("bridge quotes report a code mismatch even when another pin on the same RPC fails first", async () => {
+  const cfg = fixture(), good = mockedRpc(cfg);
+  cfg.endpoints.rpcUrls = cfg.endpoints.rpcUrls.slice(0, 1);
+  let reads = 0;
+  const request = async (url, method, params) => {
+    if (method === "eth_getCode") {
+      if (++reads === 1) throw new Error("unavailable");
+      if (reads === 2) {
+        await new Promise(resolve => setImmediate(resolve));
+        return "0x";
+      }
+    }
+    return good(url, method, params);
+  };
+  await assert.rejects(verifyNetwork(cfg, request, "local", AbortSignal.timeout(1000)), error => {
+    assert.equal(error.pinMismatch, true);
+    assert.match(error.message, /Contract code mismatch/);
+    return true;
+  });
+});
+
+test("deadline-bound verification reports a mismatch without waiting for a stalled sibling read", async () => {
+  const cfg = fixture(), good = mockedRpc(cfg), controller = new AbortController();
+  cfg.endpoints.rpcUrls = cfg.endpoints.rpcUrls.slice(0, 1);
+  const [stalled, target] = localContractPins(cfg).map(pin => pin.address);
+  // The stalled read settles only when the deadline aborts, as a real RPC read does.
+  const request = async (url, method, params) => {
+    if (method === "eth_getCode" && params[0] === stalled) {
+      await new Promise((_, reject) => controller.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+    }
+    if (method === "eth_getCode" && params[0] === target) return "0x";
+    return good(url, method, params);
+  };
+  let timer;
+  try {
+    const result = await Promise.race([
+      verifyNetwork(cfg, request, "local", controller.signal).then(() => "verified", error => error),
+      new Promise(resolve => { timer = setTimeout(resolve, 500, "waited for the deadline"); }),
+    ]);
+    assert.equal(result?.pinMismatch, true, String(result));
+    assert.ok(result.message.endsWith(target));
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+});
+
 test("deadline-bound verification reports a pinned mismatch over a sibling RPC failure and retries rate limits", async t => {
   const cfg = fixture(), good = mockedRpc(cfg), [first] = cfg.endpoints.rpcUrls;
   let scenario = "sibling", limited = 0;

@@ -91,14 +91,37 @@ async function rpcRequest(url: string, method: string, params: unknown[], signal
   }
 }
 
-async function verifyPins(url: string, pins: ContractPin[], block: Hex, request: RpcRequest): Promise<void> {
+class ContractMismatch extends Error {}
+
+async function verifyPins(url: string, pins: ContractPin[], block: Hex, request: RpcRequest, signal?: AbortSignal): Promise<void> {
   const unique = new Map(pins.map((p) => [p.address.toLowerCase(), p]));
-  await Promise.all([...unique.values()].map(async (pin) => {
+  const checks = [...unique.values()].map(async (pin) => {
     const code = await request(url, "eth_getCode", [pin.address, block]);
-    if (typeof code !== "string" || !/^0x(?:[0-9a-fA-F]{2})+$/.test(code) || keccak256(code as Hex) !== pin.codeHash) {
-      throw new Error(`Contract code mismatch at ${pin.address}`);
+    // Empty bytecode proves the contract is absent. A malformed response proves nothing.
+    if (typeof code !== "string" || !/^0x(?:[0-9a-fA-F]{2})*$/.test(code)) {
+      throw new RpcUnavailable("eth_getCode returned invalid bytecode");
     }
-  }));
+    if (code === "0x" || keccak256(code as Hex) !== pin.codeHash) {
+      throw new ContractMismatch(`Contract code mismatch at ${pin.address}`);
+    }
+  });
+  await verifyChecks(checks, signal, error => error instanceof ContractMismatch);
+}
+
+// Deadline-bound callers (bridge quotes and remote broadcasts) prefer a verified mismatch over
+// a sibling outage, both among pins on one RPC and among RPCs on the selected networks.
+// A mismatch is reported as soon as it arrives; an outage waits for siblings that may still prove one.
+async function verifyChecks(checks: Promise<void>[], signal: AbortSignal | undefined, mismatch: (error: unknown) => boolean) {
+  if (!signal) {
+    await Promise.all(checks);
+    return;
+  }
+  const mismatched = new Promise<never>((_, reject) => {
+    for (const check of checks) check.catch(error => { if (mismatch(error)) reject(error); });
+  });
+  const failures = (await Promise.race([Promise.allSettled(checks), mismatched])).filter(result => result.status === "rejected");
+  const failure = failures.find(result => mismatch(result.reason)) ?? failures[0];
+  if (failure) throw failure.reason;
 }
 
 export type NetworkScope = "local" | "all" | "capability" | { remoteChain: string; includeLocal: boolean };
@@ -110,25 +133,35 @@ export async function verifyNetwork(cfg: Config, request?: RpcRequest, scope: Ne
   const checkRegistry = scope === "capability" && !!cfg.manifest.agentRegistry;
   const verifyChain = async (url: string, expectedChain: number, pins: ContractPin[], local: boolean, label: string) => {
     try {
+      // As with bytecode, only a well-formed reply can prove a mismatch. A malformed one is an outage.
       const chain = await read(url, "eth_chainId", []);
-      if (chain !== toHex(expectedChain)) throw new Error("Chain ID mismatch");
+      if (typeof chain !== "string" || !/^0x[0-9a-fA-F]+$/.test(chain)) throw new RpcUnavailable("eth_chainId returned an invalid response");
+      if (BigInt(chain) !== BigInt(expectedChain)) throw new Error("Chain ID mismatch");
       if (local) {
-        const genesis = await read(url, "eth_getBlockByNumber", ["0x0", false]) as { hash?: string } | null;
-        if (genesis?.hash !== cfg.identity.genesisHash) throw new Error("Genesis hash mismatch");
+        const genesis = await read(url, "eth_getBlockByNumber", ["0x0", false]) as { hash?: unknown } | null;
+        const hash = genesis?.hash;
+        if (typeof hash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(hash)) throw new RpcUnavailable("eth_getBlockByNumber returned an invalid response");
+        if (hash.toLowerCase() !== cfg.identity.genesisHash.toLowerCase()) throw new Error("Genesis hash mismatch");
       }
       const block = await read(url, "eth_blockNumber", []);
       if (typeof block !== "string" || !/^0x[0-9a-f]+$/i.test(block)) throw new Error("Invalid block height");
-      await verifyPins(url, pins, block as Hex, read);
+      await verifyPins(url, pins, block as Hex, read, signal);
       if (local) {
-        const call = (to: Address, data: Hex) => read(url, "eth_call", [{ to, data }, block]);
+        const call = async (to: Address, data: Hex) => {
+          const result = await read(url, "eth_call", [{ to, data }, block]);
+          // Empty return data is a well-formed reply; a non-hex or odd-length one proves nothing.
+          if (typeof result !== "string" || !/^0x(?:[0-9a-fA-F]{2})*$/.test(result)) throw new RpcUnavailable("eth_call returned an invalid response");
+          return result.toLowerCase() as Hex;
+        };
         if (checkRegistry) {
           const proxy = cfg.manifest.agentRegistry!.proxy.address;
           const slot = await read(url, "eth_getStorageAt", [proxy, REGISTRY_IMPLEMENTATION_SLOT, block]);
           // Compared before the domain call: an upgraded implementation may not answer it, which would read as an RPC failure.
-          if (typeof slot !== "string" || !/^0x[0-9a-fA-F]+$/.test(slot) || BigInt(slot) !== BigInt(cfg.manifest.agentRegistry!.implementation.address)) throw new Error("Registry implementation mismatch");
+          if (typeof slot !== "string" || !/^0x[0-9a-fA-F]+$/.test(slot)) throw new RpcUnavailable("eth_getStorageAt returned an invalid response");
+          if (BigInt(slot) !== BigInt(cfg.manifest.agentRegistry!.implementation.address)) throw new Error("Registry implementation mismatch");
           const data = await call(proxy, encodeFunctionData({ abi: agentRegistryAbi, functionName: "eip712Domain" }));
-          const domain = decodeFunctionResult({ abi: agentRegistryAbi, functionName: "eip712Domain", data: data as Hex });
-          if (!registryPinsMatch(cfg, slot as string, domain)) throw new Error("Registry implementation or signing domain mismatch");
+          const domain = decodeFunctionResult({ abi: agentRegistryAbi, functionName: "eip712Domain", data });
+          if (!registryPinsMatch(cfg, slot, domain)) throw new Error("Registry implementation or signing domain mismatch");
         }
         const { accountFactory, accountBeacon, accountImplementation } = cfg.identity;
         const beacon = await call(accountFactory.address, encodeFunctionData({ abi: factoryAbi, functionName: "accountBeacon" }));
@@ -159,14 +192,7 @@ export async function verifyNetwork(cfg: Config, request?: RpcRequest, scope: Ne
     ...remoteNames.flatMap(name => cfg.endpoints.remoteChains[name].rpcUrls.map((url, index) =>
       verifyChain(url, cfg.manifest.bridge.remoteChains[name].chainId, remoteContractPins(cfg, name), false, `${name} RPC ${index + 1}`))),
   ];
-  if (!signal) {
-    await Promise.all(checks);
-    return;
-  }
-  // The optional quote has an overall deadline. Prefer a verified mismatch to a sibling RPC's outage.
-  const failures = (await Promise.allSettled(checks)).filter(result => result.status === "rejected");
-  const failure = failures.find(result => result.reason instanceof NetworkError && result.reason.pinMismatch) ?? failures[0];
-  if (failure) throw failure.reason;
+  await verifyChecks(checks, signal, error => error instanceof NetworkError && error.pinMismatch);
 }
 
 export function networkStatusFields(cfg: Config) {
