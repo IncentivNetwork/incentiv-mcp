@@ -6,6 +6,7 @@ import { Ctx } from "../src/context.ts";
 import { makeServer } from "../src/server.ts";
 import { renderHtml, renderMarkdown } from "../src/docs.ts";
 import { onboardingScript } from "../src/onboarding-docs.ts";
+import { facilitatorUrl } from "../src/x402/discovery.ts";
 
 test("documentation leads with local install and keeps the tool catalog accurate", async () => {
   for (const bridge of [true, false]) {
@@ -27,6 +28,13 @@ test("documentation leads with local install and keeps the tool catalog accurate
       assert.equal((html.match(/<details[ >]/g) ?? []).length, (html.match(/<\/details>/g) ?? []).length);
       if (!bridge) assert.doesNotMatch(html, /build_bridge_transfer|get_bridge_routes|Solana/);
       const md = renderMarkdown(config, bundle.catalog);
+      for (const guide of [md, html]) {
+        assert.match(guide, /balances and token decimals at the same block/);
+        assert.match(guide, /raw as an amount in base units/);
+        assert.match(guide, /USD subtotal excludes the native coin/);
+        assert.ok(guide.includes(new URL(facilitatorUrl({})).host), "show the default discovery facilitator");
+      }
+      assert.match(md, /dynamic_price: true/);
       assert.ok(md.indexOf("## Install") < md.indexOf("## Tools"));
       assert.match(md, /npm install --global --ignore-scripts incentiv-mcp/);
       assert.doesNotMatch(md, /send_transfer|create_agent_wallet/);
