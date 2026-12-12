@@ -35,7 +35,6 @@ export class Ctx {
   readonly indexer: IndexerClient;
   private readonly gasDiscoveryClient: PublicClient;
   private tokenCache = new Map<string, TokenInfo>(); // key: lowercase address or "native"
-  private tokenDecimals = new Map<string, number>(); // on-chain units, never overwritten by the explorer
   private tokenListLoaded = 0;
   private tokenListFailedAt = 0;
   private tokenListInflight?: Promise<void>;
@@ -121,10 +120,9 @@ export class Ctx {
   readAddressToken(address: Address, client = this.client, blockNumber?: bigint) {
     const key = address.toLowerCase(), listed = this.tokenCache.get(key);
     const token = (async () => {
-      const cachedDecimals = blockNumber === undefined ? this.tokenDecimals.get(key) : undefined;
-      const decimals = cachedDecimals ?? await client.readContract({ address, abi: erc20Abi, functionName: "decimals", blockNumber });
+      // A token upgrade can change its units while this server is running. Only reuse labels.
+      const decimals = await client.readContract({ address, abi: erc20Abi, functionName: "decimals", blockNumber });
       if (!Number.isInteger(decimals) || decimals < 0 || decimals > 255) throw new Error("Invalid on-chain token decimals");
-      if (blockNumber === undefined) this.tokenDecimals.set(key, decimals);
       return { ...listed, address, symbol: listed?.symbol ?? "?", name: listed?.name ?? "?", decimals };
     })();
     const withLabels = async (signal?: AbortSignal): Promise<TokenInfo> => {
