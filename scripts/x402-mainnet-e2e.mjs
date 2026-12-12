@@ -22,7 +22,7 @@ import { WalletService } from "../dist/wallet/service.js";
 import { activationDigest, localWalletStore } from "../dist/wallet/store.js";
 import { walletProfile } from "../dist/wallet-profile.js";
 import { NETWORK, PRICE, SCHEME, preflightSeller, startSeller, startTunnel } from "./x402-mainnet-seller.mjs";
-import { REENABLE_HINT, clearBuyerStops, disableBuyer } from "./x402-buyer-cleanup.mjs";
+import { REENABLE_HINT, clearBuyerStops, finishBuyerRun } from "./x402-buyer-cleanup.mjs";
 import { installTestPackage } from "./install-test-package.mjs";
 
 const directory = resolve(process.env.X402_E2E_DIR ?? ".x402-mainnet-e2e");
@@ -507,9 +507,7 @@ async function runSuite(run, { retryFailed = false, freeOnly = false, dropRespon
   } finally {
     // Only the suite cleans up. No more work can start from this invocation once it reaches this block.
     try {
-      try { if (enabled) await disableBuyer(service); }
-      finally { if (temp) await rm(temp, { recursive: true, force: true }); }
-      await unlink(lock);
+      await finishBuyerRun(enabled ? service : undefined, temp, lock);
     } finally {
       process.off("SIGINT", interrupt);
       process.off("SIGTERM", terminate);

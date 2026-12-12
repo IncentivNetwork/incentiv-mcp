@@ -3,7 +3,7 @@ import test from "node:test";
 import { join } from "node:path";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { clearBuyerStops, disableBuyer } from "../scripts/x402-buyer-cleanup.mjs";
+import { clearBuyerStops, disableBuyer, finishBuyerRun } from "../scripts/x402-buyer-cleanup.mjs";
 import { fixture, limits, password } from "../scripts/wallet-pipeline-fixture.mjs";
 import { digest } from "../src/wallet/journal.ts";
 import { activationDigest } from "../src/wallet/store.ts";
@@ -148,4 +148,16 @@ test("an interrupted legacy reissue cannot let an automated buyer run clear the 
   const review = await reopened.service.review();
   await clearBuyerStops(reopened.service, { recordsDigest: digest(review.records), activationDigest: review.activationDigest }, password, limits);
   await configure(reopened.service, true);
+});
+
+test("fallback cleanup releases the run lock so interactive recovery can start", async t => {
+  const { service, store, parent } = await fixture(t);
+  const lock = join(parent, "running"), temp = join(parent, "package");
+  await fs.mkdir(temp);
+  await writeNew(lock, "current run");
+  service.latchDisable = async () => { throw new Error("session unavailable"); };
+  await assert.rejects(finishBuyerRun(service, temp, lock), /emergency stop was written.*reenable/);
+  assert.equal(await store.session(s => s.disabled()), true);
+  await assert.rejects(fs.stat(temp), { code: "ENOENT" });
+  await writeNew(lock, "recovery run");
 });
