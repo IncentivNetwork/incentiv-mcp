@@ -432,14 +432,15 @@ test("a wallet session tolerates an emergency disable publishing its marker duri
   await store.createOrLoad();
   const directory = join(f.root, "wallet");
   const { readdir } = fs;
-  let disabling;
-  // The disable's temporary is listed, then renamed onto the marker before the session inspects it.
+  let published = false;
+  // Capture the listing before publication without polling for a short-lived file.
+  const temporary = join(directory, `.commit-${randomUUID()}.tmp`);
+  await writeNew(temporary, randomUUID());
   const listing = t.mock.method(fs, "readdir", async (path, ...options) => {
-    if (path === directory && !disabling) {
-      disabling = f.store().disable();
-      while (!(await readdir(path)).some(name => name.startsWith(".commit-"))) await new Promise(resolve => setImmediate(resolve));
+    if (path === directory && !published) {
       const entries = await readdir(path, ...options);
-      await disabling;
+      await fs.rename(temporary, join(directory, "disabled"));
+      published = true;
       return entries;
     }
     return readdir(path, ...options);
@@ -447,7 +448,26 @@ test("a wallet session tolerates an emergency disable publishing its marker duri
   syncBuiltinESMExports();
   try {
     assert.equal(await store.session(s => s.disabled()), true);
-    assert.ok(disabling);
+    assert.ok(published);
+  } finally {
+    listing.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("tree verification still fails if a non-temporary wallet file disappears", async t => {
+  const f = await fixture(t);
+  await f.store().createOrLoad();
+  const directory = join(f.root, "wallet");
+  const { readdir } = fs;
+  const listing = t.mock.method(fs, "readdir", async (path, ...options) => {
+    const entries = await readdir(path, ...options);
+    if (path === directory) await unlink(join(directory, "wallet.json"));
+    return entries;
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(verifyTree(directory), { code: "ENOENT" });
   } finally {
     listing.mock.restore();
     syncBuiltinESMExports();

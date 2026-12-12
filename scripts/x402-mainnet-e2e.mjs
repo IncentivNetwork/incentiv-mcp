@@ -21,6 +21,7 @@ import { WalletService } from "../dist/wallet/service.js";
 import { activationDigest, localWalletStore } from "../dist/wallet/store.js";
 import { walletProfile } from "../dist/wallet-profile.js";
 import { NETWORK, PRICE, SCHEME, preflightSeller, startSeller, startTunnel } from "./x402-mainnet-seller.mjs";
+import { disableBuyer } from "./x402-buyer-cleanup.mjs";
 import { installTestPackage } from "./install-test-package.mjs";
 
 const directory = resolve(process.env.X402_E2E_DIR ?? ".x402-mainnet-e2e");
@@ -380,6 +381,7 @@ async function runSuite(run, { retryFailed = false, freeOnly = false, dropRespon
   // Reserve the suite before enabling the wallet. Only one runner may reach the funded case.
   await acquireLock();
   const store = localWalletStore(MAINNET, run.buyerProfile);
+  const service = new WalletService(new Ctx(MAINNET), store);
   let enabled = false, temp, passed;
   const controller = new AbortController(), { signal } = controller;
   const interrupted = name => {
@@ -395,7 +397,6 @@ async function runSuite(run, { retryFailed = false, freeOnly = false, dropRespon
     else assert.equal(await load("attempt.json"), undefined, "A funded attempt was already recorded. Use status.");
     temp = await mkdtemp(join(tmpdir(), "incentiv-x402-package-"));
     const { dist, tarballSha256 } = await installTestPackage(root, temp);
-    const service = new WalletService(new Ctx(MAINNET), store);
     const review = await service.review();
     assert.equal(getAddress(review.wallet.account), getAddress(run.buyer));
     assert.equal(review.records.length, 0);
@@ -472,7 +473,7 @@ async function runSuite(run, { retryFailed = false, freeOnly = false, dropRespon
   } finally {
     // Only the suite cleans up. No more work can start from this invocation once it reaches this block.
     try {
-      try { if (enabled) await store.disable(); }
+      try { if (enabled) await disableBuyer(service); }
       finally { if (temp) await rm(temp, { recursive: true, force: true }); }
       await unlink(lock);
     } finally {
