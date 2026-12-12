@@ -349,6 +349,23 @@ test("an expired policy directs setup and wallet status to renewal and cannot be
   assert.equal((await f.service.get()).reason, "operation_required_for_gas_estimate");
 });
 
+test("kept permissions that expire before ENABLE point setup at rebuilding them, not at editing a timestamp", async t => {
+  const f = await fixture(t);
+  let now = Date.now();
+  const expiresAt = now + 600_000;
+  t.mock.method(Date, "now", () => now);
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt } }));
+  const kept = interaction(["2", "y", "n", "y", "y", "ENABLE"], join(f.parent, "kept-expiring.json"));
+  const ask = kept.io.ask;
+  kept.io.ask = async label => {
+    if (label.startsWith("Type ENABLE")) now = expiresAt;
+    return ask(label);
+  };
+  await assert.rejects(setupWallet(f.service, f.root, kept.io), { code: "policy_expired", message: /not saved.*setup, rebuild permissions/ });
+  assert.equal((await f.service.review()).wallet.policy.limits.expiresAt, expiresAt);
+  assert.equal(f.submissions.length, 0);
+});
+
 test("activation reports expiry during the final policy write instead of reporting success", async t => {
   const f = await fixture(t);
   let now = Date.now();
