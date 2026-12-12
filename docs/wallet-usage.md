@@ -107,7 +107,7 @@ If the operation was signed or you are unsure, check `get_agent_operation` with 
 
 Renew the policy in your local terminal. Review the limits before enabling signing again.
 
-- **To set a new deadline**, run [`incentiv-mcp wallet policy configure`](wallet-storage.md#policy-and-recovery-commands) with a policy JSON file containing a future `expiresAt` in milliseconds since the Unix epoch. Use this command also if a pending operation holds a nonce and blocks the backup required by setup.
+- **To set a new deadline**, run [`incentiv-mcp wallet policy configure`](wallet-storage.md#policy-and-recovery-commands) with a policy JSON file containing a future `expiresAt` in milliseconds since the Unix epoch. The file replaces the whole policy. Start from the current `limits` the command prints, not the example file, and change only `expiresAt`. A file without the `x402` or `agentRegistry` entry removes that permission. Use this command also if a pending operation holds a nonce and blocks the backup required by setup.
 - **To configure permissions without a deadline**, run `incentiv-mcp setup`, choose **2** to review permissions and answer **no** to “Keep the current permissions?” Keeping them preserves the expired deadline. Check the expiry in the summary.
 
 After renewal, retry an unsigned transfer or swap with the same request ID and arguments. Review any new approval request. A signed but unsent operation can be retried only if it needed no exception approval and the renewed policy permits it. Otherwise, review [same-nonce cancellation](wallet-storage.md#policy-and-recovery-commands), which is also available before renewal.
