@@ -421,6 +421,64 @@ test("malformed chain ID and genesis responses count as outages, not mismatches"
     { pinMismatch: true, message: /Chain ID mismatch/ });
 });
 
+test("malformed contract call and registry slot responses count as outages, not mismatches", async () => {
+  const cfg = fixture(), good = mockedRpc(cfg), [first, second] = cfg.endpoints.rpcUrls;
+  const { accountFactory, accountBeacon } = cfg.identity;
+  const isBeaconCall = params => params[0].to === accountFactory.address && params[0].data.length === 10;
+  const isDerivationCall = params => params[0].to === accountFactory.address && params[0].data.length > 10;
+  const cases = [
+    ["Factory beacon", "eth_call", isBeaconCall],
+    ["Account implementation", "eth_call", params => params[0].to === accountBeacon.address],
+    ["Factory derivation", "eth_call", isDerivationCall],
+    ["Registry implementation", "eth_getStorageAt", () => true],
+  ];
+  for (const [name, method, matches] of cases) {
+    const scope = method === "eth_getStorageAt" ? "capability" : "local";
+    for (const reply of [null, 1, "", "not hex", ...(method === "eth_call" ? ["0x1"] : ["0x"])]) {
+      const label = `${name} ${JSON.stringify(reply)}`;
+      const answer = async (url, m, params) => url === first && m === method && matches(params) ? reply : good(url, m, params);
+      await assert.rejects(verifyNetwork(cfg, answer, scope), error => {
+        assert.equal(error.code, "wallet_network_mismatch", label);
+        assert.equal(error.pinMismatch, false, label);
+        assert.match(error.message, new RegExp(`local RPC 1: ${method} returned an invalid response`), label);
+        return true;
+      });
+      if (scope !== "local") continue;
+      // On a deadline-bound check, the malformed reply must not settle the check ahead of a sibling's verified mismatch.
+      const request = async (url, m, params) => {
+        if (url === second && m === "eth_getCode") {
+          await new Promise(resolve => setImmediate(resolve));
+          return "0x";
+        }
+        return answer(url, m, params);
+      };
+      await assert.rejects(verifyNetwork(cfg, request, "local", AbortSignal.timeout(1000)), error => {
+        assert.equal(error.pinMismatch, true, label);
+        assert.match(error.message, /local RPC 2: Contract code mismatch/, label);
+        return true;
+      });
+    }
+  }
+  // Well-formed values that differ remain mismatches, including an empty call result and a zero slot, as on main.
+  for (const [name, method, matches] of cases) {
+    const scope = method === "eth_getStorageAt" ? "capability" : "local";
+    for (const reply of method === "eth_call" ? ["0x", encoded("0x0000000000000000000000000000000000000009")] : ["0x0", zeroSlot()]) {
+      const answer = async (url, m, params) => m === method && matches(params) ? reply : good(url, m, params);
+      await assert.rejects(verifyNetwork(cfg, answer, scope), { pinMismatch: true, message: new RegExp(`${name} mismatch`) });
+    }
+  }
+  // The same values in upper-case hex still verify.
+  const upper = value => typeof value === "string" ? `0x${value.slice(2).toUpperCase()}` : value;
+  await verifyNetwork(cfg, async (url, m, params) => {
+    const value = await good(url, m, params);
+    return m === "eth_call" || m === "eth_getStorageAt" ? upper(value) : value;
+  }, "capability");
+});
+
+function zeroSlot() {
+  return `0x${"00".repeat(32)}`;
+}
+
 test("bridge quotes report a code mismatch even when another pin on the same RPC fails first", async () => {
   const cfg = fixture(), good = mockedRpc(cfg);
   cfg.endpoints.rpcUrls = cfg.endpoints.rpcUrls.slice(0, 1);

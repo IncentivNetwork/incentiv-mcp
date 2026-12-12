@@ -147,15 +147,21 @@ export async function verifyNetwork(cfg: Config, request?: RpcRequest, scope: Ne
       if (typeof block !== "string" || !/^0x[0-9a-f]+$/i.test(block)) throw new Error("Invalid block height");
       await verifyPins(url, pins, block as Hex, read, signal);
       if (local) {
-        const call = (to: Address, data: Hex) => read(url, "eth_call", [{ to, data }, block]);
+        const call = async (to: Address, data: Hex) => {
+          const result = await read(url, "eth_call", [{ to, data }, block]);
+          // Empty return data is a well-formed reply; a non-hex or odd-length one proves nothing.
+          if (typeof result !== "string" || !/^0x(?:[0-9a-fA-F]{2})*$/.test(result)) throw new RpcUnavailable("eth_call returned an invalid response");
+          return result.toLowerCase() as Hex;
+        };
         if (checkRegistry) {
           const proxy = cfg.manifest.agentRegistry!.proxy.address;
           const slot = await read(url, "eth_getStorageAt", [proxy, REGISTRY_IMPLEMENTATION_SLOT, block]);
           // Compared before the domain call: an upgraded implementation may not answer it, which would read as an RPC failure.
-          if (typeof slot !== "string" || !/^0x[0-9a-fA-F]+$/.test(slot) || BigInt(slot) !== BigInt(cfg.manifest.agentRegistry!.implementation.address)) throw new Error("Registry implementation mismatch");
+          if (typeof slot !== "string" || !/^0x[0-9a-fA-F]+$/.test(slot)) throw new RpcUnavailable("eth_getStorageAt returned an invalid response");
+          if (BigInt(slot) !== BigInt(cfg.manifest.agentRegistry!.implementation.address)) throw new Error("Registry implementation mismatch");
           const data = await call(proxy, encodeFunctionData({ abi: agentRegistryAbi, functionName: "eip712Domain" }));
-          const domain = decodeFunctionResult({ abi: agentRegistryAbi, functionName: "eip712Domain", data: data as Hex });
-          if (!registryPinsMatch(cfg, slot as string, domain)) throw new Error("Registry implementation or signing domain mismatch");
+          const domain = decodeFunctionResult({ abi: agentRegistryAbi, functionName: "eip712Domain", data });
+          if (!registryPinsMatch(cfg, slot, domain)) throw new Error("Registry implementation or signing domain mismatch");
         }
         const { accountFactory, accountBeacon, accountImplementation } = cfg.identity;
         const beacon = await call(accountFactory.address, encodeFunctionData({ abi: factoryAbi, functionName: "accountBeacon" }));
