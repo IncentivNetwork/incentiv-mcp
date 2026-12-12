@@ -121,12 +121,27 @@ async function readStops(paths: string[]) {
   };
 }
 
+// An interrupted upgrade must stay visible to automated clients that can
+// enable a disabled policy only when there are no emergency stops.
+const reissuing = (directory: string) => join(directory, "disabled.reissuing");
+
+async function recoverReissue(s: WalletSession, path: string) {
+  const claimed = reissuing(s.directory);
+  if (!await exists(claimed)) return false;
+  await s.assertOwned();
+  // Restore the primary marker for older clients without replacing a newer stop.
+  await writeNew(path, randomUUID()).catch(error => { if (!isExists(error)) throw error; });
+  await removeOwned(claimed);
+  return true;
+}
+
 // Fixed text can recur after a loss. Reissue only those files, after saving
 // a disabled policy so a crash while claiming the only marker is safe.
 async function observeStops(s: WalletSession) {
   const paths = stopPaths(s.directory);
+  const recovered = await recoverReissue(s, paths[0]);
   const stops = await readStops(paths);
-  if (!stops.fixed.some(Boolean)) return stops.identity;
+  if (!stops.fixed.some(Boolean)) return stops.identity ?? (recovered ? digest({ unrecorded: randomUUID() }) : undefined);
   const id = randomUUID();
   try {
     await s.savePolicy({ ...s.envelope.policy, enabled: false });
@@ -185,7 +200,7 @@ const stopChanged = () => new WalletError("approval_required", "Wallet disabled 
 // a concurrent disable keeps ownership of the live path.
 async function claimStop(directory: string, path: string, expected: string, assertOwned: () => Promise<void>, replacement?: string) {
   await assertOwned();
-  const claimed = join(directory, `.commit-${randomUUID()}.tmp`);
+  const claimed = replacement ? reissuing(directory) : join(directory, `.commit-${randomUUID()}.tmp`);
   await renameWalletPath(path, claimed, assertOwned);
   let matches = false, returned = false;
   try {
@@ -469,7 +484,7 @@ export class WalletStore {
           const stops = stopPaths(target);
           const session: WalletSession = {
             directory: target, envelope, wrappingKey: key, assertOwned: lock.assertOwned, checkpoint,
-            disabled: async () => await exists(stops[0]) || await exists(stops[1]),
+            disabled: async () => await exists(stops[0]) || await exists(stops[1]) || await exists(reissuing(target)),
             savePolicy: async (policy) => {
               await lock.assertOwned();
               const owner = unlockWallet(authenticationConfig, session.envelope, key);

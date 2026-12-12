@@ -597,7 +597,7 @@ test("losing a legacy marker during reissue cannot let the observing transfer si
   let lost = false;
   const mock = t.mock.method(fs, "unlink", async path => {
     await unlink(path);
-    if (path.includes(".commit-") && !lost) {
+    if (path.endsWith("disabled.reissuing") && !lost) {
       lost = true;
       await rm(target);
     }
@@ -624,7 +624,7 @@ test("a legacy review does not absorb a newer disable published immediately afte
   let replaced = false;
   const mock = t.mock.method(fs, "unlink", async path => {
     await unlink(path);
-    if (path.includes(".commit-") && !replaced) {
+    if (path.endsWith("disabled.reissuing") && !replaced) {
       replaced = true;
       await f.store.disable();
     }

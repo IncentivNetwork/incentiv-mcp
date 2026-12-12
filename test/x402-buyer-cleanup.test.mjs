@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { join } from "node:path";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { clearBuyerStops, disableBuyer } from "../scripts/x402-buyer-cleanup.mjs";
 import { fixture, limits, password } from "../scripts/wallet-pipeline-fixture.mjs";
 import { digest } from "../src/wallet/journal.ts";
@@ -121,4 +123,29 @@ test("buyer recovery requires the administration password and unchanged reviewed
   await assert.rejects(clearBuyerStops(service, { recordsDigest: digest(["changed"]), activationDigest }, password, limits),
     { code: "approval_required" });
   assert.equal(await store.session(s => s.disableDigest()), before);
+});
+
+test("an interrupted legacy reissue cannot let an automated buyer run clear the stop", async t => {
+  const { service, store, root } = await fixture(t);
+  const target = join(root, "wallet", "disabled");
+  await writeNew(target, "disabled\n");
+  const { rename } = fs;
+  let interrupted = false;
+  const mock = t.mock.method(fs, "rename", async (from, to) => {
+    await rename(from, to);
+    if (from === target && !interrupted) {
+      interrupted = true;
+      throw Object.assign(new Error("interrupted after rename"), { code: "EIO" });
+    }
+  });
+  syncBuiltinESMExports();
+  try { assert.equal(await service.signingDisabled(), true); }
+  finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  assert.ok(interrupted);
+  const reopened = await fixture(t, { root, existing: true });
+  await assert.rejects(configure(reopened.service, true), { code: "approval_required" });
+  assert.equal(await store.session(s => s.disabled()), true);
+  const review = await reopened.service.review();
+  await clearBuyerStops(reopened.service, { recordsDigest: digest(review.records), activationDigest: review.activationDigest }, password, limits);
+  await configure(reopened.service, true);
 });
