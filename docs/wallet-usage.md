@@ -63,7 +63,7 @@ An identity mismatch still blocks wallet access; do not bypass that check.
 9. Review the permissions and confirm this is the only active wallet copy. Type `ENABLE` to allow requests within the policy. New wallets stay disabled if backup or activation is interrupted. Setup itself never sends funds.
 10. Review the app connection and allow setup to save it. Conflicting entries require confirmation; other servers and settings are preserved. A protected configuration backup is created before changes to an existing file.
 
-Your daily budget must cover both the transfer/swap input and gas in that asset. The underlying gas ceiling still applies when another token pays gas. Maximum holdings are checked separately: funding above that cap can block spending until you authenticate a policy change.
+Your daily budget must cover both the transfer/swap input and gas in that asset. The underlying gas ceiling still applies when another token pays gas. Maximum holdings are checked separately: funding above that cap can block spending until you authenticate a policy change. Only assets listed in the policy have a holdings cap, so unlisted balances do not count toward exposure checks. The wallet accepts only tokens pinned in its manifest. Transfers and swaps that use an unlisted pinned token for the trade or gas require exact-operation approval. x402 payments require both USDC and the selected gas asset to be listed in the policy.
 
 If setup cannot update an app automatically, it prints the configuration to copy. Replace any `<YOUR_…>` endpoint placeholders with your own URLs in the app configuration. Provider URLs can contain credentials, so keep their values out of chat and shared logs. Automatic setup carries configured overrides, including the Portal URL and the x402 facilitator origin, into the app configuration. For Codex, setup adds these values in a protected staging directory and verifies the command, arguments, and environment before saving the app configuration. Claude Desktop local wallet setup supports Windows and macOS. Codex and Cursor can use the local server on Windows, macOS and Linux. Cloud sessions cannot access this computer's local wallet.
 
@@ -97,7 +97,7 @@ Replace the capitalized placeholders with your own choices. These prompts author
 
 > Send AMOUNT USDC to RECIPIENT and pay gas in USDC. Use a new request ID and check its status.
 
-Token-paid gas needs a nonzero gas allowance and sufficient daily budget in that token. Ask for `get_gas_payment_options` for a typical transfer estimate, then check the live operation quote. For `gas_token_unavailable`, choose a different gas token for a fresh operation. To replace a signed operation that still holds a nonce, follow [same-nonce recovery](wallet-storage.md#policy-and-recovery-commands) with the original request ID. Swaps need both assets in your policy and approved RPC trust. Your AI app may ask for its own confirmation in addition to the wallet policy.
+Token-paid gas needs a nonzero gas allowance and sufficient daily budget in that token. Ask for `get_gas_payment_options` for a typical transfer estimate, then check the live operation quote. For `gas_token_unavailable`, choose a different gas token for a fresh operation. To replace a signed operation that still holds a nonce, follow [same-nonce recovery](wallet-storage.md#policy-and-recovery-commands) with the original request ID. Swaps need approved RPC trust, and both assets in your policy to run without exact-operation approval. Your AI app may ask for its own confirmation in addition to the wallet policy.
 
 **Pending operation**
 
@@ -122,7 +122,7 @@ incentiv-mcp wallet restore --in /absolute/path/to/backup.json
 
 On Windows, use an absolute path such as `C:\Users\YOU\Documents\incentiv-backup.json`. Quote any path containing spaces. Disable works without network access or the administration password; it stops new signing and rebroadcast, but cannot revoke a transaction already submitted.
 
-Restore requires an empty wallet profile and starts disabled. Re-enable through setup only after disabling source copies. Never delete wallet files or credentials to force a restore or a new account. For a deliberately separate wallet, use the same profile on every command:
+Restore requires an empty wallet profile and starts disabled. The backup file itself needs no particular owner or permissions, so a copy from another computer, a USB drive or a sync folder restores as it is; its encryption and the recovery password protect it. Re-enable through setup only after disabling source copies. Never delete wallet files or credentials to force a restore or a new account. For a deliberately separate wallet, use the same profile on every command:
 
 ```sh
 incentiv-mcp --wallet-profile second setup
