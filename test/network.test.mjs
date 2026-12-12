@@ -386,6 +386,41 @@ test("malformed contract responses cannot outrank a verified mismatch", async ()
   });
 });
 
+test("malformed chain ID and genesis responses count as outages, not mismatches", async () => {
+  const cfg = fixture(), good = mockedRpc(cfg), [first, second] = cfg.endpoints.rpcUrls;
+  const invalid = { eth_chainId: [null, 1, "", "0x", "chain"], eth_getBlockByNumber: [null, {}, { hash: null }, { hash: "0x1234" }] };
+  for (const [method, replies] of Object.entries(invalid)) {
+    for (const reply of replies) {
+      const label = `${method} ${JSON.stringify(reply)}`;
+      const answer = bad => async (url, m, params) => m === method && url === bad ? reply : good(url, m, params);
+      await assert.rejects(verifyNetwork(cfg, answer(first), "local"), error => {
+        assert.equal(error.code, "wallet_network_mismatch", label);
+        assert.equal(error.pinMismatch, false, label);
+        assert.match(error.message, new RegExp(`local RPC 1: ${method} returned an invalid response`), label);
+        return true;
+      });
+      // A sibling RPC's verified code mismatch outranks the malformed reply on a deadline-bound check.
+      const request = async (url, m, params) => {
+        if (url === second && m === "eth_getCode") {
+          await new Promise(resolve => setImmediate(resolve));
+          return "0x";
+        }
+        return answer(first)(url, m, params);
+      };
+      await assert.rejects(verifyNetwork(cfg, request, "local", AbortSignal.timeout(1000)), error => {
+        assert.equal(error.pinMismatch, true, label);
+        assert.match(error.message, /local RPC 2: Contract code mismatch/, label);
+        return true;
+      });
+    }
+  }
+  // Equal values in another valid encoding are not mismatches; different valid values still are.
+  await verifyNetwork(cfg, async (url, m, params) => m === "eth_chainId" ? toHex(cfg.identity.chainId).toUpperCase().replace("0X", "0x")
+    : m === "eth_getBlockByNumber" ? { hash: cfg.identity.genesisHash.toUpperCase().replace("0X", "0x") } : good(url, m, params), "local");
+  await assert.rejects(verifyNetwork(cfg, async (url, m, params) => m === "eth_chainId" ? "0x1" : good(url, m, params), "local"),
+    { pinMismatch: true, message: /Chain ID mismatch/ });
+});
+
 test("bridge quotes report a code mismatch even when another pin on the same RPC fails first", async () => {
   const cfg = fixture(), good = mockedRpc(cfg);
   cfg.endpoints.rpcUrls = cfg.endpoints.rpcUrls.slice(0, 1);

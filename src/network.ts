@@ -133,11 +133,15 @@ export async function verifyNetwork(cfg: Config, request?: RpcRequest, scope: Ne
   const checkRegistry = scope === "capability" && !!cfg.manifest.agentRegistry;
   const verifyChain = async (url: string, expectedChain: number, pins: ContractPin[], local: boolean, label: string) => {
     try {
+      // As with bytecode, only a well-formed reply can prove a mismatch. A malformed one is an outage.
       const chain = await read(url, "eth_chainId", []);
-      if (chain !== toHex(expectedChain)) throw new Error("Chain ID mismatch");
+      if (typeof chain !== "string" || !/^0x[0-9a-fA-F]+$/.test(chain)) throw new RpcUnavailable("eth_chainId returned an invalid response");
+      if (BigInt(chain) !== BigInt(expectedChain)) throw new Error("Chain ID mismatch");
       if (local) {
-        const genesis = await read(url, "eth_getBlockByNumber", ["0x0", false]) as { hash?: string } | null;
-        if (genesis?.hash !== cfg.identity.genesisHash) throw new Error("Genesis hash mismatch");
+        const genesis = await read(url, "eth_getBlockByNumber", ["0x0", false]) as { hash?: unknown } | null;
+        const hash = genesis?.hash;
+        if (typeof hash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(hash)) throw new RpcUnavailable("eth_getBlockByNumber returned an invalid response");
+        if (hash.toLowerCase() !== cfg.identity.genesisHash.toLowerCase()) throw new Error("Genesis hash mismatch");
       }
       const block = await read(url, "eth_blockNumber", []);
       if (typeof block !== "string" || !/^0x[0-9a-f]+$/i.test(block)) throw new Error("Invalid block height");
