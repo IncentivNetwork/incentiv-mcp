@@ -509,7 +509,9 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           continue;
         }
         const human = Number(formatUnits(bal, info.decimals));
-        const price = holding?.price && holding.price > 0 ? holding.price : info.price;
+        // A current holding supersedes the catalog, including a zero or missing exchange rate.
+        const catalog = holding ? undefined : ctx.catalogPrice(address);
+        const price = holding?.price ?? catalog?.price;
         const usd = price === undefined ? undefined : human * price;
         const valueUsd = usd !== undefined && Number.isFinite(usd) ? usd : undefined;
         if (valueUsd !== undefined) {
@@ -525,6 +527,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           balance: formatUnits(bal, info.decimals),
           raw: bal.toString(),
           price_usd: price,
+          catalog_price_fetched_at_ms: catalog?.fetchedAt,
           value_usd: valueUsd === undefined ? undefined : Number(valueUsd.toFixed(2)),
         }, ["token", "name"]));
       }
@@ -736,6 +739,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const account = args.address ? ctx.resolveAccount(args.address) : undefined;
       const maxAdditionalTokens = 24;
       const configuredTokens = Object.values(cfg.manifest.canonicalTokens).map(pin => pin.address);
+      const walletTokens = new Set([...configuredTokens, cfg.manifest.contracts.wcent.address].map(a => a.toLowerCase()));
       const sample = { callGasLimit: 350_000n, verificationGasLimit: 400_000n, preVerificationGas: 60_000n };
       const controller = new AbortController();
       const deadline = AbortSignal.timeout(45_000);
@@ -783,6 +787,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         return {
           token: cfg.identity.nativeSymbol,
           method: "native (no paymaster)",
+          wallet_supported: true,
           estimated_cost: `${formatUnits(cost, 18)} ${cfg.identity.nativeSymbol} (max)`,
           balance: balance !== undefined ? formatUnits(balance, 18) : undefined,
           balance_available: account ? balance !== undefined : undefined,
@@ -850,6 +855,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
             token: displaySymbol(token, report, "token"),
             address: token.address,
             method: "Unified Token Paymaster",
+            wallet_supported: walletTokens.has(token.address.toLowerCase()),
             estimated_cost: `${formatUnits(amount, token.decimals)} ${displaySymbol(token, report, "estimated_cost")}`,
             balance: balance !== undefined ? formatUnits(balance, token.decimals) : undefined,
             balance_available: account ? balance !== undefined : undefined,
@@ -868,7 +874,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         native_pricing_available: native !== undefined,
         token_pricing_available: pricing !== undefined,
         temporarily_unavailable: temporarilyUnavailable,
-        note: "Estimates assume a typical single-transfer user operation. Explorer discovery samples one page. A missing token may be outside the sample. Pass gas_token to send_transfer, send_swap or link_agent to use one.",
+        note: "Estimates assume a typical single-transfer user operation. Explorer discovery samples one page. A missing token may be outside the sample. Only wallet_supported options are recognized by send_transfer, send_swap and link_agent. Policy and balance checks still apply. Other priced tokens can be used with unsigned builders.",
         options,
       });
     }),
