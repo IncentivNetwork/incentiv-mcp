@@ -12,6 +12,8 @@ import { WALLET_TOOL_NAMES as WALLET_TOOLS, X402_TOOL_NAMES as X402_TOOLS } from
  * registered tools. Served as an MCP resource and as a local HTML page.
  */
 
+const walletStatus = "For an expired policy, get_agent_wallet reports policy_expired unless signing is disabled. In that case wallet_disabled takes priority. Check next_action for renewal instructions. Saving a renewed policy enables signing.";
+
 /** Grouping follows the tool naming. */
 const GROUPS: { title: string; blurb: string; match: (t: ToolDoc) => boolean }[] = [
   {
@@ -31,7 +33,7 @@ const GROUPS: { title: string; blurb: string; match: (t: ToolDoc) => boolean }[]
   },
   {
     title: "Market data",
-    blurb: "The token registry, DEX quotes, and what it costs to transact.",
+    blurb: "The token registry, DEX quotes, and what it costs to transact. For wallet transfers, swaps and agent links, choose a get_gas_payment_options result with wallet_supported: true. Policy and balance checks still apply.",
     match: (t) => ["list_assets", "get_asset", "get_swap_quote", "get_gas_payment_options", "get_network_status"].includes(t.name),
   },
   {
@@ -103,6 +105,7 @@ export function renderMarkdown(cfg: Config, tools: ToolDoc[]): string {
     `## How writing works`,
     ``,
     `Configure policy once in your own terminal. Permitted transfers and swaps then execute automatically within those limits. New and restored wallets start disabled. \`wallet disable\` stops new signing and rebroadcast.`,
+    walletStatus,
     `Wallet sends require a stable request UUID. They enforce policy, validate locally, journal before submission, and retry identical signed bytes. Never ask the user for passwords in chat; the administration passphrase never enters MCP.`,
     ``,
     `For a smart-account UserOperation from \`build_transfer\`, \`build_swap\`${cfg.manifest.bridge.enabled ? " or `build_bridge_transfer_out`" : ""}, sign the 32 bytes of \`sign_hash\` as an EIP-191 personal message with the account owner key. Submit the operation and signature with \`broadcast_user_operation\`. If the bundler returns an unexpected hash or leaves submission uncertain, check the expected operation hash from the error before retrying. By default submission and canonical EntryPoint confirmation across the configured RPCs share a 45-second budget. Use \`wait: false\` to return after submission. \`get_user_operation\` looks up the hash in the explorer, which can lag the chain.`,
@@ -308,7 +311,7 @@ ${cfg.manifest.bridge.enabled ? `<section>
   <h2>${chainTools.length} chain tools.</h2>
   <p class="intro">Expand a tool to see its description and arguments. Optional arguments are labeled. Token arguments accept a symbol (<code>USDC</code>), a contract address, or <code>${esc(cfg.identity.nativeSymbol)}</code> for the native coin.</p>
   ${toolHtml}
-  <aside class="local-tools"><h3>${WALLET_TOOLS.length + X402_TOOLS.length} wallet tools.</h3><p>These tools operate on the wallet on this computer, including paying for x402 resources, and are available only in the local server.</p><p>${[...WALLET_TOOLS, ...X402_TOOLS].map(name => `<code>${name}</code>`).join(" · ")}</p><a href="#setup">Install and set up →</a></aside>
+  <aside class="local-tools"><h3>${WALLET_TOOLS.length + X402_TOOLS.length} wallet tools.</h3><p>These tools operate on the wallet on this computer, including paying for x402 resources, and are available only in the local server.</p><p>${esc(walletStatus)}</p><p>${[...WALLET_TOOLS, ...X402_TOOLS].map(name => `<code>${name}</code>`).join(" · ")}</p><a href="#setup">Install and set up →</a></aside>
 </section>
 
 ${cfg.manifest.bridge.enabled ? `<section>

@@ -31,6 +31,8 @@ test("documentation leads with local install and keeps the tool catalog accurate
       for (const guide of [md, html]) {
         assert.match(guide, /balances and token decimals at the same block/);
         assert.match(guide, /raw as an amount in base units/);
+        assert.match(guide, /wallet_supported: true.*Policy and balance checks still apply/);
+        assert.match(guide, /policy_expired.*wallet_disabled takes priority.*next_action/);
         assert.match(guide, /USD subtotal excludes the native coin/);
         assert.ok(guide.includes(new URL(facilitatorUrl({})).host), "show the default discovery facilitator");
       }
