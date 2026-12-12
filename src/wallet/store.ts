@@ -521,6 +521,14 @@ export class WalletStore {
             disabled: async () => await exists(stops[0]) || await exists(stops[1]) || await exists(claimedStop(target)),
             savePolicy: async (policy, transition) => {
               await lock.assertOwned();
+              // Older activations could fill all 64 KiB. Changing true to false needs
+              // one more byte. Only the redundant false flag may be omitted, never
+              // the acknowledgement requirement on a restored wallet.
+              if (session.envelope.policy.enabled && policy.configured && !policy.enabled &&
+                  policy.restored === false && Buffer.byteLength(canonicalJson(session.envelope)) === MAX_WALLET_JSON_BYTES) {
+                const { restored: _restored, ...disabled } = policy;
+                policy = disabled;
+              }
               const owner = unlockWallet(authenticationConfig, session.envelope, key);
               let updated: WalletEnvelope;
               try {

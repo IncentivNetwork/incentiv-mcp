@@ -6,9 +6,9 @@ import fs, { rm } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { digest } from "../src/wallet/journal.ts";
-import { writeNew } from "../src/wallet/files.ts";
+import { MAX_WALLET_JSON_BYTES, writeNew } from "../src/wallet/files.ts";
 import { fixture, args, password, limits } from "../scripts/wallet-pipeline-fixture.mjs";
-import { loadConfig, MAINNET, parseConfig } from "../src/config.ts";
+import { canonicalJson, loadConfig, MAINNET, parseConfig } from "../src/config.ts";
 import { Ctx } from "../src/context.ts";
 import { verifyNetwork } from "../src/network.ts";
 import { broadcastRpcClient, bundlerRpc } from "../src/userop.ts";
@@ -747,4 +747,27 @@ test("direct policy writes authenticate the normalized metadata that readers loa
   const saved = await f.store.createOrLoad();
   assert.equal(saved.account, before.account);
   assert.deepEqual(saved.policy.limits.independentRpcOrigins, ["https://rpc.example.org"]);
+});
+
+test("a legacy enabled wallet at the byte limit can latch a stop and review a smaller policy", async t => {
+  const f = await fixture(t);
+  const large = await f.store.session(async s => {
+    // Older versions wrote restored: false on activation without reserving room for enabled: false.
+    const policy = { ...s.envelope.policy, enabled: true, restored: false,
+      limits: { ...limits, independentRpcOrigins: ["https://example.org/"] } };
+    const size = Buffer.byteLength(canonicalJson({ ...s.envelope, policy }));
+    policy.limits.independentRpcOrigins[0] += "a".repeat(MAX_WALLET_JSON_BYTES - size);
+    await s.savePolicy(policy);
+    return policy.limits;
+  });
+  await f.store.disable();
+  assert.equal(await f.service.latchDisable(), true);
+  const stopped = await f.service.review();
+  assert.equal(stopped.wallet.policy.enabled, false);
+  assert.deepEqual(stopped.wallet.policy.limits, large);
+  await removeStops(f.root);
+  assert.equal(await f.service.signingDisabled(), true);
+  const review = await f.service.review();
+  await f.service.configure(limits, password, true, digest(review.records), true, [], review.activationDigest);
+  assert.equal(await f.service.signingDisabled(), false);
 });
