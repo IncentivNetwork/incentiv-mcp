@@ -79,6 +79,11 @@ test("client choices stay independent and copy supports denied clipboard access"
   assert.match(status.textContent, /Ctrl\+C or Command\+C/);
 });
 
+test("the served guide says build_transaction queues behind pending transactions", () => {
+  // An empty catalog leaves out the tool descriptions, so this checks the guide text itself.
+  assert.match(renderMarkdown(MAINNET, []), /`build_transaction` takes the nonce after transactions pending at the RPC, so it queues behind a stuck transaction rather than replacing it\./);
+});
+
 test("agent connection docs appear only when the manifest has the Agent Registry", () => {
   assert.match(renderMarkdown(MAINNET, []), /## Agent connections/);
   assert.doesNotMatch(renderMarkdown(withoutAgentRegistry(MAINNET), []), /## Agent connections|sign_agent_link/);
