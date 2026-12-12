@@ -339,7 +339,10 @@ test("an expired policy directs setup and wallet status to renewal and cannot be
   assert.match(keep.questions[0], /\[2\]/);
   assert.match(keep.output.join(" "), /has expired/);
   assert.equal(keep.secrets.length, 0);
-  await assert.rejects(f.service.configure(expired, password, false, digest([])), { code: "policy_expired" });
+  await assert.rejects(f.service.configure(expired, password, false, digest([])), { code: "policy_expired", message: /new policy's expiresAt.*milliseconds/ });
+  // A deadline written in seconds instead of milliseconds is in 1970, and the refusal says so.
+  await assert.rejects(f.service.configure({ ...limits, expiresAt: Math.floor(Date.now() / 1000) + 3600 }, password, false, digest([])),
+    { code: "policy_expired", message: /new policy's expiresAt.*milliseconds/ });
   const renew = interaction(["", "", ...freshAnswers()], join(f.parent, "renew.json"));
   assert.equal((await setupWallet(f.service, f.root, renew.io)).activated, true);
   assert.equal((await f.service.review()).wallet.policy.limits.expiresAt, undefined);

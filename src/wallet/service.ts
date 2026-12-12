@@ -1953,7 +1953,7 @@ export class WalletService {
     await this.store.session(async s => {
       const old = s.envelope.policy;
       if (old.configured) await authorize(old, passphrase);
-      if (enabled) assertSpendPolicyLive(limits);
+      if (enabled) assertNewDeadlineLive(limits);
       const journal = await Journal.open(s, !old.configured); await this.reconcile(journal);
       if (digest(journal.data.records.filter(r => !terminal(r.status))) !== reviewedDigest) throw new WalletError("approval_required", "Pending operations changed; review them again");
       if (this.consentParentsOutsidePolicy(journal, limits).some(parent => !reviewedConsentParents.includes(parent))) {
@@ -1961,7 +1961,7 @@ export class WalletService {
       }
       if (enabled && old.configured && old.restored && !acknowledgedRestored) throw new WalletError("policy_denied", "Confirm the source wallet is disabled or destroyed before re-enabling this restored wallet");
       await this.chain.state(s.envelope); // Reconcile the live nonce before re-enable.
-      if (enabled) assertSpendPolicyLive(limits);
+      if (enabled) assertNewDeadlineLive(limits);
       await journal.save();
       await s.savePolicy({ schemaVersion: 1, configured: true, enabled, limits, administration: old.configured ? old.administration : await newAdministration(passphrase), ...(enabled ? { restored: false } : old.configured && old.restored !== undefined ? { restored: old.restored } : {}) });
       if (enabled) await s.clearDisabled();
@@ -2795,6 +2795,11 @@ function assertSpendPolicyLive(limits: Limits, record?: OperationRecord, now = D
     ? ` A signed operation still holds its nonce. Check its status or review a replacement with wallet operation resolve ${record.requestId} --replace.`
     : "";
   throw new SpendPolicyExpiredError("policy_expired", `Local wallet policy has expired. Renew it with incentiv-mcp setup in your local terminal.${recovery}`);
+}
+
+/** A policy being saved as enabled must not already be past its deadline. The wording points at the new limits, not the stored policy. */
+function assertNewDeadlineLive(limits: Limits) {
+  if (spendPolicyExpired(limits)) throw new SpendPolicyExpiredError("policy_expired", "The new policy's expiresAt has already passed. Set it to a future Unix timestamp in milliseconds, or remove it to save the policy without a deadline.");
 }
 
 /** Policy expiry is checked again at the last moment before a payment is signed or first leaves this computer. */
