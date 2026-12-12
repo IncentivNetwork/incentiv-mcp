@@ -113,7 +113,7 @@ export function renderMarkdown(cfg: Config, tools: ToolDoc[]): string {
     ``,
     `## x402 payments`,
     ``,
-    `x402 requires Incentiv Mainnet and a configured USDC token. Enable it in setup through **review permissions**. Inspect a resource with \`get_x402_payment_requirements\` before calling \`pay_x402_resource\`. An unpaid POST can still have side effects. Use \`get_agent_operation\` to check settlement before paying again. Cancelling before the request is written stops that attempt. A seller that already received a signed payment can still settle it after cancellation or wallet disable. See the [x402 guide](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/docs/x402.md) for retry and cancellation.`,
+    `x402 requires Incentiv Mainnet and a configured USDC token. Enable it in setup through **review permissions**. When discovery shows \`dynamic_price: true\`, the listed price is only the last quote paid. Check your exact request with \`get_x402_payment_requirements\` before calling \`pay_x402_resource\`. An unpaid POST can still have side effects. Use \`get_agent_operation\` to check settlement before paying again. Cancelling before the request is written stops that attempt. A seller that already received a signed payment can still settle it after cancellation or wallet disable. See the [x402 guide](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/docs/x402.md) for retry and cancellation.`,
     ``,
     ...(cfg.manifest.bridge.enabled ? [
       `## Bridge`,
@@ -140,7 +140,8 @@ export function renderMarkdown(cfg: Config, tools: ToolDoc[]): string {
     ``,
     `- RPC \`${publicServiceUrl(cfg.endpoints.rpcUrls[0])}\` — live state and contract reads`,
     `- Bundler \`${publicServiceUrl(cfg.endpoints.bundlerUrl)}\` — ERC-4337 estimation and submission`,
-    `- Explorer API \`${publicServiceUrl(cfg.endpoints.explorerApiUrl)}\` — indexed history and user operations`,
+    `- Explorer API \`${publicServiceUrl(cfg.endpoints.explorerApiUrl)}\` — token discovery, labels, USD prices and indexed history`,
+    `- x402 discovery uses the facilitator (default \`x402.incentiv.io\`). The wallet sends quote requests and payments to the seller.`,
   );
   return lines.join("\n");
 }
@@ -331,7 +332,7 @@ ${cfg.manifest.bridge.enabled ? `<section>
     <div class="panel"><h3>The signer is an ordinary key</h3><p>Accounts are controlled by a standard EOA key, so an agent can hold and use it like any other Ethereum key. Passkeys are not used.</p></div>
     <div class="panel"><h3>Fees payable in any supported token</h3><p>Pass <code>gas_token</code> and the operation is built the way the Unified Token Paymaster requires, priced through the on-chain quoter with the paymaster's own validation maths.</p></div>
     <div class="panel"><h3>Compliance is surfaced before signing</h3><p>Every call in a built batch runs through the on-chain TransferGate, so a transfer that would be escrowed or blocked is reported while it is still free to abandon.</p></div>
-    <div class="panel"><h3>Balances are read on-chain</h3><p>The explorer only tells the server which tokens an address holds. Every number comes from a live contract call, so a lagging index cannot produce a wrong balance.</p></div>
+    <div class="panel"><h3>Balances are read on-chain</h3><p>Portfolio balances and token decimals come from the same block. If explorer discovery fails, the server still checks canonical tokens and WCENT. Other holdings may be missing.</p></div>
     <div class="panel"><h3>Swaps route themselves</h3><p>All pools pair against wrapped ${esc(cfg.identity.nativeSymbol)}, so swaps route through it automatically, wrap and unwrap the native coin on either side, and enforce your slippage.</p></div>
   </div>
 </section>
@@ -339,17 +340,17 @@ ${cfg.manifest.bridge.enabled ? `<section>
 <section>
   <p class="kicker">Sources &amp; limits</p>
   <h2>Where the data comes from</h2>
-  <p class="intro">Three Incentiv services, and no others.</p>
+  <p class="intro">The server uses these endpoints for chain data. For x402, it searches the facilitator’s catalog (default <code>x402.incentiv.io</code>) and sends quote requests and payments to the seller.</p>
 <pre><code>RPC        ${esc(publicServiceUrl(cfg.endpoints.rpcUrls[0]))}        <span class="c">live state, contract reads, gas</span>
 bundler    ${esc(publicServiceUrl(cfg.endpoints.bundlerUrl))}    <span class="c">ERC-4337 estimation and submission</span>
-explorer   ${esc(publicServiceUrl(cfg.endpoints.explorerApiUrl))} <span class="c">indexed history and user operations</span></code></pre>
+explorer   ${esc(publicServiceUrl(cfg.endpoints.explorerApiUrl))} <span class="c">token discovery, labels, USD prices and indexed history</span></code></pre>
   <h3 style="margin-top:26px">What it deliberately does not do</h3>
   <ul>
     <li><b>Chain builders return unsigned transactions.</b> Local wallet signing happens on this computer under the authenticated policy or with explicit terminal authorization.</li>
     <li><b>Building for an undeployed account needs its owner.</b> Pass <code>owner</code> and the operation deploys the account as it runs; without it the tools will not guess who controls an address.</li>
-    <li><b>No NFT tools.</b> NFT balances appear as raw amounts; there are no dedicated NFT read or transfer tools.</li>
+    <li><b>No NFT tools.</b> Portfolio discovery covers ERC-20 holdings. There are no dedicated NFT read or transfer tools.</li>
     ${cfg.manifest.bridge.enabled && cfg.manifest.bridge.note ? `<li>${esc(cfg.manifest.bridge.note)}</li>` : ""}
-    <li><b>USD prices are sparse.</b> The explorer reports no exchange rates for most tokens, so portfolio totals are omitted rather than shown as a misleading zero.</li>
+    <li><b>USD values cover priced tokens only.</b> The subtotal excludes the native coin and is omitted when no holdings can be valued. If token decimals are unavailable, <code>raw</code> gives the balance in base units.</li>
   </ul>
 </section>
 
