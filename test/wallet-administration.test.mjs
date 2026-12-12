@@ -3,12 +3,12 @@ import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { MAINNET, configurationId } from "../src/config.ts";
+import { MAINNET, canonicalJson, configurationId } from "../src/config.ts";
 import { WalletStore, credentialNames } from "../src/wallet/store.ts";
 import { approveCapabilities, reviewCapabilities } from "../src/wallet/capabilities.ts";
 import { digest, Journal } from "../src/wallet/journal.ts";
 import { backupWallet, restoreWallet } from "../src/wallet/backup.ts";
-import { exists } from "../src/wallet/files.ts";
+import { exists, MAX_WALLET_JSON_BYTES } from "../src/wallet/files.ts";
 import { fixture, args, password, limits } from "../scripts/wallet-pipeline-fixture.mjs";
 
 function proposed() {
@@ -113,6 +113,46 @@ async function creation(t, point, file = false) {
   const interrupted = new WalletStore(MAINNET, { ...deps, checkpoint: async name => { if (name === point) throw new Error("interrupted creation"); } });
   return { ...f, store, deps, values, interrupted };
 }
+
+test("the largest accepted file-key policy can be backed up and restored into OS credentials", async t => {
+  const template = await fixture(t), source = await fixture(t, { existing: true });
+  // Size the policy in bytes without depending on the current network metadata length.
+  const prefix = "https://example.org/";
+  const remaining = await template.store.session(async ({ envelope }) => {
+    const policy = { ...envelope.policy, enabled: false, restored: false, limits: { ...limits, independentRpcOrigins: [prefix] } };
+    const keyStorage = { ...envelope.keyStorage, kind: "credential-store" };
+    return MAX_WALLET_JSON_BYTES - Buffer.byteLength(canonicalJson({ ...envelope, policy, keyStorage }));
+  });
+  const sized = extra => ({ ...limits, independentRpcOrigins: [prefix + "a".repeat(remaining + extra)] });
+  const refusal = { code: "validation_failed", message: /64 KiB/ };
+  await assert.rejects(source.store.initialize(sized(1), password), refusal);
+  const wallet = await source.store.initialize(sized(0), password);
+  const out = join(source.parent, "backup.json");
+  await assert.rejects(backupWallet(MAINNET, source.store, out, password, password, sized(1)), refusal);
+  assert.equal(await exists(out), false);
+  await backupWallet(MAINNET, source.store, out, password, password);
+  const destination = await creation(t);
+  const restored = await restoreWallet(MAINNET, destination.store, out, password);
+  assert.equal(restored.account, wallet.account);
+  assert.equal(restored.storage, "credential-store");
+  assert.equal(restored.policy.enabled, false);
+  assert.deepEqual(restored.policy.limits, wallet.policy.limits);
+  assert.equal((await destination.store.createOrLoad()).account, wallet.account);
+});
+
+test("a legacy wallet at the read limit cannot produce a verified but unrestorable backup", async t => {
+  const f = await fixture(t), out = join(f.parent, "backup.json");
+  await f.store.session(async s => {
+    const prefix = "https://example.org/";
+    const policy = { ...s.envelope.policy, enabled: false, limits: { ...limits, independentRpcOrigins: [prefix] } };
+    const size = Buffer.byteLength(canonicalJson({ ...s.envelope, policy }));
+    policy.limits.independentRpcOrigins[0] += "a".repeat(MAX_WALLET_JSON_BYTES - size);
+    await s.savePolicy(policy);
+  });
+  await assert.rejects(backupWallet(MAINNET, f.store, out, password, password), { code: "validation_failed", message: /64 KiB/ });
+  assert.equal(await exists(out), false);
+  assert.equal((await f.store.createOrLoad()).policy.enabled, false);
+});
 
 test("interactive initialization establishes disabled policy, authenticated recovery and permanent commit evidence", async t => {
   const f = await creation(t);

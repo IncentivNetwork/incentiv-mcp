@@ -275,7 +275,9 @@ The command displays the proposed limits for confirmation and requires the
 administration passphrase (or establishes one on first setup). Type `SINGLE ACTIVE INSTANCE`
 only after disabling any other copies. Any other reply cancels activation.
 The wallet file, including policy and account metadata, must fit within 64 KiB.
-If the policy is too large, shorten the allowlists and try again.
+Setup, policy changes and backups reserve space for the restored wallet’s disabled
+state and OS credential storage, even when the source uses a file key. If the policy
+is too large, shorten the allowlists and try again.
 All amounts are integer raw token units: `1000000` is one unit of a 6-decimal token.
 Token keys are `native` or pinned contract addresses. ERC-20 transfers need selector
 `0xa9059cbb` under the token's `targets` entry; swaps additionally need the exact

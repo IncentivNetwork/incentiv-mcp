@@ -9,7 +9,7 @@ import { authorize, scrypt, type Limits } from "./policy.js";
 import { digest, Journal, journalApprovesManifest, journalApprovesNetwork, journalSchema, ownsNonce, type JournalData } from "./journal.js";
 import { implementationReview, prepareImplementationUpgrade } from "./implementation.js";
 import { readBackupFile, readPrivate, writeNew } from "./files.js";
-import { walletJson, type WalletStore, type WalletSession } from "./store.js";
+import { assertPortablePolicy, type WalletStore, type WalletSession } from "./store.js";
 
 const b64 = (size: number) => z.string().refine(s => Buffer.from(s, "base64").length === size && Buffer.from(s, "base64").toString("base64") === s);
 const headerSchema = z.strictObject({ schemaVersion: z.literal(1), kdf: z.strictObject({ name: z.literal("scrypt"), N: z.literal(131072), r: z.literal(8), p: z.literal(1), dkLen: z.literal(32), salt: b64(16) }), cipher: z.strictObject({ name: z.literal("AES-256-GCM"), nonce: b64(12) }) });
@@ -57,9 +57,9 @@ export async function backupWallet(config: Config, store: WalletStore, out: stri
         const { walletId, keyStorage: { creationToken, kind: storage } } = envelope;
         envelope = sealWallet(config, { schemaVersion: 1, walletId, creationToken, storage }, owner, s.wrappingKey,
           { ...envelope.policy, enabled: false, limits: reviewedLimits, restored: true }, manifestApproval(envelope));
-        walletJson(envelope);
       } finally { owner.fill(0); }
     }
+    assertPortablePolicy(envelope);
     const header = headerSchema.parse({ schemaVersion: 1, kdf: { name: "scrypt", N: 131072, r: 8, p: 1, dkLen: 32, salt: randomBytes(16).toString("base64") }, cipher: { name: "AES-256-GCM", nonce: randomBytes(12).toString("base64") } });
     const key = await scrypt(recovery, Buffer.from(header.kdf.salt, "base64"));
     // Process ownership is local to this running wallet. Keep durable POST evidence, but never export an active claim.

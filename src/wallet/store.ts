@@ -68,12 +68,24 @@ export function localWalletStore(config: Config, profile = "default"): WalletSto
 }
 
 /** Check the serialized envelope before committing any creation evidence or replacing a usable wallet. */
-export function walletJson(envelope: WalletEnvelope): string {
+function walletJson(envelope: WalletEnvelope): string {
   const json = canonicalJson(envelope);
   if (Buffer.byteLength(json) > MAX_WALLET_JSON_BYTES) {
     throw new WalletError("validation_failed", "The wallet exceeds 64 KiB. Reduce the policy size and retry.");
   }
   return json;
+}
+
+/** A portable policy must still fit after restore into either storage mode and subsequent disable.
+ * Both boolean flags are longest when false. The UUID and resealed cipher fields have fixed lengths.
+ * Keep the actual write check separate so legacy wallets can still be disabled or restored. */
+export function assertPortablePolicy(envelope: WalletEnvelope) {
+  const { policy } = envelope;
+  walletJson({
+    ...envelope,
+    keyStorage: { ...envelope.keyStorage, kind: "credential-store" },
+    policy: policy.configured ? { ...policy, enabled: false, restored: false } : policy,
+  });
 }
 
 function equalKeys(a: Buffer, b: Buffer): boolean { return a.length === b.length && timingSafeEqual(a, b); }
@@ -358,6 +370,7 @@ export class WalletStore {
           ownerKey = restoring ? unlockWallet(this.config, restoring.envelope, restoring.wrappingKey) : generateOwnerKey();
           const policy: Policy | undefined = restoring?.envelope.policy.configured ? { ...restoring.envelope.policy, enabled: false, restored: true } : initialPolicy;
           const envelope = sealWallet(this.config, binding, ownerKey, wrappingKey, policy, restoring ? manifestApproval(restoring.envelope) : undefined);
+          if (initialPolicy) assertPortablePolicy(envelope);
           const json = walletJson(envelope);
           await writeNew(bindingFile, canonicalJson(binding));
           await checkpoint("binding_written");
