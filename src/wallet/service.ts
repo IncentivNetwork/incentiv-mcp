@@ -84,6 +84,9 @@ export class WalletService {
   /** Loads `@incentiv/x402` on first payment; tests replace it. */
   x402Loader: typeof incentivX402 = incentivX402;
   create() { return this.store.createOrLoad(); }
+  async signingDisabled(): Promise<boolean> {
+    return this.store.session(async s => !s.envelope.policy.enabled || await latchDisabled(s));
+  }
   private async enabled(s: WalletSession): Promise<Limits> {
     if (!s.envelope.policy.configured) throw new WalletError("policy_not_configured", "Run incentiv-mcp setup in your local terminal");
     if (!s.envelope.policy.enabled || await latchDisabled(s)) throw new WalletError("wallet_locked", "Wallet is disabled; local administration authorization is required");

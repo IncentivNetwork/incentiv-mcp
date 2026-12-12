@@ -87,7 +87,16 @@ async function publishStop(path: string, id: string) {
 const markerIdentity = async (path: string) => digest((await readPrivate(path)).toString("hex"));
 
 async function readStops(paths: string[]) {
-  const ids = await Promise.all(paths.map(async path => await exists(path) ? markerIdentity(path) : null));
+  const ids = await Promise.all(paths.map(async path => {
+    if (!await exists(path)) return null;
+    try { return await markerIdentity(path); }
+    catch (error) {
+      // A replacement between open and fstat leaves the old handle with zero
+      // links. Reopen once with all the same type, link, size and ACL checks.
+      if (!(error instanceof WalletError && error.code === "wallet_recovery_required")) throw error;
+      return markerIdentity(path);
+    }
+  }));
   return { ids, identity: ids.some(id => id !== null) ? digest(ids) : undefined };
 }
 

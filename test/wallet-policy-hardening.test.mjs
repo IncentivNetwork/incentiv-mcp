@@ -297,3 +297,38 @@ test("disable during the final activation write survives a restart without eithe
   await assert.rejects(reopened.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
   assert.equal(reopened.submissions.length, 0);
 });
+
+test("review tolerates a repeated disable replacing an open marker before stat", async t => {
+  const f = await fixture(t);
+  await f.store.disable();
+  const target = join(f.root, "wallet", "disabled");
+  const { open } = fs;
+  let replaced = false;
+  const mock = t.mock.method(fs, "open", async (path, ...options) => {
+    const handle = await open(path, ...options);
+    if (path === target && !replaced) {
+      replaced = true;
+      await f.store.disable();
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  try {
+    const review = await f.service.review();
+    assert.equal(replaced, true);
+    assert.equal(review.wallet.policy.enabled, false);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  await removeStops(f.root);
+  assert.equal((await f.service.review()).wallet.policy.enabled, false);
+});
+
+test("review still rejects an oversized emergency marker after retry", async t => {
+  const f = await fixture(t);
+  await f.store.disable();
+  await fs.writeFile(join(f.root, "wallet", "disabled"), Buffer.alloc(65_537));
+  await assert.rejects(f.service.review(), { code: "wallet_recovery_required" });
+  assert.equal(await f.store.session(s => s.disabled()), true);
+});

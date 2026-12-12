@@ -51,7 +51,7 @@ export async function setupWallet(service: WalletService, root: string, io: Setu
   if (review) {
     tell(`Existing wallet: ${review.wallet.account}. Setup will keep this account and its history.`);
     if (review.wallet.policy.configured) {
-      const disabled = !review.wallet.policy.enabled || await service.store.session(s => s.disabled());
+      const disabled = !review.wallet.policy.enabled || await service.signingDisabled();
       tell(disabled ? "Signing is disabled. Choose 2 to finish setup." : "The existing wallet policy is active.");
       const action = await answer(ask, tell, `1: reconnect app only; 2: review permissions, back up and enable [${disabled ? "2" : "1"}]: `, value => {
         const choice = value || (disabled ? "2" : "1");

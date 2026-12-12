@@ -638,3 +638,18 @@ test("the setup command prints why it refuses a configuration the server would n
   });
   assert.deepEqual(await readdir(home), []);
 });
+
+test("reconnect persists a stop that arrives after setup's initial review", async t => {
+  const f = await fixture(t);
+  const review = f.service.review.bind(f.service);
+  f.service.review = async () => {
+    const snapshot = await review();
+    await f.store.disable();
+    return snapshot;
+  };
+  const { io, output } = interaction(["1"], "unused");
+  assert.equal((await setupWallet(f.service, f.root, io)).activated, false);
+  assert.match(output.join("\n"), /Signing is disabled/);
+  for (const name of ["disabled", "disabled.pending"]) await rm(join(f.root, "wallet", name));
+  assert.equal((await review()).wallet.policy.enabled, false);
+});
