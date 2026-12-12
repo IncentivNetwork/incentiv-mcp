@@ -307,8 +307,9 @@ Capability approval compares the previous complete configuration to the currentl
 configured proposal. When the only change is the Agent Registry, it derives the
 previous one by removing the registry; otherwise pass it with `--previous`. It verifies all proposed pins/handshake before
 unlocking, requires the administration factor and unchanged displayed review,
-rejects pending signatures and any immutable identity change, and preserves all
-history and consumed spend. The journal records an approved manifest before the
+rejects operations holding the main account nonce and any immutable identity change,
+and preserves all history and consumed spend. Unresolved x402 payments use separate
+nonce lanes. They remain reserved and can still settle after approval. The journal records an approved manifest before the
 envelope activates it; interrupted updates remain retryable. Unsigned approvals
 are cancelled and policy is disabled until reviewed again.
 
