@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { join } from "node:path";
+import { stat } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { canonicalJson, type Config } from "../config.js";
 import { previousImplementationConfig } from "../account-upgrade.js";
@@ -36,6 +37,15 @@ export async function backupWallet(config: Config, store: WalletStore, out: stri
   if (recovery.length < 12) throw new WalletError("policy_denied", "Use a recovery passphrase of at least 12 bytes");
   await store.session(async s => {
     await authorize(s.envelope.policy, administration);
+    // Stop files may be absent when the backup is written, then replaced or
+    // removed during recovery. Compare directory identities to cover aliases.
+    const name = process.platform === "win32" ? basename(out).replace(/[. ]+$/, "") : basename(out);
+    if (/^disabled(?:\.(?:pending|observed|claimed))?$/i.test(name)) {
+      const [parent, wallet] = await Promise.all([dirname(out), s.directory].map(path => stat(path, { bigint: true })));
+      if (parent.dev === wallet.dev && parent.ino === wallet.ino) {
+        throw new WalletError("validation_failed", "This backup path is reserved for emergency stops. Choose a file outside the wallet directory.");
+      }
+    }
     const journal = await Journal.open(s);
     if (journal.data.records.some(r => ownsNonce(r.status))) throw new WalletError("operation_pending", "Reconcile all nonce-owning operations before backup");
     const header = headerSchema.parse({ schemaVersion: 1, kdf: { name: "scrypt", N: 131072, r: 8, p: 1, dkLen: 32, salt: randomBytes(16).toString("base64") }, cipher: { name: "AES-256-GCM", nonce: randomBytes(12).toString("base64") } });

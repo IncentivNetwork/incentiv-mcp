@@ -344,6 +344,25 @@ test("fresh setup verifies a backup before activation, does not send, and repeat
   assert.equal(again.secrets.length, 0); assert.equal(f.submissions.length, 0);
 });
 
+test("setup cannot re-enable after a repeated disable during backup even if the marker disappears", async t => {
+  for (const createdByMcp of [false, true]) {
+    const f = await fixture(t, { existing: true });
+    if (createdByMcp) await f.store.createOrLoad();
+    const { io } = interaction(freshAnswers(), join(f.parent, "backup.json"));
+    const ask = io.ask;
+    io.ask = async label => {
+      if (label.startsWith("Encrypted backup path")) {
+        await f.store.disable();
+        await f.service.latchDisable();
+        for (const name of ["disabled", "disabled.pending"]) await rm(join(f.root, "wallet", name));
+      }
+      return ask(label);
+    };
+    await assert.rejects(setupWallet(f.service, f.root, io), { code: "approval_required" });
+    assert.equal((await f.service.review()).wallet.policy.enabled, false);
+  }
+});
+
 test("failed backup and interrupted activation leave new wallets disabled; resume keeps the same key", async t => {
   const f = await fixture(t, { existing: true });
   const broken = interaction(freshAnswers(), join(f.parent, "missing-parent", "backup.json"));
@@ -457,7 +476,7 @@ test("saving disabled policy preserves restored-copy acknowledgement and existin
   await service.configure(limits, password, false, digest(review.records), false);
   review = await service.review();
   await assert.rejects(service.configure(limits, password, false, digest(review.records)), { code: "policy_denied" });
-  await service.configure(limits, password, true, digest(review.records));
+  await service.configure(limits, password, true, digest(review.records), true, [], review.activationDigest);
   assert.equal((await service.review()).wallet.policy.enabled, true);
 });
 
@@ -618,4 +637,41 @@ test("the setup command prints why it refuses a configuration the server would n
     return true;
   });
   assert.deepEqual(await readdir(home), []);
+});
+
+test("reconnect persists a stop that arrives after setup's initial review", async t => {
+  const f = await fixture(t);
+  const review = f.service.review.bind(f.service);
+  f.service.review = async () => {
+    const snapshot = await review();
+    await f.store.disable();
+    return snapshot;
+  };
+  const { io, output } = interaction(["1"], "unused");
+  assert.equal((await setupWallet(f.service, f.root, io)).activated, false);
+  assert.match(output.join("\n"), /Signing is disabled/);
+  for (const name of ["disabled", "disabled.pending"]) await rm(join(f.root, "wallet", name));
+  assert.equal((await review()).wallet.policy.enabled, false);
+});
+
+test("setup carries a reviewed offline stop through first policy creation and backup", async t => {
+  const f = await fixture(t, { existing: true });
+  await f.store.createOrLoad();
+  await f.store.disable();
+  const { io } = interaction(freshAnswers(), join(f.parent, "first-backup.json"));
+  assert.equal((await setupWallet(f.service, f.root, io)).activated, true);
+  assert.equal(await f.store.session(s => s.disabled()), false);
+});
+
+test("encrypted backups cannot use the wallet's emergency stop filenames", async t => {
+  const f = await fixture(t);
+  for (const name of ["disabled", "disabled.pending", "disabled.observed", "disabled.claimed"]) {
+    const path = join(f.root, "wallet", name);
+    await assert.rejects(backupWallet(MAINNET, f.store, path, password, Buffer.from(recoveryPassword)),
+      { code: "validation_failed" });
+    await assert.rejects(fsp.stat(path), { code: "ENOENT" });
+  }
+  const outside = join(f.parent, "disabled.claimed");
+  await backupWallet(MAINNET, f.store, outside, password, Buffer.from(recoveryPassword));
+  assert.ok((await readFile(outside)).length > 0);
 });

@@ -129,6 +129,9 @@ and native credential APIs do not guarantee complete memory zeroization.
     public.json                 # replaceable display cache
     master.key                  # explicit file-key mode only
     disabled                    # emergency-stop marker, when present
+    disabled.pending            # second stop file until reviewed reactivation
+    disabled.observed           # optional receipt for the last recorded stop
+    disabled.claimed            # interrupted stop removal or upgrade
     operations/
       journal.json              # authenticated atomic history and spend ledger
 ```
@@ -166,13 +169,55 @@ Unverifiable ownership or an abandoned recovery lock requires inspection, not
 automatic deletion. Contention is bounded and can return `wallet_locked`; retrying
 uses the same wallet. The same root lock now serializes wallet sessions, policy
 updates, backup snapshots and transaction/nonce handling. Sends reconcile pending
-records before allocating a nonce. Emergency disable creates its marker without
-waiting for this lock. Sign and relay paths recheck it. The `disable` command
-then saves the authenticated policy as disabled when it can open a verified
-wallet session. Keep the marker if the command reports that it could not save
-the policy. A later status check, x402 check or signing attempt that sees the
-marker in a verified session tries again. After the policy is saved as disabled,
-re-enabling requires the administration passphrase.
+records before allocating a nonce. Emergency disable writes two private files
+without waiting for this lock. Either file blocks signing and relay. This also
+supports older wallets and restored copies that have only `disabled`. The
+command checks the destination paths without walking the changing journal.
+It attempts both writes even if one fails. A partial failure still reports
+an error. Keep any stop file that was written and retry the command.
+
+Keep encrypted backups outside the wallet directory. The backup command
+reserves `disabled`, `disabled.pending`, `disabled.observed` and `disabled.claimed`
+there because stop handling can replace or remove those files.
+
+The CLI then tries to save the disable in the authenticated policy. **Keep
+both files.** If the CLI cannot open a verified session, losing both files
+before the policy is saved can undo the stop. The same applies if a later
+session sees the stop but cannot write the policy. A later status check, policy
+review, activation check, x402 check or signing attempt that sees a new stop
+tries to record it, even before first setup or when signing is already disabled.
+
+Recording a stop reseals the wallet with a fresh nonce. This invalidates earlier
+activation reviews even if both stop files later disappear. After that write,
+`disabled.observed` caches a digest of the nonce and the stop files so repeated
+checks of the same stop can preserve a fresh review. The receipt may remain
+after reactivation. It cannot enable or disable signing on its own. If it is
+missing or damaged while a stop is present, the next check records the stop
+again and replaces it, and the user may need to repeat the review. If a
+verified session cannot read a stop file, it tries to save a disabled policy
+and invalidate prior reviews before reporting the read error.
+
+Each disable writes a random identifier. Older clients and restore write fixed
+text, so a stop they write after a loss would look like one already recorded.
+A session that sees fixed text saves a disabled policy before moving the file,
+checks that it still contains the observed text and creates a fresh identifier
+only if the original path is free. It leaves other stop files alone, so an older
+client can still clear a stop that an older client wrote. If interrupted, leave
+`disabled.claimed` in place. The next stop check restores the primary marker
+without overwriting a newer stop. If the replacement
+fails, the session still refuses, and activation stays refused until the
+replacement succeeds and the wallet is reviewed again. An older client still
+skips its disable when `disabled` already exists.
+
+Re-enable with this version after it writes a stop. An older client sees only
+`disabled`. Its re-enable leaves `disabled.pending`, so an older MCP server may
+sign while a newer session disables the wallet again.
+
+To re-enable, review the wallet again and supply the administration passphrase.
+The review identifies the encrypted policy version and the exact set of stop
+files. Activation saves a disabled policy before removing those files, so an
+interruption during removal leaves signing blocked. A new disable invalidates
+the earlier review, including a pending first setup.
 
 ## Error codes
 
