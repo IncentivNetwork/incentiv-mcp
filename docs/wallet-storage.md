@@ -176,6 +176,10 @@ command checks the destination paths without walking the changing journal.
 It attempts both writes even if one fails. A partial failure still reports
 an error. Keep any stop file that was written and retry the command.
 
+Keep encrypted backups outside the wallet directory. The backup command
+reserves `disabled`, `disabled.pending`, `disabled.observed` and `disabled.claimed`
+there because stop handling can replace or remove those files.
+
 The CLI then tries to save the disable in the authenticated policy. **Keep
 both files.** If the CLI cannot open a verified session, losing both files
 before the policy is saved can undo the stop. The same applies if a later

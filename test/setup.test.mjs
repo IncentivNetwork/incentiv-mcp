@@ -662,3 +662,16 @@ test("setup carries a reviewed offline stop through first policy creation and ba
   assert.equal((await setupWallet(f.service, f.root, io)).activated, true);
   assert.equal(await f.store.session(s => s.disabled()), false);
 });
+
+test("encrypted backups cannot use the wallet's emergency stop filenames", async t => {
+  const f = await fixture(t);
+  for (const name of ["disabled", "disabled.pending", "disabled.observed", "disabled.claimed"]) {
+    const path = join(f.root, "wallet", name);
+    await assert.rejects(backupWallet(MAINNET, f.store, path, password, Buffer.from(recoveryPassword)),
+      { code: "validation_failed" });
+    await assert.rejects(fsp.stat(path), { code: "ENOENT" });
+  }
+  const outside = join(f.parent, "disabled.claimed");
+  await backupWallet(MAINNET, f.store, outside, password, Buffer.from(recoveryPassword));
+  assert.ok((await readFile(outside)).length > 0);
+});
