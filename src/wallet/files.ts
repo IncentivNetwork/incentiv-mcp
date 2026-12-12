@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, realpath, rename, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath, rename, stat, unlink } from "node:fs/promises";
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { dirname, join, resolve } from "node:path";
@@ -154,6 +154,47 @@ export async function readPrivate(path: string, maxBytes = 65_536, permissionsCh
     if (!stat.isFile() || stat.nlink !== 1 || stat.size > maxBytes) throw new WalletError("wallet_recovery_required", "Invalid wallet file type or size");
     return await handle.readFile();
   } finally { await handle.close(); }
+}
+
+/**
+ * Reads an encrypted backup the user supplies. A backup is usually copied from another computer, so it
+ * keeps whatever owner and permissions the copy gave it; its authenticated encryption, not the file's
+ * permissions, protects it. Only a bounded regular file is accepted.
+ */
+export async function readBackupFile(path: string, maxBytes: number): Promise<Buffer> {
+  const invalid = `Backup must be a regular file of at most ${Math.floor(maxBytes / 1_048_576)} MiB`;
+  // Checked before opening, since opening a FIFO or device could block or read without end.
+  try {
+    const found = await stat(path);
+    if (!found.isFile() || found.size > maxBytes) throw new WalletError("backup_authentication_failed", invalid);
+    // A file can be replaced after stat. A FIFO must not block open on POSIX.
+    const handle = await open(path, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NONBLOCK));
+    try {
+      const opened = await handle.stat();
+      if (!opened.isFile() || opened.size > maxBytes) throw new WalletError("backup_authentication_failed", invalid);
+      // Read at most the observed size plus one byte to detect growth without an unbounded read.
+      const bytes = Buffer.allocUnsafe(opened.size + 1);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+        if (bytesRead === 0) break;
+        offset += bytesRead;
+      }
+      if (offset !== opened.size) {
+        bytes.fill(0);
+        throw new WalletError("backup_authentication_failed", "Backup file size changed while reading");
+      }
+      return bytes.subarray(0, offset);
+    } finally { await handle.close(); }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") throw new WalletError("backup_authentication_failed", "Backup file not found");
+    if (code === "ELOOP") throw new WalletError("backup_authentication_failed", invalid);
+    if (code === "EACCES" || code === "EPERM") {
+      throw new WalletError("backup_authentication_failed", "Cannot read the backup file. Check that your user has read access");
+    }
+    throw error;
+  }
 }
 
 export async function readJson(path: string, permissionsChecked = false): Promise<unknown> {

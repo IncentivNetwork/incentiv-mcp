@@ -1,7 +1,7 @@
 import { AGENT_LINK_MIN_SECONDS, MAX_BLOCK_AGE_SECONDS, assertRegistryApproved, isRegistryIntent, registryCapability, linkBlocker } from "../agent-registry.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { BaseError, formatUnits, getAddress } from "viem";
+import { BaseError, ContractFunctionExecutionError, formatUnits, getAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { type Hex } from "viem";
 import { z } from "zod";
@@ -142,7 +142,7 @@ export class WalletService {
     assertCurrentNonce(journal, r, state, "retry this request");
     const validated = validateOperation(this.ctx.config, s.envelope, r.intent, { ...r.operation, signature: "0x" }, { nonce: state.nonce, deployed: state.deployed, hash: r.userOpHash, deadline: r.deadline });
     if (digest(validated.spend) !== digest(r.reservation)) throw new WalletError("wallet_recovery_required", "Operation reservation does not match the signed spend");
-    const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state), used = journal.used();
+    const balances = await this.spendingBalances(journal, this.spendBalanceTokens(limits, r.intent), state), used = journal.used();
     if (r.intent.kind === "revoke_agent_consent") {
       // The spending read can reopen a settled operation.
       if (revocationDraft) {
@@ -675,7 +675,7 @@ export class WalletService {
           await this.chain.verifyRegistry(s.envelope, intent);
         }
         const state = await this.chain.state(s.envelope).catch(snapshotFault);
-        const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state);
+        const balances = await this.spendingBalances(journal, this.spendBalanceTokens(limits, intent), state);
         const previous = mainNonceHolder(journal, state);
         if (previous) throw waitFor(previous);
         if (isRegistryIntent(intent)) assertNoPendingRegistry(journal);
@@ -716,7 +716,7 @@ export class WalletService {
         // The rollback may also have undone the settlement that now holds the rolled-back nonce, so settlements are
         // reconciled at the same snapshot before the wait is described.
         const rolledBack = async (rolled: ChainState) => {
-          await this.spendingBalances(journal, this.balanceTokens(limits), rolled);
+          await this.spendingBalances(journal, this.spendBalanceTokens(limits, intent), rolled);
           assertCurrentNonce(journal, record, rolled, "retry this request");
         };
         // A rollback under the built nonce makes the bundler refuse it, so an exact approval stays usable once that nonce
@@ -758,7 +758,7 @@ export class WalletService {
         if (r.approval && r.approval.expiresAt <= Date.now()) await requireFreshReview(r, "Exact-operation approval expired");
         if (isRegistryIntent(intent)) await this.chain.verifyRegistry(s.envelope, intent, fresh);
         if (kind === "swap") await this.chain.verifySwap(s.envelope, intent, limits, fresh);
-        const freshBalances = await this.spendingBalances(journal, this.balanceTokens(limits), fresh);
+        const freshBalances = await this.spendingBalances(journal, this.spendBalanceTokens(limits, intent), fresh);
         const reopened = mainNonceHolder(journal, fresh);
         if (reopened) throw waitFor(reopened);
         if (isRegistryIntent(intent)) assertNoPendingRegistry(journal);
@@ -1458,7 +1458,7 @@ export class WalletService {
     // The unpaid request can take a while; a settlement rolled back meanwhile must hold its reservation again
     // before the balance is counted, or the restored funds would pay twice.
     const state = await this.chain.state(s.envelope).catch(rethrowSnapshotError);
-    const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state);
+    const balances = await this.spendingBalances(journal, Object.keys(limits.tokens), state);
     assertDeploysOnce(state.deployed, journal);
     // Deployment and fees can change the encoded header. Spend state can make a refused offer affordable.
     const { baseFeePerGas, maxFeePerGas, maxPriorityFeePerGas } = state.fees;
@@ -1636,7 +1636,7 @@ export class WalletService {
     if (state.nonce !== BigInt(r.nonce!)) throw new WalletError("operation_pending", "This payment's nonce lane has moved; check get_agent_operation");
     const validated = validateOperation(this.ctx.config, s.envelope, r.intent, { ...r.operation!, signature: "0x" }, { nonce: state.nonce, deployed: state.deployed, hash: r.userOpHash! });
     if (digest(validated.spend) !== digest(r.reservation)) throw new WalletError("wallet_recovery_required", "Operation reservation does not match the signed spend");
-    const balances = await this.spendingBalances(journal, this.balanceTokens(limits), state).catch(rethrowSendCheckError), used = journal.used();
+    const balances = await this.spendingBalances(journal, Object.keys(limits.tokens), state).catch(rethrowSendCheckError), used = journal.used();
     for (const [token, amount] of Object.entries(pendingReservation(r))) addSpend(used, token, -BigInt(amount));
     const violations = policyViolations(limits, { token: r.intent.token, amount: r.intent.amount, swap: false, slippage: 0, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: r.intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls, x402: { origin: r.intent.x402!.origin, payTo: r.intent.to! } });
     if (violations.length) throw new WalletError("policy_denied", `Local wallet policy no longer allows this payment: ${violations.join(", ")}; ${consequence}`);
@@ -1864,8 +1864,9 @@ export class WalletService {
         : `The seller answered without confirming settlement. ${X402_UNKNOWN_ACTION(r.requestId)}`,
     };
   }
-  private balanceTokens(limits: Limits): string[] {
-    return ["native", ...Object.keys(limits.tokens), ...Object.values(this.ctx.config.manifest.canonicalTokens).map(p => p.address), this.ctx.config.manifest.contracts.wcent.address];
+  private spendBalanceTokens(limits: Limits, { token, gasToken }: Pick<Intent, "token" | "gasToken">): string[] {
+    // Exposure needs every policy-listed balance; sufficiency also needs the exact input and gas assets.
+    return [...Object.keys(limits.tokens), token, gasToken];
   }
   async get() {
     return this.store.session(async s => {
@@ -1874,7 +1875,30 @@ export class WalletService {
       const journal = await Journal.open(s, !s.envelope.policy.configured);
       await this.reconcile(journal);
       const state = await this.chain.state(s.envelope).catch((error: unknown) => { throw rpcOutage(error); }), policy = s.envelope.policy;
-      const balances = await this.chain.balances(s.envelope, policy.configured ? this.balanceTokens(policy.limits) : ["native"]).catch((error: unknown) => { throw rpcOutage(error); });
+      const required = ["native", ...(policy.configured ? Object.keys(policy.limits.tokens).map(token => token.toLowerCase()) : [])];
+      const manifest = this.ctx.config.manifest;
+      const optional = policy.configured
+        ? [...new Set([...Object.values(manifest.canonicalTokens), manifest.contracts.wcent].map(pin => pin.address.toLowerCase()))]
+            .filter(token => !required.includes(token))
+        : [];
+      const [balances, extraBalances] = await Promise.all([
+        this.chain.balances(s.envelope, required).catch((error: unknown) => { throw rpcOutage(error); }),
+        Promise.all(optional.map(async token => {
+          try {
+            const values = await this.chain.balances(s.envelope, [token]);
+            return [token, values[token]] as const;
+          } catch (error) {
+            const outage = rpcOutage(error);
+            if (outage === error && !(error instanceof ContractFunctionExecutionError)) throw error;
+            return [token, undefined] as const;
+          }
+        })),
+      ]);
+      const unavailableBalanceAssets: string[] = [];
+      for (const [token, balance] of extraBalances) {
+        if (balance === undefined) unavailableBalanceAssets.push(token);
+        else balances[token] = balance;
+      }
       const reserved: Spend = {};
       for (const r of journal.data.records.filter(r => ownsNonce(r.status))) for (const [token, amount] of Object.entries(pendingReservation(r))) addSpend(reserved, token, BigInt(amount));
       const spendable = Object.fromEntries(Object.entries(balances).map(([token, amount]) => [token, (BigInt(amount) > BigInt(reserved[token] ?? "0") ? BigInt(amount) - BigInt(reserved[token] ?? "0") : 0n).toString()]));
@@ -1883,7 +1907,7 @@ export class WalletService {
       const disabled = latched || !policy.enabled || await latchDisabled(s);
       // release_approved is retained as a legacy alias for the local signing gate.
       // It never attests to public release review or npm publication.
-      return { ...publicWallet(s.envelope), reason: !policy.configured ? "policy_not_configured" : disabled ? "wallet_disabled" : "operation_required_for_gas_estimate", deployed: state.deployed, balances, entrypoint_gas_deposit_wei: gasDeposit, pending_reservations: reserved, spendable_before_new_gas: spendable, gas_options: policy.configured ? Object.keys(policy.limits.tokens) : [], estimated_max_gas_payment: null, pending_operations: journal.data.records.filter(r => !terminal(r.status)).map(statusResult(s, journal)), candidate_signing_enabled: this.signingEnabled, release_approved: this.signingEnabled, next_action: !policy.configured ? "Run incentiv-mcp setup in your own terminal" : disabled ? "Run incentiv-mcp setup to review permissions, back up and re-enable" : "Provide a transfer or swap intent to check exact transfer-plus-gas readiness" };
+      return { ...publicWallet(s.envelope), reason: !policy.configured ? "policy_not_configured" : disabled ? "wallet_disabled" : "operation_required_for_gas_estimate", deployed: state.deployed, balances, ...(unavailableBalanceAssets.length ? { unavailable_balance_assets: unavailableBalanceAssets } : {}), entrypoint_gas_deposit_wei: gasDeposit, pending_reservations: reserved, spendable_before_new_gas: spendable, gas_options: policy.configured ? Object.keys(policy.limits.tokens) : [], estimated_max_gas_payment: null, pending_operations: journal.data.records.filter(r => !terminal(r.status)).map(statusResult(s, journal)), candidate_signing_enabled: this.signingEnabled, release_approved: this.signingEnabled, next_action: !policy.configured ? "Run incentiv-mcp setup in your own terminal" : disabled ? "Run incentiv-mcp setup to review permissions, back up and re-enable" : "Provide a transfer or swap intent to check exact transfer-plus-gas readiness" };
     });
   }
   async operation(id: string) {
@@ -1946,7 +1970,6 @@ export class WalletService {
       const policyDigest = digest(s.envelope.policy);
       assertApprovalReview(r, policyDigest);
       if (digest(r) !== reviewedDigest) throw new WalletError("approval_required", "Review the current locally validated operation first");
-      if (r.reasons?.includes("exposure_limit")) throw new WalletError("policy_denied", "Change exposure limits interactively or reduce wallet funding first");
       if (liveTest && (r.intent.kind !== "transfer" || r.intent.gasToken !== "native" || r.replacement)) throw new WalletError("policy_denied", "Funded test approval only permits a transfer with native gas and no replacement");
       // Clearing an approval lets send build the request again. Once another request of this wallet held or used its nonce,
       // the agent may already have sent the operation under a new request ID, so the approval is kept and the ID refused.
@@ -1995,7 +2018,7 @@ export class WalletService {
       const fresh = await this.chain.state(s.envelope);
       assertSnapshotNotBehind(fresh, state);
       if (fresh.nonce !== state.nonce || fresh.deployed !== state.deployed) await refuseChangedAccount();
-      const balances = await this.spendingBalances(journal, this.balanceTokens(limits), fresh), used = journal.used();
+      const balances = await this.spendingBalances(journal, this.spendBalanceTokens(limits, r.intent), fresh), used = journal.used();
       const approvalState = retry ? fresh : await this.recheckAccount(s, fresh, refuseChangedAccount);
       // The policy or reviewed deadline may expire while these reads run.
       const approvedAt = Date.now();
@@ -2006,6 +2029,8 @@ export class WalletService {
       // An exact funded-test retry already owns this reservation.
       if (ownsNonce(r.status)) for (const [token, amount] of Object.entries(pendingReservation(r))) addSpend(used, token, -BigInt(amount));
       const assessment = assessPolicy(limits, { ...this.registryPolicy(r.intent), token: r.intent.token, tokenOut: r.intent.tokenOut, amount: r.intent.amount, to: r.intent.to, swap: r.intent.kind === "swap", slippage: r.intent.slippageBps, spend: validated.spend, used, balances, gasCost: validated.gasCost, fee: validated.op.maxFeePerGas, gasUnits: validated.gasUnits, gasToken: r.intent.gasToken, gasCharge: validated.gasCharge, calls: validated.calls });
+      // Saved reviews can carry an exposure reason from older builds or a higher past balance.
+      if (assessment.reasons.includes("exposure_limit")) throw new WalletError("policy_denied", "Change exposure limits interactively or reduce wallet funding first");
       if (liveTest) {
         if (assessment.reasons.length || Object.entries(validated.spend).some(([token, amount]) => BigInt(balances[token] ?? "0") < BigInt(amount))) throw new WalletError("policy_denied", "A funded test must satisfy every policy and balance limit; it cannot approve exceptions");
         if (retry && approvalState.fees.baseFeePerGas > validated.op.maxFeePerGas) throw new WalletError("validation_failed", "Reviewed gas fee no longer covers the current base fee");

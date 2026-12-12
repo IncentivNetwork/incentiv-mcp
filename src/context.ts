@@ -1,4 +1,5 @@
 import {
+  BaseError,
   createPublicClient,
   http,
   formatUnits,
@@ -11,6 +12,7 @@ import type { Config } from "./config.js";
 import { deriveSmartAccount } from "./network.js";
 import { IndexerClient, makeIndexer } from "./indexer.js";
 import { erc20Abi } from "./abi.js";
+import { isTransportFailure } from "./agent-registry.js";
 
 export const NATIVE = "native" as const;
 /** Zero P-256 public key selects the EOA-owner path in the factory. */
@@ -24,7 +26,7 @@ export interface TokenInfo {
   decimals: number;
   /** USD price reported by the explorer, when available. */
   price?: number;
-  /** Holder count, used to disambiguate duplicate symbols. */
+  /** Holder count, reported by the explorer, when available. */
   holders?: number;
 }
 
@@ -84,7 +86,7 @@ export class Ctx {
 
     this.tokenListInflight = (async () => {
       try {
-        const { items } = await this.indexer.listAssets({ max: 5000 });
+        const { items } = await this.indexer.listAssets({ max: 5000, signal: AbortSignal.timeout(5_000) });
         for (const raw of items) {
           const a = raw as Record<string, unknown>;
           const contract = (a.contract || a.assetId) as string | undefined;
@@ -116,12 +118,13 @@ export class Ctx {
   }
 
   /** Resolve authoritative units separately from optional labels. */
-  readAddressToken(address: Address, client = this.client) {
+  readAddressToken(address: Address, client = this.client, blockNumber?: bigint) {
     const key = address.toLowerCase(), listed = this.tokenCache.get(key);
     const token = (async () => {
-      const decimals = this.tokenDecimals.get(key) ?? await client.readContract({ address, abi: erc20Abi, functionName: "decimals" });
+      const cachedDecimals = blockNumber === undefined ? this.tokenDecimals.get(key) : undefined;
+      const decimals = cachedDecimals ?? await client.readContract({ address, abi: erc20Abi, functionName: "decimals", blockNumber });
       if (!Number.isInteger(decimals) || decimals < 0 || decimals > 255) throw new Error("Invalid on-chain token decimals");
-      this.tokenDecimals.set(key, decimals);
+      if (blockNumber === undefined) this.tokenDecimals.set(key, decimals);
       return { ...listed, address, symbol: listed?.symbol ?? "?", name: listed?.name ?? "?", decimals };
     })();
     const withLabels = async (signal?: AbortSignal): Promise<TokenInfo> => {
@@ -132,7 +135,7 @@ export class Ctx {
       }) : undefined;
       const readLabel = (functionName: "symbol" | "name") => {
         if (signal?.aborted) return;
-        const read = labelClient.readContract({ address, abi: erc20Abi, functionName }).catch(() => undefined);
+        const read = labelClient.readContract({ address, abi: erc20Abi, functionName, blockNumber }).catch(() => undefined);
         return expired ? Promise.race([read, expired]) : read;
       };
       const [info, symbol, name] = await Promise.all([
@@ -140,7 +143,7 @@ export class Ctx {
       ]);
       const labelled = { ...info, symbol: symbol ?? "?", name: name ?? "?" };
       // Pricing or label reads can outlast an explorer refresh. Keep the newer entry.
-      if (symbol !== undefined && name !== undefined && this.tokenCache.get(key) === listed) {
+      if (blockNumber === undefined && symbol !== undefined && name !== undefined && this.tokenCache.get(key) === listed) {
         this.tokenCache.set(key, labelled);
       }
       return labelled;
@@ -158,57 +161,78 @@ export class Ctx {
       if (loadExplorer && !this.tokenCache.has(trimmed.toLowerCase())) await this.loadTokenList();
       return this.readAddressToken(getAddress(trimmed), client).withLabels();
     }
-    // Canonical addresses win outright; the open token list contains duplicates.
-    await this.loadTokenList();
-    const canonical = this.config.manifest.canonicalTokens[trimmed.toUpperCase()];
-    if (canonical) return this.resolveToken(canonical.address);
-    let matches = [...this.tokenCache.values()].filter(
-      (t) => t.symbol.toUpperCase() === trimmed.toUpperCase(),
+    const symbol = trimmed.toUpperCase();
+    // An empty query would list every token rather than search for one.
+    if (!symbol) throw new TokenSymbolError("unknown", "Pass a token symbol or the token's 0x address.");
+    const { canonicalTokens, contracts } = this.config.manifest;
+    const canonical = symbol === "WCENT" ? contracts.wcent : canonicalTokens[symbol];
+    if (canonical) return this.resolveToken(canonical.address, { loadExplorer, client });
+
+    // The catalog cache may omit tokens beyond its limit, and a prior address lookup can populate it.
+    // Confirm a noncanonical symbol with a fresh targeted search before using it in an operation.
+    const searchLimit = 50;
+    const unverifiable = () => new TokenSymbolError(
+      "unverifiable",
+      `Could not verify a unique address for token symbol "${ref}". Confirm the token's 0x address with the user and pass it directly.`,
     );
-    if (matches.length === 0) {
-      // Token search covers entries beyond what the cache loaded.
-      try {
-        const { items } = await this.indexer.listAssets({ q: trimmed, max: 50 });
-        for (const raw of items) {
-          const a = raw as Record<string, unknown>;
-          const contract = (a.contract || a.assetId) as string | undefined;
-          if (contract && isAddress(contract) && String(a.symbol ?? "").toUpperCase() === trimmed.toUpperCase()) {
-            // One bad candidate must not abort the rest.
-            try {
-              matches.push(await this.resolveToken(contract));
-            } catch {
-              /* skip this candidate */
-            }
-          }
-        }
-      } catch {
-        /* fall through to the error below */
-      }
+    const search = await this.indexer.listAssets({
+      q: trimmed, type: "ERC20", max: searchLimit + 1, requireCompletePages: true, signal: AbortSignal.timeout(10_000),
+    }).catch(() => { throw unverifiable(); });
+    // A cut-off search can miss a contract with this symbol, so neither a match nor a candidate list is complete.
+    if (search.items.length > searchLimit) throw unverifiable();
+
+    const matches = new Map<Address, (typeof search.items)[number]>();
+    for (const candidate of search.items) {
+      if (String(candidate.symbol ?? "").toUpperCase() !== symbol) continue;
+      const contract = candidate.contract || candidate.assetId;
+      if (typeof contract !== "string" || !isAddress(contract)) throw unverifiable();
+      matches.set(getAddress(contract), candidate);
     }
-    if (matches.length === 0) {
-      throw new Error(
+    const addresses = new Set(matches.keys());
+    for (const token of this.tokenCache.values()) {
+      if (token.address !== NATIVE && token.symbol.toUpperCase() === symbol) addresses.add(getAddress(token.address));
+    }
+    if (addresses.size === 0) {
+      throw new TokenSymbolError(
+        "unknown",
         `Unknown token "${ref}". Use list_assets to see available tokens, or pass the token's 0x address.`,
       );
     }
-    if (matches.length > 1) {
-      // Resolve only when one candidate dominates by holder count; otherwise
-      // refuse, since picking wrong means sending to the wrong token.
-      const byHolders = [...matches].sort((a, b) => (b.holders ?? 0) - (a.holders ?? 0));
-      const top = byHolders[0].holders ?? 0;
-      const next = byHolders[1].holders ?? 0;
-      if (top > 0 && top >= next * 10) return this.resolveToken(byHolders[0].address);
-      throw new Error(
-        `Token symbol "${ref}" is ambiguous on Incentiv: ${byHolders
-          .map((m) => `${m.symbol} (${m.name}) at ${m.address}${m.holders !== undefined ? ` [${m.holders} holders]` : ""}`)
-          .join("; ")}. Pass the 0x address instead.`,
+    if (addresses.size > 1) {
+      const candidates = [...addresses].sort();
+      throw new TokenSymbolError(
+        "ambiguous",
+        `Token symbol "${ref}" is ambiguous on Incentiv: ${candidates.join(", ")}. Confirm the address with the user, then pass it directly.`,
+        candidates,
       );
     }
-    return this.resolveToken(matches[0].address);
+    // A token known only from the cache is missing from the search, so the search cannot confirm it.
+    if (matches.size === 0) throw unverifiable();
+    const [address, candidate] = matches.entries().next().value!;
+    // Explorer metadata can lag a contract update. Check the selected address's symbol before using it.
+    // An RPC failure is reported as itself, since retrying can succeed. A contract that rejects the read, or answers
+    // with something other than a string (some older tokens return bytes32), cannot be verified.
+    const actualSymbol = await client.readContract({ address, abi: erc20Abi, functionName: "symbol" }).catch((error: unknown) => {
+      throw error instanceof BaseError && !isTransportFailure(error) ? unverifiable() : error;
+    });
+    if (typeof actualSymbol !== "string" || actualSymbol.toUpperCase() !== symbol) throw unverifiable();
+    const info = await this.readAddressToken(address, client).token;
+    return {
+      ...info,
+      symbol: actualSymbol,
+      name: typeof candidate.name === "string" && candidate.name ? candidate.name : info.name,
+      price: typeof candidate.price === "number" && candidate.price > 0 ? candidate.price : info.price,
+      holders: candidate.totalHolders ?? info.holders,
+    };
   }
 
   /** Token discovery metadata; resolve a token before using its units. */
   async knownTokens(): Promise<TokenInfo[]> {
     await this.loadTokenList();
+    return this.cachedTokens();
+  }
+
+  cachedTokens(): TokenInfo[] {
     return [...this.tokenCache.values()];
   }
 
@@ -220,6 +244,18 @@ export class Ctx {
   }
   explorerAddress(addr: string): string {
     return `${this.config.endpoints.explorerUrl}/address/${addr}`;
+  }
+}
+
+/** A symbol that no contract has, that several share, or whose lookup could not verify a single address. */
+export class TokenSymbolError extends Error {
+  constructor(
+    readonly reason: "unknown" | "ambiguous" | "unverifiable",
+    message: string,
+    readonly candidates: Address[] = [],
+  ) {
+    super(message);
+    this.name = "TokenSymbolError";
   }
 }
 

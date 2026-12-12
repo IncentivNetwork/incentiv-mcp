@@ -24,7 +24,7 @@ other copy of that same account before enabling it.
 ## Custody and permissions
 
 The default wrapping-key backend is the native OS credential store through the
-exact dependency `@napi-rs/keyring@2.1.0`: Windows Credential Manager, macOS
+exact dependency `@napi-rs/keyring@2.1.2`: Windows Credential Manager, macOS
 Keychain, or Linux Secret Service. Linux explicitly requests Secret Service;
 there is no implicit fallback to the transient kernel keyring or a file.
 An unavailable or locked service returns `wallet_locked`.
@@ -388,7 +388,9 @@ Backup refuses while any operation owns a nonce. The portable bundle encrypts
 the envelope, wrapping key and complete authenticated journal using scrypt
 `N=131072,r=8,p=1,dkLen=32` and AES-256-GCM with fresh salt/nonce. It is reloaded,
 decrypted and rederived before success is reported. It never overwrites an output
-file. Restore refuses any existing wallet evidence, rechecks the network, uses
+file. Restore reads the backup as any regular file of at most 24 MiB, whatever
+its owner or permissions, since a copy from another computer rarely keeps them;
+its encryption protects it. Restore refuses any existing wallet evidence, rechecks the network, uses
 new local wrapping custody and the atomic creation protocol, and starts disabled.
 Unsigned approvals are cancelled while preserving request IDs. Re-enable requires
 acknowledging that source copies are disabled or destroyed and reconciling history
