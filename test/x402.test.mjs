@@ -5289,12 +5289,14 @@ test("a payment skips listing JSON that cannot be serialized", async t => {
   assert.equal((await f.records())[0].x402Extensions, undefined);
 });
 
-test("a seller on the stock x402 middleware accepts the repeated extensions, and the facilitator's catalog lists its route", async t => {
+/** A seller on the stock `@x402/express` middleware whose facilitator settles into `@incentiv/x402`'s own catalog. */
+async function stockSeller(t, routes) {
   const { once } = await import("node:events");
+  const { request } = await import("node:http");
   const express = (await import("express")).default;
   const { x402ResourceServer } = await import("@x402/core/server");
   const { paymentMiddleware } = await import("@x402/express");
-  const { bazaarResourceServerExtension, declareDiscoveryExtension } = await import("@x402/extensions/bazaar");
+  const { bazaarResourceServerExtension } = await import("@x402/extensions/bazaar");
   const { privateKeyToAccount } = await import("viem/accounts");
   const merchant = privateKeyToAccount(`0x${"42".repeat(32)}`);
   const catalog = new incentiv.Catalog(undefined, Date.now, () => {});
@@ -5312,32 +5314,99 @@ test("a seller on the stock x402 middleware accepts the repeated extensions, and
   resourceServer.registerExtension(bazaarResourceServerExtension);
   resourceServer.registerExtension(incentiv.createMerchantListingExtension(merchant.address, data => merchant.signTypedData(data), "https://api.example.com"));
   const app = express();
-  app.use(paymentMiddleware({
-    "GET /forecast/:city": {
-      resource: "https://api.example.com/forecast/kyiv",
-      accepts: [{ scheme: X402_SCHEME, network: X402_NETWORK, payTo: merchant.address, price: "$0.01", maxTimeoutSeconds: 120 }],
-      extensions: { "incentiv-listing": {}, ...declareDiscoveryExtension({ output: { example: { tempC: 21 } } }) },
-    },
-  }, resourceServer));
-  app.get("/forecast/:city", (_req, res) => res.json({ tempC: 21 }));
+  // The resource each 402 names is the URL the wallet asked for: its Host and https, as a TLS proxy forwards them.
+  app.set("trust proxy", "loopback");
+  app.use(paymentMiddleware(routes(merchant.address), resourceServer));
+  app.get("/*path", (req, res) => res.json({ path: req.path, ...(Object.keys(req.query).length ? { query: req.query } : {}) }));
   const listener = app.listen(0, "127.0.0.1");
   await once(listener, "listening");
   t.after(() => { listener.closeAllConnections(); listener.close(); });
   const base = `http://127.0.0.1:${listener.address().port}`;
 
-  const f = await x402Fixture(t);
+  const f = await x402Fixture(t), payments = [];
   f.service.http = async req => {
-    const response = await fetch(base + new URL(req.url).pathname, { method: req.method, headers: req.headers });
-    return { status: response.status, headers: Object.fromEntries(response.headers), body: Buffer.from(await response.arrayBuffer()), truncated: false };
+    const signature = Object.entries(req.headers).find(([name]) => name.toLowerCase() === "payment-signature")?.[1];
+    if (signature) payments.push(decodePaymentSignatureHeader(signature));
+    // node:http, since fetch replaces the Host header.
+    const url = new URL(req.url);
+    const sent = request(base + url.pathname + url.search, { method: req.method, headers: { ...req.headers, host: url.host, "x-forwarded-proto": url.protocol.slice(0, -1) } });
+    sent.end(req.body);
+    const [response] = await once(sent, "response");
+    const chunks = [];
+    for await (const chunk of response) chunks.push(chunk);
+    // The transport's headers are strings, as the wallet's own client joins repeated ones.
+    const headers = Object.fromEntries(Object.entries(response.headers).filter(([, value]) => value !== undefined).map(([name, value]) => [name, Array.isArray(value) ? value.join(", ") : value]));
+    return { status: response.statusCode, headers, body: Buffer.concat(chunks), truncated: false };
   };
-  const paid = await f.service.payX402({ url: "https://api.example.com/forecast/kyiv", max_amount: "0.01", request_id: randomUUID() });
+  return { f, merchant, catalog, recorded, payments };
+}
+
+test("a seller on the stock x402 middleware accepts the repeated extensions, and the facilitator's catalog lists its route", async t => {
+  const { declareDiscoveryExtension } = await import("@x402/extensions/bazaar");
+  const { f, merchant, catalog, recorded, payments } = await stockSeller(t, payTo => ({
+    "GET /forecast/:city": {
+      accepts: [{ scheme: X402_SCHEME, network: X402_NETWORK, payTo, price: "$0.01", maxTimeoutSeconds: 120 }],
+      extensions: { "incentiv-listing": {}, ...declareDiscoveryExtension({ output: { example: { tempC: 21 } } }) },
+    },
+  }));
+  const paid = await f.service.payX402({ url: "https://api.example.com/forecast/kyiv?units=metric", max_amount: "0.01", request_id: randomUUID() });
   assert.equal(paid.status, "submitted");
   assert.equal(paid.settlement.success, true);
-  assert.deepEqual(JSON.parse(paid.content.text), { tempC: 21 });
+  assert.deepEqual(JSON.parse(paid.content.text), { path: "/forecast/kyiv", query: { units: "metric" } });
+  assert.deepEqual(payments.map(p => p.resource.url), ["https://api.example.com/forecast/kyiv?units=metric"]);
   assert.deepEqual(recorded.map(r => r.status), ["success"]);
   const [listing] = catalog.list({}).items;
   assert.equal(listing.resource, "https://api.example.com/forecast/:city");
   assert.equal(listing.accepts[0].payTo, merchant.address);
+  assert.equal(incentiv.isDynamicallyPriced(listing), false);
+});
+
+test("payments of different quotes to a dynamically priced route keep its one catalog listing", async t => {
+  const { declareDiscoveryExtension } = await import("@x402/extensions/bazaar");
+  // Priced per second of audio, read from the path, so the paid retry quotes the same amount as its 402.
+  const price = async context => `$${(Number(context.path.split("/").pop()) * 0.001).toFixed(3)}`;
+  const { f, catalog, recorded, payments } = await stockSeller(t, payTo => ({
+    "GET /transcribe/:seconds": {
+      accepts: [{ scheme: X402_SCHEME, network: X402_NETWORK, payTo, price, maxTimeoutSeconds: 120 }],
+      extensions: { ...declareDiscoveryExtension({ output: { example: { text: "Hello" } } }), ...incentiv.declareMerchantListing({ pricing: "dynamic" }) },
+    },
+  }));
+  // A deployed account, so the second payment does not wait for the first to deploy it.
+  const state = f.chain.state;
+  f.chain.state = async (...a) => ({ ...(await state(...a)), deployed: true });
+  for (const seconds of [10, 20]) {
+    const paid = await f.service.payX402({ url: `https://api.example.com/transcribe/${seconds}`, max_amount: "0.02", request_id: randomUUID() });
+    assert.equal(paid.status, "submitted");
+    assert.equal(paid.settlement.success, true);
+    assert.deepEqual(JSON.parse(paid.content.text), { path: `/transcribe/${seconds}` });
+  }
+  assert.deepEqual(payments.map(p => [p.resource.url, p.accepted.amount]), [["https://api.example.com/transcribe/10", "10000"], ["https://api.example.com/transcribe/20", "20000"]]);
+  for (const p of payments) assert.equal(p.extensions["incentiv-listing"].info.pricing, "dynamic");
+  assert.deepEqual(recorded.map(r => r.status), ["success", "success"]);
+  const items = catalog.list({}).items;
+  assert.equal(items.length, 1);
+  assert.equal(items[0].resource, "https://api.example.com/transcribe/:seconds");
+  assert.equal(incentiv.isDynamicallyPriced(items[0]), true);
+  assert.equal(items[0].accepts[0].amount, "20000", "the listing shows the last amount paid");
+
+  // discover_x402_resources reads the catalog's own entry as priced per request, from both the listing and a
+  // search; a fixed-price entry is not.
+  const fixed = { ...items[0], resource: "https://api.example.com/forecast/kyiv", extensions: { bazaar: items[0].extensions.bazaar } };
+  const served = body => async () => ({ status: 200, headers: {}, body: Buffer.from(JSON.stringify(body)), truncated: false });
+  const listed = await discoverResources(MAINNET, served({ items: [items[0], fixed] }), {});
+  assert.deepEqual(listed.resources.map(r => [r.listed_price, r.dynamic_price]), [["0.02 USDC", true], ["0.02 USDC", undefined]]);
+  assert.match(listed.note, /dynamic_price/);
+  const search = catalog.search({ query: "transcribe" });
+  assert.equal(search.resources.length, 1);
+  const searched = await discoverResources(MAINNET, served(search), { query: "transcribe" });
+  assert.deepEqual(searched.resources.map(r => [r.url, r.listed_price, r.dynamic_price]), [["https://api.example.com/transcribe/:seconds", "0.02 USDC", true]]);
+});
+
+test("discovery marks only the signed dynamic-pricing form as priced per request", async () => {
+  const listed = listing => ({ resource: URL_, accepts: [requirements], extensions: { "incentiv-listing": listing } });
+  const items = [{ info: { pricing: "dynamic" } }, { pricing: "dynamic" }, { info: { pricing: "fixed" } }, { info: {} }, "dynamic", null].map(listed);
+  const found = await discoverResources(MAINNET, async () => ({ status: 200, headers: {}, body: Buffer.from(JSON.stringify({ items })), truncated: false }), {});
+  assert.deepEqual(found.resources.map(r => r.dynamic_price), [true, undefined, undefined, undefined, undefined, undefined]);
 });
 
 test("discovery marks listings whose URL is a route template", async () => {
