@@ -129,6 +129,7 @@ and native credential APIs do not guarantee complete memory zeroization.
     public.json                 # replaceable display cache
     master.key                  # explicit file-key mode only
     disabled                    # emergency-stop marker, when present
+    disabled.pending            # second stop file until reviewed reactivation
     operations/
       journal.json              # authenticated atomic history and spend ledger
 ```
@@ -166,15 +167,22 @@ Unverifiable ownership or an abandoned recovery lock requires inspection, not
 automatic deletion. Contention is bounded and can return `wallet_locked`; retrying
 uses the same wallet. The same root lock now serializes wallet sessions, policy
 updates, backup snapshots and transaction/nonce handling. Sends reconcile pending
-records before allocating a nonce. Emergency disable creates its marker without
-waiting for this lock. Sign and relay paths recheck it. The `disable` command
-then saves the authenticated policy as disabled when it can open a verified
-wallet session. Keep the marker if the command reports that it could not save
-the policy. A later status check, policy review, activation check, x402 check or
-signing attempt that sees the marker in a verified session tries again. After
-the policy is saved as disabled, re-enabling requires the administration
-passphrase. Each successful disable write invalidates earlier activation
-reviews, including a pending first setup. Review again before enabling.
+records before allocating a nonce. Emergency disable writes two private files
+without waiting for this lock. Either file blocks signing and relay. This also
+supports older wallets and restored copies that have only `disabled`. The
+command checks the destination paths without walking the changing journal.
+
+The CLI then tries to save the disable in the authenticated policy. **Keep
+both files.** If the CLI cannot open a verified session, losing both files
+before the policy is saved can undo the stop. A later status check, policy
+review, activation check, x402 check or signing attempt that sees a marker
+on an enabled wallet tries to save the disable again.
+
+To re-enable, review the wallet again and supply the administration passphrase.
+The review identifies the encrypted policy version and the exact set of stop
+files. Activation saves a disabled policy before removing those files, so an
+interruption during removal leaves signing blocked. A new disable invalidates
+the earlier review, including a pending first setup.
 
 ## Error codes
 

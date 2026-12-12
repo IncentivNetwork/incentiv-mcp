@@ -373,3 +373,55 @@ test("concurrent processes converge on one wallet; a crashed creator resumes the
   assert.equal(recovered.account, JSON.parse(original).account);
   assert.equal(await readFile(join(crash.root, "wallet", "wallet.json"), "utf8"), original);
 });
+
+test("emergency disable survives a concurrent journal rename", async t => {
+  const f = await fixture(t);
+  const store = f.store();
+  await store.createOrLoad();
+  const operations = join(f.root, "wallet", "operations");
+  const temporary = join(operations, `.commit-${randomUUID()}.tmp`);
+  await writeNew(temporary, "in flight");
+  const journal = join(operations, "journal.json");
+  const marker = join(f.root, "wallet", "disabled");
+  const { readdir, rename } = fs;
+  // Commit during enumeration on the old path, or just before publication on the new one.
+  const commit = async () => { if (await exists(temporary)) await rename(temporary, journal); };
+  const listing = t.mock.method(fs, "readdir", async (path, ...options) => {
+    const entries = await readdir(path, ...options);
+    if (path === operations) await commit();
+    return entries;
+  });
+  const publishing = t.mock.method(fs, "rename", async (from, to) => {
+    if (to === marker) await commit();
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    await store.disable();
+    assert.equal(await exists(marker), true);
+    assert.equal(await readFile(journal, "utf8"), "in flight");
+  } finally {
+    listing.mock.restore();
+    publishing.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("emergency disable still rejects unsafe directories and linked marker destinations", async t => {
+  const f = await fixture(t);
+  await f.store().createOrLoad();
+  const directory = join(f.root, "wallet");
+  const external = join(f.parent, "other");
+  await writeNew(external, "unchanged");
+  for (const name of ["disabled", "disabled.pending"]) {
+    const marker = join(directory, name);
+    await link(external, marker);
+    await assert.rejects(f.store().disable(), { code: "wallet_path_unsafe" });
+    assert.equal(await readFile(external, "utf8"), "unchanged");
+    await unlink(marker);
+  }
+  if (process.platform !== "win32") {
+    await chmod(directory, 0o755);
+    await assert.rejects(f.store().disable(), { code: "wallet_permissions_invalid" });
+  }
+});

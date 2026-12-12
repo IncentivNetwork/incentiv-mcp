@@ -6,7 +6,7 @@ import { assertWalletNetwork, NetworkError, verifyWalletSession, type NetworkSco
 import { walletProfile } from "../wallet-profile.js";
 import { assertImplementationUpgrade } from "../account-upgrade.js";
 import { nativeCredentials, type CredentialStore } from "./credentials.js";
-import { exists, isExists, isMissing, prepareRoot, privateDirectory, readJson, readPrivate, renameWalletPath, replacePublic, syncDirectory, verifyTree, writeNew } from "./files.js";
+import { exists, isExists, isMissing, prepareRoot, privateDirectory, readJson, readPrivate, renameWalletPath, replacePublic, syncDirectory, verifyPaths, verifyTree, writeNew } from "./files.js";
 import { creationLock } from "./lock.js";
 import { authenticateWallet, bindingSchema, generateOwnerKey, manifestApproval, parseEnvelope, publicWallet, sealWallet, unlockWallet, WalletError, type WalletBinding, type WalletEnvelope } from "./keystore.js";
 import { replacePrivate, removeOwned } from "./files.js";
@@ -69,6 +69,47 @@ export function localWalletStore(config: Config, profile = "default"): WalletSto
 
 function equalKeys(a: Buffer, b: Buffer): boolean { return a.length === b.length && timingSafeEqual(a, b); }
 
+// The original path remains readable by older clients. A second private copy
+// keeps a completed offline stop enforceable if either file is lost before latch.
+const stopPaths = (directory: string) => [join(directory, "disabled"), join(directory, "disabled.pending")];
+
+async function publishStop(path: string, id: string) {
+  try { await replacePrivate(path, id); }
+  catch (error) {
+    // A concurrent activation may claim the previous file during permission checks.
+    const lostDuringAclCheck = process.platform === "win32" && error instanceof WalletError
+      && error.code === "wallet_permissions_invalid" && !await exists(path);
+    if (!isMissing(error) && !lostDuringAclCheck) throw error;
+    await replacePrivate(path, id);
+  }
+}
+
+const markerIdentity = async (path: string) => digest((await readPrivate(path)).toString("hex"));
+
+async function readStops(paths: string[]) {
+  const ids = await Promise.all(paths.map(async path => await exists(path) ? markerIdentity(path) : null));
+  return { ids, identity: ids.some(id => id !== null) ? digest(ids) : undefined };
+}
+
+async function clearStops(directory: string, paths: string[], reviewed: string, assertOwned: () => Promise<void>) {
+  const changed = () => new WalletError("approval_required", "Wallet disabled again. Review permissions before re-enabling");
+  const { ids, identity } = await readStops(paths);
+  if (identity !== reviewed) throw changed();
+  for (const [i, path] of paths.entries()) {
+    if (ids[i] === null) continue;
+    await assertOwned();
+    // Claim before comparing. Never unlink a live path that a new disable can replace.
+    const claimed = join(directory, `.commit-${randomUUID()}.tmp`);
+    await renameWalletPath(path, claimed, assertOwned);
+    try {
+      if (await markerIdentity(claimed) !== ids[i]) {
+        await writeNew(path, randomUUID()).catch(error => { if (!isExists(error)) throw error; });
+        throw changed();
+      }
+    } finally { await removeOwned(claimed); }
+  }
+}
+
 /** No filesystem/credential access until explicitly called; never returns secret material. */
 export class WalletStore {
   private readonly config: Config;
@@ -130,10 +171,11 @@ export class WalletStore {
   async disable(): Promise<void> {
     const directory = join(this.deps.root, "wallet");
     if (!await exists(directory)) throw new WalletError("keystore_missing", "No wallet exists");
-    await verifyTree(this.deps.root);
-    // Independent of the transaction lock: an in-flight builder sees this before signing/submitting.
-    // Even a repeated disable must supersede an administrator's earlier review.
-    await replacePrivate(join(directory, "disabled"), randomUUID());
+    // Only inspect the directories we traverse and the destinations we replace.
+    // A journal commit or lock release can remove unrelated entries during a tree walk.
+    await verifyPaths([this.deps.root, directory]);
+    const id = randomUUID();
+    for (const path of stopPaths(directory)) await publishStop(path, id);
   }
 
   async restore(snapshot: RestoreSnapshot) {
@@ -317,10 +359,10 @@ export class WalletStore {
         await replacePublic(join(target, "public.json"), canonicalJson(result), { beforeRetry: lock.assertOwned });
         await checkpoint("public_cache_written");
         if (work) {
-          const disabledPath = join(target, "disabled");
+          const stops = stopPaths(target);
           const session: WalletSession = {
             directory: target, envelope, wrappingKey: key, assertOwned: lock.assertOwned, checkpoint,
-            disabled: () => exists(disabledPath),
+            disabled: async () => await exists(stops[0]) || await exists(stops[1]),
             savePolicy: async (policy) => {
               await lock.assertOwned();
               const owner = unlockWallet(authenticationConfig, session.envelope, key);
@@ -333,22 +375,10 @@ export class WalletStore {
                 authenticationConfig = this.config;
               } finally { owner.fill(0); }
             },
-            disableDigest: async () => await exists(disabledPath) ? digest((await readPrivate(disabledPath)).toString("hex")) : undefined,
+            disableDigest: async () => (await readStops(stops)).identity,
             clearDisabled: async reviewed => {
-              await lock.assertOwned();
               if (session.envelope.policy.enabled) throw new WalletError("wallet_locked", "Disable the policy before clearing its marker");
-              // Claim the file atomically before checking its identity. Another disable can replace
-              // the marker without the session lock. Never unlink the live path after comparing.
-              const claimed = join(target, `.commit-${randomUUID()}.tmp`);
-              await renameWalletPath(disabledPath, claimed, lock.assertOwned);
-              try {
-                if (digest((await readPrivate(claimed)).toString("hex")) !== reviewed) {
-                  // Preserve the newer stop even for a stale review of an already-disabled policy.
-                  // A still newer marker at the live path always wins.
-                  await writeNew(disabledPath, randomUUID()).catch(error => { if (!isExists(error)) throw error; });
-                  throw new WalletError("approval_required", "Wallet disabled again. Review permissions before re-enabling");
-                }
-              } finally { await removeOwned(claimed); }
+              await clearStops(target, stops, reviewed, lock.assertOwned);
             },
           };
           return await work(session);

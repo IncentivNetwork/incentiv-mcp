@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
-import { rm } from "node:fs/promises";
+import fs, { rm } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { digest } from "../src/wallet/journal.ts";
 import { fixture, args, password, limits } from "../scripts/wallet-pipeline-fixture.mjs";
@@ -13,13 +14,18 @@ import { broadcastRawTx } from "../src/eoa.ts";
 import { WalletChain } from "../src/wallet/chain.ts";
 import { remoteClient } from "../src/bridge.ts";
 
+// Exercise the authenticated latch independently of either on-disk stop.
+async function removeStops(root) {
+  for (const name of ["disabled", "disabled.pending"]) await rm(join(root, "wallet", name));
+}
+
 test("deleting the emergency-disable marker does not resume signing", async t => {
   const f = await fixture(t);
   assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
   await f.store.disable();
   await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
   assert.equal(await f.store.session(async s => s.envelope.policy.enabled), false);
-  await rm(join(f.root, "wallet", "disabled"));
+  await removeStops(f.root);
   await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
   assert.equal(f.submissions.length, 1);
 });
@@ -28,7 +34,7 @@ test("the disable command records the disable in the policy when it can", async 
   const f = await fixture(t);
   await f.store.disable();
   assert.equal(await f.service.latchDisable(), true);
-  await rm(join(f.root, "wallet", "disabled"));
+  await removeStops(f.root);
   await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
 });
 
@@ -54,7 +60,7 @@ test("a wallet status check that sees the marker records the disable", async t =
   const f = await fixture(t);
   await f.store.disable();
   assert.equal((await f.service.get()).reason, "wallet_disabled");
-  await rm(join(f.root, "wallet", "disabled"));
+  await removeStops(f.root);
   assert.equal(await f.store.session(async s => s.envelope.policy.enabled), false);
 });
 
@@ -74,7 +80,7 @@ test("a status check records a disable started during its RPC reads", async t =>
     return gasDeposit(...args);
   };
   assert.equal((await f.service.get()).reason, "wallet_disabled");
-  await rm(join(f.root, "wallet", "disabled"));
+  await removeStops(f.root);
   assert.equal(await f.store.session(async s => s.envelope.policy.enabled), false);
 });
 
@@ -134,7 +140,7 @@ test("a disable that cannot take the policy lock survives concurrent activation"
     await assert.rejects(activate(review), { code: "approval_required" });
     f.chain.state = state;
     assert.equal(await f.store.session(s => s.disabled()), true);
-    if (!repeated) await rm(join(f.root, "wallet", "disabled"));
+    if (!repeated) await removeStops(f.root);
     await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
     assert.equal(f.submissions.length, 0);
     await activate(await f.service.review());
@@ -162,7 +168,7 @@ test("a review from before a latched disable cannot enable signing after marker 
   const stale = await f.service.review();
   await f.store.disable();
   await f.service.latchDisable();
-  await rm(join(f.root, "wallet", "disabled"));
+  await removeStops(f.root);
   const activate = review => f.service.configure(limits, password, false, digest(review.records), true, [], review.activationDigest);
   await assert.rejects(activate(stale), { code: "approval_required" });
   await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
@@ -176,7 +182,7 @@ test("repeating a latched disable invalidates an already-disabled review even af
   const stale = await f.service.review();
   await f.store.disable();
   await f.service.latchDisable();
-  await rm(join(f.root, "wallet", "disabled"));
+  await removeStops(f.root);
   const activate = review => f.service.configure(limits, password, false, digest(review.records), true, [], review.activationDigest);
   await assert.rejects(f.service.configure(limits, password, false, digest(stale.records)), { code: "approval_required" });
   await assert.rejects(activate(stale), { code: "approval_required" });
@@ -189,7 +195,7 @@ test("review records a marker left by a disable that could not take the lock", a
   const f = await fixture(t);
   await f.store.disable();
   const review = await f.service.review();
-  await rm(join(f.root, "wallet", "disabled"));
+  await removeStops(f.root);
   await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
   assert.equal(review.wallet.policy.enabled, false);
   assert.equal(f.submissions.length, 0);
@@ -201,10 +207,93 @@ test("a disable before first configuration invalidates the initial policy review
   const stale = await f.service.review();
   await f.store.disable();
   assert.equal(await f.service.latchDisable(), false);
-  await rm(join(f.root, "wallet", "disabled"));
+  await removeStops(f.root);
   const activate = review => f.service.configure(limits, password, false, digest(review.records), true, [], review.activationDigest);
   await assert.rejects(activate(stale), { code: "approval_required" });
   assert.equal((await f.service.review()).wallet.policy.configured, false);
   await activate(await f.service.review());
   assert.equal((await f.service.review()).wallet.policy.enabled, true);
+});
+
+// Model a completed marker write with no verified session (lock timeout or offline CLI).
+// Reopen the wallet after marker loss, then try both a stale and a fresh authorization.
+for (const initial of ["enabled", "disabled", "unconfigured"]) for (const lost of ["disabled", "disabled.pending"]) {
+  test(`an offline disable survives loss of ${lost} from an initially ${initial} wallet`, async t => {
+    const f = await fixture(t, { existing: initial === "unconfigured" });
+    if (initial === "unconfigured") await f.store.createOrLoad();
+    if (initial === "disabled") await f.service.latchDisable();
+    const stale = await f.service.review();
+    await f.store.disable();
+    await rm(join(f.root, "wallet", lost));
+    const reopened = await fixture(t, { root: f.root, existing: true });
+    const activate = review => reopened.service.configure(limits, password, false, digest(review.records), true, [], review.activationDigest);
+    if (initial === "enabled") {
+      await assert.rejects(reopened.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
+      assert.equal(reopened.submissions.length, 0);
+    }
+    await assert.rejects(activate(stale), { code: "approval_required" });
+    await activate(await reopened.service.review());
+    assert.equal(await reopened.store.session(s => s.disabled()), false);
+    assert.equal((await reopened.service.review()).wallet.policy.enabled, true);
+  });
+}
+
+for (const fault of ["replace first", "replace second", "interrupt second"]) {
+  test(`marker claim fails closed on ${fault}`, async t => {
+    const f = await fixture(t);
+    await f.store.disable();
+    const review = await f.service.review();
+    const activate = snapshot => f.service.configure(limits, password, false, digest(snapshot.records), true, [], snapshot.activationDigest);
+    const target = join(f.root, "wallet", fault === "replace first" ? "disabled" : "disabled.pending");
+    const rename = fs.rename;
+    let injected = false;
+    const mock = t.mock.method(fs, "rename", async (from, to) => {
+      if (from === target && !injected) {
+        injected = true;
+        if (fault === "interrupt second") throw Object.assign(new Error("interrupted claim"), { code: "EIO" });
+        await f.store.disable();
+      }
+      return rename(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(activate(review), { code: fault === "interrupt second" ? "wallet_recovery_required" : "approval_required" });
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(injected, true);
+    await f.store.session(async s => {
+      assert.equal(s.envelope.policy.enabled, false);
+      assert.equal(await s.disabled(), true);
+    });
+    await assert.rejects(activate(review), { code: "approval_required" });
+    await activate(await f.service.review());
+    assert.equal(await f.store.session(s => s.disabled()), false);
+  });
+}
+
+test("disable during the final activation write survives a restart without either marker", async t => {
+  const f = await fixture(t);
+  await f.store.disable();
+  const review = await f.service.review();
+  const session = f.store.session.bind(f.store);
+  let injected = false;
+  f.store.session = work => session(s => {
+    const save = s.savePolicy;
+    s.savePolicy = async policy => {
+      if (policy.enabled) {
+        injected = true;
+        await f.store.disable();
+      }
+      await save(policy);
+    };
+    return work(s);
+  });
+  await assert.rejects(f.service.configure(limits, password, false, digest(review.records), true, [], review.activationDigest), { code: "wallet_locked" });
+  assert.equal(injected, true);
+  await removeStops(f.root);
+  const reopened = await fixture(t, { root: f.root, existing: true });
+  await assert.rejects(reopened.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
+  assert.equal(reopened.submissions.length, 0);
 });

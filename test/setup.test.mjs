@@ -354,7 +354,7 @@ test("setup cannot re-enable after a repeated disable during backup even if the 
       if (label.startsWith("Encrypted backup path")) {
         await f.store.disable();
         await f.service.latchDisable();
-        await rm(join(f.root, "wallet", "disabled"));
+        for (const name of ["disabled", "disabled.pending"]) await rm(join(f.root, "wallet", name));
       }
       return ask(label);
     };

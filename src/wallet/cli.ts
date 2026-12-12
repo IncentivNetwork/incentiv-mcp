@@ -170,14 +170,14 @@ async function disableWallet(profile: string): Promise<void> {
   const store = localWalletStore(config ?? MAINNET, profile);
   await store.disable();
   console.error("Wallet disabled. Already-submitted signatures cannot be revoked.");
-  if (!config) { console.error("The network configuration did not load, so the disable is not yet recorded in the wallet policy. Keep the disabled marker; fix the configuration and run this command again."); return; }
+  if (!config) { console.error("The network configuration did not load, so the disable is not yet recorded in the wallet policy. Keep both stop files. Fix the configuration and run this command again."); return; }
   let latched: boolean | undefined, code: string | undefined;
   try { latched = await new WalletService(new Ctx(config), store).latchDisable(); }
   catch (error) { code = error instanceof WalletError || error instanceof NetworkError ? error.code : undefined; }
   console.error(latched ? "Recorded in the wallet policy: re-enabling requires the administration passphrase."
     : latched === false ? "No wallet policy is configured, so nothing can be signed until setup."
-    : code === "wallet_recovery_required" ? "The wallet needs recovery, so the disable could not be recorded in its policy. Keep the disabled marker; nothing is signed until the wallet is recovered."
-    : `Could not record it in the wallet policy now (${code ?? "unexpected error"}). Keep the disabled marker: the next wallet check that sees it records the disable, or run this command again.`);
+    : code === "wallet_recovery_required" ? "The wallet needs recovery, so the disable could not be recorded in its policy. Keep both stop files during recovery."
+    : `Could not record it in the wallet policy now (${code ?? "unexpected error"}). Keep both stop files. Run this command again when the wallet is available.`);
 }
 
 export async function runWalletCli(args: string[], profile = "default"): Promise<void> {

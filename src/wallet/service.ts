@@ -1967,6 +1967,8 @@ export class WalletService {
       await journal.save();
       const reviewedDisable = await checkDisable();
       if (enabled && reviewedDisable) {
+        // Invalidate all earlier reviews before a crash can leave a partial set of markers.
+        await s.savePolicy({ ...old, enabled: false });
         await s.clearDisabled(reviewedDisable);
       }
       await s.savePolicy({ schemaVersion: 1, configured: true, enabled, limits, administration: old.configured ? old.administration : await newAdministration(passphrase), ...(enabled ? { restored: false } : old.configured && old.restored !== undefined ? { restored: old.restored } : {}) });
