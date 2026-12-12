@@ -3,7 +3,8 @@ import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
-import { fixture, args } from "../scripts/wallet-pipeline-fixture.mjs";
+import { digest } from "../src/wallet/journal.ts";
+import { fixture, args, password, limits } from "../scripts/wallet-pipeline-fixture.mjs";
 import { loadConfig, MAINNET, parseConfig } from "../src/config.ts";
 import { Ctx } from "../src/context.ts";
 import { verifyNetwork } from "../src/network.ts";
@@ -116,4 +117,39 @@ test("verification, chain reads, broadcasts, bundler and explorer requests rejec
   requestModes.length = 0;
   assert.equal(await broadcastRawTx(MAINNET.endpoints.rpcUrls[0], "0x01", deadline), undefined);
   assert.deepEqual(requestModes, ["error"]);
+});
+
+test("a disable that cannot take the policy lock survives concurrent activation", async t => {
+  for (const repeated of [false, true]) {
+    const f = await fixture(t);
+    if (repeated) await f.store.disable();
+    const review = await f.service.review();
+    const activate = review => f.service.configure(limits, password, false, digest(review.records), true, [], review.disableDigest);
+    const state = f.chain.state;
+    f.chain.state = async () => {
+      await f.store.disable();
+      await assert.rejects(f.service.latchDisable(), { code: "wallet_locked" });
+      return state();
+    };
+    await assert.rejects(activate(review), { code: "approval_required" });
+    f.chain.state = state;
+    await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
+    assert.equal(f.submissions.length, 0);
+    await activate(await f.service.review());
+    assert.equal(await f.store.session(s => s.disabled()), false);
+  }
+});
+
+test("a newer disable between the final check and marker removal leaves the policy disabled", async t => {
+  const f = await fixture(t);
+  await f.store.disable();
+  const review = await f.service.review();
+  const session = f.store.session.bind(f.store);
+  f.store.session = work => session(s => {
+    const clear = s.clearDisabled;
+    s.clearDisabled = async reviewed => { await f.store.disable(); await clear(reviewed); };
+    return work(s);
+  });
+  await assert.rejects(f.service.configure(limits, password, false, digest(review.records), true, [], review.disableDigest), { code: "approval_required" });
+  assert.equal(await session(async s => s.envelope.policy.enabled), false);
 });

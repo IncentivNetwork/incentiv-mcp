@@ -457,7 +457,7 @@ test("saving disabled policy preserves restored-copy acknowledgement and existin
   await service.configure(limits, password, false, digest(review.records), false);
   review = await service.review();
   await assert.rejects(service.configure(limits, password, false, digest(review.records)), { code: "policy_denied" });
-  await service.configure(limits, password, true, digest(review.records));
+  await service.configure(limits, password, true, digest(review.records), true, [], review.disableDigest);
   assert.equal((await service.review()).wallet.policy.enabled, true);
 });
 

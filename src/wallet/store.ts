@@ -11,7 +11,7 @@ import { creationLock } from "./lock.js";
 import { authenticateWallet, bindingSchema, generateOwnerKey, manifestApproval, parseEnvelope, publicWallet, sealWallet, unlockWallet, WalletError, type WalletBinding, type WalletEnvelope } from "./keystore.js";
 import { replacePrivate, removeOwned } from "./files.js";
 import { limitsSchema, newAdministration, type Limits, type Policy } from "./policy.js";
-import { Journal, type JournalData } from "./journal.js";
+import { digest, Journal, type JournalData } from "./journal.js";
 import { orphanRecovery } from "./recovery.js";
 import { rpcOutage } from "./outage.js";
 
@@ -33,7 +33,8 @@ export interface WalletSession {
   assertOwned: () => Promise<void>;
   disabled: () => Promise<boolean>;
   savePolicy: (policy: Policy) => Promise<void>;
-  clearDisabled: () => Promise<void>;
+  disableDigest: () => Promise<string | undefined>;
+  clearDisabled: (reviewed: string) => Promise<void>;
   checkpoint?: (point: string) => Promise<void>;
 }
 export interface RestoreSnapshot { envelope: WalletEnvelope; wrappingKey: Buffer; initialize: (directory: string, key: Buffer, envelope: WalletEnvelope) => Promise<void> }
@@ -121,10 +122,8 @@ export class WalletStore {
     if (!await exists(directory)) throw new WalletError("keystore_missing", "No wallet exists");
     await verifyTree(this.deps.root);
     // Independent of the transaction lock: an in-flight builder sees this before signing/submitting.
-    if (!await exists(join(directory, "disabled"))) {
-      try { await writeNew(join(directory, "disabled"), "disabled\n"); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-    }
+    // Even a repeated disable must supersede an administrator's earlier review.
+    await replacePrivate(join(directory, "disabled"), randomUUID());
   }
 
   async restore(snapshot: RestoreSnapshot) {
@@ -324,7 +323,20 @@ export class WalletStore {
                 authenticationConfig = this.config;
               } finally { owner.fill(0); }
             },
-            clearDisabled: async () => { await lock.assertOwned(); if (await exists(disabledPath)) await removeOwned(disabledPath); },
+            disableDigest: async () => await exists(disabledPath) ? digest((await readPrivate(disabledPath)).toString("hex")) : undefined,
+            clearDisabled: async reviewed => {
+              await lock.assertOwned();
+              if (session.envelope.policy.enabled) throw new WalletError("wallet_locked", "Disable the policy before clearing its marker");
+              // Claim the file atomically before checking its identity. Another disable can replace
+              // the marker without the session lock. Never unlink the live path after comparing.
+              const claimed = join(target, `.commit-${randomUUID()}.tmp`);
+              await renameWalletPath(disabledPath, claimed, lock.assertOwned);
+              try {
+                if (digest((await readPrivate(claimed)).toString("hex")) !== reviewed) {
+                  throw new WalletError("approval_required", "Wallet disabled again. Review permissions before re-enabling");
+                }
+              } finally { await removeOwned(claimed); }
+            },
           };
           return await work(session);
         }

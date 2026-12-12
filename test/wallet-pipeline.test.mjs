@@ -1088,7 +1088,7 @@ test("encrypted backup restores identity, spend history and request IDs, starts 
   const restoredService = new (await import("../src/wallet/service.ts")).WalletService(f.service.ctx, restored, f.chain, true);
   const review = await restoredService.review();
   await assert.rejects(restoredService.configure(limits, password, false, digest(review.records)), { code: "policy_denied" });
-  await restoredService.configure(limits, password, true, digest(review.records));
+  await restoredService.configure(limits, password, true, digest(review.records), true, [], review.disableDigest);
   assert.equal((await restoredService.get()).policy.enabled, true);
   const original = await readFile(join(f.root, "wallet", "wallet.json"));
   await assert.rejects(migrateWallet(f.store, 2), { code: "unsupported_wallet_version" });

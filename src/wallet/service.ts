@@ -1938,10 +1938,10 @@ export class WalletService {
         assertApprovalReview(record, digest(s.envelope.policy));
         if (!record.operation || !record.userOpHash) throw new WalletError("approval_required", "Review the current locally validated operation first");
       }
-      return { wallet: publicWallet(s.envelope), records };
+      return { wallet: publicWallet(s.envelope), records, disableDigest: await s.disableDigest() };
     });
   }
-  async configure(limits: Limits, passphrase: Buffer, acknowledgedRestored: boolean, reviewedDigest: Hex, enabled = true, reviewedConsentParents: readonly string[] = []) {
+  async configure(limits: Limits, passphrase: Buffer, acknowledgedRestored: boolean, reviewedDigest: Hex, enabled = true, reviewedConsentParents: readonly string[] = [], reviewedDisable?: string) {
     limitsSchema.parse(limits);
     await this.store.session(async s => {
       const old = s.envelope.policy;
@@ -1952,10 +1952,22 @@ export class WalletService {
         throw new WalletError("approval_required", "Outstanding consent changed. Review the wallet policy and affected parents again");
       }
       if (enabled && old.configured && old.restored && !acknowledgedRestored) throw new WalletError("policy_denied", "Confirm the source wallet is disabled or destroyed before re-enabling this restored wallet");
+      const checkDisable = async () => {
+        if (enabled && await s.disableDigest() !== reviewedDisable) {
+          throw new WalletError("approval_required", "Wallet disable status changed. Review permissions before re-enabling");
+        }
+      };
+      await checkDisable();
       await this.chain.state(s.envelope); // Reconcile the live nonce before re-enable.
       await journal.save();
+      await checkDisable();
+      if (enabled && reviewedDisable) {
+        // A crash after claiming a marker must leave signing disabled.
+        if (old.enabled) await s.savePolicy({ ...old, enabled: false });
+        await s.clearDisabled(reviewedDisable);
+      }
       await s.savePolicy({ schemaVersion: 1, configured: true, enabled, limits, administration: old.configured ? old.administration : await newAdministration(passphrase), ...(enabled ? { restored: false } : old.configured && old.restored !== undefined ? { restored: old.restored } : {}) });
-      if (enabled) await s.clearDisabled();
+      if (enabled && await latchDisabled(s)) throw new WalletError("wallet_locked", "Wallet disabled during configuration. Review permissions before re-enabling");
     });
   }
   async approve(id: string, passphrase: Buffer, reviewedDigest: Hex, liveTest = false) {
