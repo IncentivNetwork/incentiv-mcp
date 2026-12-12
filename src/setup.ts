@@ -47,14 +47,16 @@ export async function setupWallet(service: WalletService, root: string, io: Setu
   const { ask, tell } = io, config = service.ctx.config;
   const existing = await exists(join(root, "wallet"));
   let review = existing ? await service.review() : undefined;
+  let reviewedActivation = review?.activationDigest;
   if (review) {
     tell(`Existing wallet: ${review.wallet.account}. Setup will keep this account and its history.`);
     if (review.wallet.policy.configured) {
-      const disabled = !review.wallet.policy.enabled || await service.store.session(s => s.disabled());
+      const disabled = !review.wallet.policy.enabled || await service.signingDisabled();
       const expired = spendPolicyExpired(review.wallet.policy.limits);
       const defaultAction = disabled || expired ? "2" : "1";
       if (expired) tell("The wallet policy has expired. Choose 2 and rebuild permissions without a deadline, or use wallet policy configure to change only the deadline. Saving the renewed policy enables signing.");
-      else tell(disabled ? "Signing is disabled. Choose 2 to finish setup." : "The existing wallet policy is active.");
+      if (disabled) tell("Signing is disabled. Choose 2 to finish setup.");
+      else if (!expired) tell("The existing wallet policy is active.");
       const action = await answer(ask, tell, `1: reconnect app only; 2: review permissions, back up and enable [${defaultAction}]: `, value => {
         const choice = value || defaultAction;
         if (choice === "1") return "connect";
@@ -112,10 +114,10 @@ export async function setupWallet(service: WalletService, root: string, io: Setu
     : await io.newSecret("Choose administration password (at least 12 bytes): ");
   try {
     if (!review) {
-      await service.store.initialize(limits, administration);
+      await service.store.initialize(limits, administration, activation => { reviewedActivation = activation; });
       review = await service.review();
     } else if (!review.wallet.policy.configured) {
-      await service.configure(limits, administration, false, digest(review.records), false);
+      reviewedActivation = await service.configure(limits, administration, false, digest(review.records), false, [], reviewedActivation);
       review = await service.review();
     } else {
       await service.store.session(s => authorize(s.envelope.policy, administration));
@@ -142,7 +144,7 @@ export async function setupWallet(service: WalletService, root: string, io: Setu
       tell("Activation skipped. New wallets remain disabled. Rerun setup to continue.");
       return { account: review.wallet.account, configured: true, activated: false };
     }
-    await service.configure(limits, administration, true, digest(review.records), true, outstanding);
+    await service.configure(limits, administration, true, digest(review.records), true, outstanding, reviewedActivation);
     tell(WALLET_CANDIDATE_SIGNING_ENABLED ? "Wallet enabled under the displayed policy. Your AI app may also request approval. No transaction was sent." : "Policy saved; this build's signing gate remains disabled.");
     return { account: review.wallet.account, configured: true, activated: true };
   } finally { administration.fill(0); }
