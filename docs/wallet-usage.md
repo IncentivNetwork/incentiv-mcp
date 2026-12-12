@@ -101,10 +101,16 @@ Token-paid gas needs a nonzero gas allowance and sufficient daily budget in that
 
 **Expired policy**
 
-If a transfer or swap returns `policy_expired`, renew the policy with `incentiv-mcp setup` in your local terminal. Expiry stops approval, signing and submission of the original operation. `wallet approve` cannot override it. For x402 payments, expiry is reported as `policy_denied`.
+If a transfer or swap returns `policy_expired`, the wallet stops approval, signing and submission of the original operation. `wallet approve` cannot override expiry. For x402 payments, policy expiry is reported as `policy_denied`.
 
-- For an unsigned transfer or swap, retry with the same request ID and arguments after renewal. Review any new approval request under the renewed policy.
-- If the operation was signed or you are unsure, check `get_agent_operation` with the original ID first. An operation already sent can still settle. [Same-nonce cancellation](wallet-storage.md#policy-and-recovery-commands) remains available after expiry.
+If the operation was signed or you are unsure, check `get_agent_operation` with the original ID first. An operation already sent can still settle. Never start a new request to retry an uncertain send.
+
+Renew the policy in your local terminal. Review the limits before enabling signing again.
+
+- **To set a new deadline**, run [`incentiv-mcp wallet policy configure`](wallet-storage.md#policy-and-recovery-commands) with a policy JSON file containing a future `expiresAt` in milliseconds since the Unix epoch. Use this command also if a pending operation holds a nonce and blocks the backup required by setup.
+- **To configure permissions without a deadline**, run `incentiv-mcp setup`, choose **2** to review permissions and answer **no** to “Keep the current permissions?” Keeping them preserves the expired deadline. Check the expiry in the summary.
+
+After renewal, retry an unsigned transfer or swap with the same request ID and arguments. Review any new approval request. A signed but unsent operation can be retried only if it needed no exception approval and the renewed policy permits it. Otherwise, review [same-nonce cancellation](wallet-storage.md#policy-and-recovery-commands), which is also available before renewal.
 
 **Pending operation**
 

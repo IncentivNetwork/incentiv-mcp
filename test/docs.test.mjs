@@ -27,6 +27,13 @@ test("documentation leads with local install and keeps the tool catalog accurate
       assert.equal((html.match(/<details[ >]/g) ?? []).length, (html.match(/<\/details>/g) ?? []).length);
       if (!bridge) assert.doesNotMatch(html, /build_bridge_transfer|get_bridge_routes|Solana/);
       const md = renderMarkdown(config, bundle.catalog);
+      for (const guide of [md, html]) {
+        assert.match(guide, /balances and token decimals at the same block/);
+        assert.match(guide, /raw as an amount in base units/);
+        assert.match(guide, /USD subtotal excludes the native coin/);
+        assert.match(guide, /x402\.incentiv\.io/);
+      }
+      assert.match(md, /dynamic_price: true/);
       assert.ok(md.indexOf("## Install") < md.indexOf("## Tools"));
       assert.match(md, /npm install --global --ignore-scripts incentiv-mcp/);
       assert.doesNotMatch(md, /send_transfer|create_agent_wallet/);

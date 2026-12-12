@@ -26,7 +26,7 @@ const GROUPS: { title: string; blurb: string; match: (t: ToolDoc) => boolean }[]
   },
   {
     title: "Accounts & balances",
-    blurb: "Any address, EOA or smart account. Balances are always read on-chain.",
+    blurb: "For any EOA or smart account, get_portfolio reads balances and token decimals at the same block. If decimals are unavailable, use raw as an amount in base units. The USD subtotal excludes the native coin and tokens without a price.",
     match: (t) => ["get_account", "get_smart_account", "get_portfolio", "get_account_activity", "get_transactions", "get_transfers"].includes(t.name),
   },
   {
@@ -350,7 +350,7 @@ explorer   ${esc(publicServiceUrl(cfg.endpoints.explorerApiUrl))} <span class="c
     <li><b>Building for an undeployed account needs its owner.</b> Pass <code>owner</code> and the operation deploys the account as it runs; without it the tools will not guess who controls an address.</li>
     <li><b>No NFT tools.</b> Portfolio discovery covers ERC-20 holdings. There are no dedicated NFT read or transfer tools.</li>
     ${cfg.manifest.bridge.enabled && cfg.manifest.bridge.note ? `<li>${esc(cfg.manifest.bridge.note)}</li>` : ""}
-    <li><b>USD values cover priced tokens only.</b> The subtotal excludes the native coin and is omitted when no holdings can be valued. If token decimals are unavailable, <code>raw</code> gives the balance in base units.</li>
+    <li><b>USD values cover priced tokens only.</b> The subtotal is omitted when no holdings can be valued or the sum exceeds the supported numeric range.</li>
   </ul>
 </section>
 
