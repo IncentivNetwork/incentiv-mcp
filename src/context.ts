@@ -14,6 +14,7 @@ import { IndexerClient, makeIndexer } from "./indexer.js";
 import { erc20Abi } from "./abi.js";
 import { isTransportFailure } from "./agent-registry.js";
 
+const CATALOG_TTL_MS = 300_000;
 export const NATIVE = "native" as const;
 /** Zero P-256 public key selects the EOA-owner path in the factory. */
 export const ZERO32 = `0x${"0".repeat(64)}` as const;
@@ -37,6 +38,7 @@ export class Ctx {
   private tokenCache = new Map<string, TokenInfo>(); // key: lowercase address or "native"
   private tokenDecimals = new Map<string, number>(); // on-chain units, never overwritten by the explorer
   private tokenListLoaded = 0;
+  private catalogPrices = new Map<string, number>();
   private tokenListFailedAt = 0;
   private tokenListInflight?: Promise<void>;
 
@@ -80,27 +82,32 @@ export class Ctx {
 
   /** Load the token list into the cache, refreshed every five minutes. */
   private async loadTokenList(): Promise<void> {
-    if (Date.now() - this.tokenListLoaded < 300_000) return;
-    if (Date.now() - this.tokenListFailedAt < 20_000) return; // backoff after a failure
+    // A clock that moves backwards ends the wait, as catalogPrice treats a future load as expired.
+    const since = (at: number) => Date.now() - at;
+    if (since(this.tokenListLoaded) >= 0 && since(this.tokenListLoaded) < CATALOG_TTL_MS) return;
+    if (since(this.tokenListFailedAt) >= 0 && since(this.tokenListFailedAt) < 20_000) return; // backoff after a failure
     if (this.tokenListInflight) return this.tokenListInflight; // dedupe concurrent callers
 
     this.tokenListInflight = (async () => {
       try {
         const { items } = await this.indexer.listAssets({ max: 5000, signal: AbortSignal.timeout(5_000) });
+        const prices = new Map<string, number>();
         for (const raw of items) {
           const a = raw as Record<string, unknown>;
           const contract = (a.contract || a.assetId) as string | undefined;
           if (!contract || !isAddress(contract)) continue;
           if (a.type !== "ERC20" && a.type !== "erc20" && a.type !== "native") continue;
+          if (typeof a.price === "number" && Number.isFinite(a.price) && a.price >= 0) prices.set(contract.toLowerCase(), a.price);
+          else prices.delete(contract.toLowerCase());
           this.tokenCache.set(contract.toLowerCase(), {
             address: getAddress(contract),
             symbol: String(a.symbol ?? ""),
             name: String(a.name ?? ""),
             decimals: Number(a.decimals ?? 18),
-            price: typeof a.price === "number" && a.price > 0 ? a.price : undefined,
             holders: typeof a.totalHolders === "number" ? a.totalHolders : undefined,
           });
         }
+        this.catalogPrices = prices;
         this.tokenListLoaded = Date.now();
         this.tokenListFailedAt = 0;
       } catch {
@@ -146,7 +153,8 @@ export class Ctx {
       if (blockNumber === undefined && symbol !== undefined && name !== undefined && this.tokenCache.get(key) === listed) {
         this.tokenCache.set(key, labelled);
       }
-      return labelled;
+      // Labels can outlive their catalog snapshot. Attach a price only at read time.
+      return { ...labelled, price: this.catalogPrice(address)?.price };
     };
     return { token, withLabels };
   }
@@ -158,7 +166,11 @@ export class Ctx {
       return this.nativeToken();
     }
     if (isAddress(trimmed)) {
-      if (loadExplorer && !this.tokenCache.has(trimmed.toLowerCase())) await this.loadTokenList();
+      if (loadExplorer) {
+        // Cached labels outlive catalog prices. Refresh an expired catalog without delaying a cached lookup.
+        if (!this.tokenCache.has(trimmed.toLowerCase())) await this.loadTokenList();
+        else void this.loadTokenList();
+      }
       return this.readAddressToken(getAddress(trimmed), client).withLabels();
     }
     const symbol = trimmed.toUpperCase();
@@ -221,7 +233,7 @@ export class Ctx {
       ...info,
       symbol: actualSymbol,
       name: typeof candidate.name === "string" && candidate.name ? candidate.name : info.name,
-      price: typeof candidate.price === "number" && candidate.price > 0 ? candidate.price : info.price,
+      price: candidate.price,
       holders: candidate.totalHolders ?? info.holders,
     };
   }
@@ -232,8 +244,18 @@ export class Ctx {
     return this.cachedTokens();
   }
 
+  /** Only the most recent complete catalog load can supply fallback prices. */
+  catalogPrice(address: Address) {
+    const age = Date.now() - this.tokenListLoaded;
+    if (age < 0 || age >= CATALOG_TTL_MS) return;
+    const price = this.catalogPrices.get(address.toLowerCase());
+    return price === undefined ? undefined : { price, fetchedAt: this.tokenListLoaded };
+  }
+
   cachedTokens(): TokenInfo[] {
-    return [...this.tokenCache.values()];
+    return [...this.tokenCache.values()].map(token => ({
+      ...token, price: token.address === NATIVE ? undefined : this.catalogPrice(token.address)?.price,
+    }));
   }
 
   explorerTx(hash: string): string {

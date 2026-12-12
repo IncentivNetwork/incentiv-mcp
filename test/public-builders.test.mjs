@@ -429,6 +429,74 @@ test("get_portfolio isolates tokens whose balance cannot be read", async t => {
   assert.equal(late.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase()).balance, "1");
 });
 
+test("portfolio prices respect current holdings and expire when the catalog is unavailable", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  await ctx.knownTokens();
+  const portfolio = async () => data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }));
+  ctx.indexer.accountAssets = async () => ({ items: [{ assetId: usdc, price: 0 }] });
+  assert.equal((await portfolio()).total_value_usd_excl_native, 0);
+  ctx.indexer.accountAssets = async () => ({ items: [{ assetId: usdc }] });
+  assert.equal((await portfolio()).total_value_usd_excl_native, undefined);
+  ctx.indexer.accountAssets = ctx.indexer.listAssets = async () => { throw new Error("offline"); };
+  const recent = await portfolio();
+  assert.equal(recent.total_value_usd_excl_native, 2);
+  assert.equal(recent.positions[1].catalog_price_fetched_at_ms, now);
+  now += 300_001;
+  assert.equal((await portfolio()).total_value_usd_excl_native, undefined);
+  ctx.indexer.listAssets = async () => ({ items: [] });
+  now += 20_001;
+  assert.equal((await portfolio()).total_value_usd_excl_native, undefined);
+});
+
+test("search and get_asset cannot return an expired catalog price through cached labels", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  ctx.indexer.getAsset = async () => { throw new Error("offline"); };
+  const asset = async () => data(await client.callTool({ name: "get_asset", arguments: { asset: "USDC" } }));
+  const search = async () => data(await client.callTool({ name: "search", arguments: { query: usdc } })).token;
+  assert.equal((await asset()).price, 2);
+  assert.equal((await search()).price, 2);
+  ctx.indexer.listAssets = async () => { throw new Error("offline"); };
+  now += 300_000;
+  assert.equal((await asset()).price, undefined);
+  assert.equal((await search()).price, undefined);
+  assert.equal(ctx.cachedTokens().find(token => token.address.toLowerCase() === usdc.toLowerCase()).price, undefined);
+});
+
+test("search refreshes an expired catalog price when the explorer is reachable", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  let now = Date.now(), loads = 0, price = 2;
+  t.mock.method(Date, "now", () => now);
+  ctx.indexer.listAssets = async () => {
+    loads++;
+    return { items: [{ contract: usdc, symbol: "USDC", name: "USD Coin", type: "ERC20", decimals: 18, price }] };
+  };
+  const search = async () => data(await client.callTool({ name: "search", arguments: { query: usdc } })).token;
+  assert.equal((await search()).price, 2);
+  price = 3;
+  now += 300_000;
+  await search();
+  assert.equal((await search()).price, 3);
+  assert.equal(loads, 2);
+});
+
+test("a clock that moves backwards refreshes the catalog instead of hiding prices", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  let now = Date.now(), loads = 0;
+  t.mock.method(Date, "now", () => now);
+  const listAssets = ctx.indexer.listAssets;
+  ctx.indexer.listAssets = async (...args) => { loads++; return listAssets(...args); };
+  const search = async () => data(await client.callTool({ name: "search", arguments: { query: usdc } })).token;
+  assert.equal((await search()).price, 2);
+  now -= 60_000;
+  await search();
+  assert.equal((await search()).price, 2);
+  assert.equal(loads, 2);
+});
+
 test("get_portfolio preserves finite valuations when explorer prices overflow", async t => {
   const { ctx } = context();
   let usdcPrice = 2, otherBalance = 2n;
@@ -894,6 +962,9 @@ test("stalled token reads leave or release queue slots for explorer tokens", { t
       mode === "all-price" ? ["CENT", "OPTIONAL"] : mode === "price" ? ["CENT", "WCENT", "OPTIONAL"]
       : mode === "all-balance" ? ["CENT", "USDC", "WCENT", "OPTIONAL", "OPTIONAL", "OPTIONAL"]
         : ["CENT", "USDC", "WCENT", mode === "symbol" ? "?" : "OPTIONAL"]);
+    for (const option of result.options) {
+      assert.equal(option.wallet_supported, ["CENT", "USDC", "WCENT"].includes(option.token));
+    }
     if (mode === "all-price") {
       const seeds = Object.values(ctx.config.manifest.canonicalTokens).map(pin => getAddress(pin.address));
       assert.deepEqual(new Set(result.temporarily_unavailable), new Set([getAddress(usdc), getAddress(wcent), ...seeds, ...slowTokens]));
