@@ -58,7 +58,7 @@ export async function confirmedSecret(label: string): Promise<Buffer> {
   } catch (error) { first.fill(0); throw error; }
 }
 async function policyPrompt() {
-  const path = await textPrompt("Policy JSON path (see docs/wallet-policy.example.json; amounts are raw token units): ");
+  const path = await textPrompt("Policy JSON path (the file replaces all limits; to keep current permissions, copy wallet.policy.limits shown above, otherwise see docs/wallet-policy.example.json; amounts are raw token units): ");
   try { return limitsSchema.parse(JSON.parse(await readFile(resolve(path), "utf8"))); }
   catch { throw new WalletError("policy_denied", "Invalid policy JSON; no policy changed"); }
 }
