@@ -1953,13 +1953,13 @@ export class WalletService {
     await this.store.session(async s => {
       const old = s.envelope.policy;
       if (old.configured) await authorize(old, passphrase);
+      if (enabled) assertSpendPolicyLive(limits);
       const journal = await Journal.open(s, !old.configured); await this.reconcile(journal);
       if (digest(journal.data.records.filter(r => !terminal(r.status))) !== reviewedDigest) throw new WalletError("approval_required", "Pending operations changed; review them again");
       if (this.consentParentsOutsidePolicy(journal, limits).some(parent => !reviewedConsentParents.includes(parent))) {
         throw new WalletError("approval_required", "Outstanding consent changed. Review the wallet policy and affected parents again");
       }
       if (enabled && old.configured && old.restored && !acknowledgedRestored) throw new WalletError("policy_denied", "Confirm the source wallet is disabled or destroyed before re-enabling this restored wallet");
-      if (enabled) assertSpendPolicyLive(limits);
       await this.chain.state(s.envelope); // Reconcile the live nonce before re-enable.
       if (enabled) assertSpendPolicyLive(limits);
       await journal.save();
