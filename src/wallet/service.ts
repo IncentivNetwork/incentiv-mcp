@@ -2024,7 +2024,7 @@ export class WalletService {
       // so tell the administrator what actually happened. This stays the session's last step so an
       // early return from the session cannot skip it.
       if (enabled && spendPolicyExpired(limits)) {
-        throw new WalletError("policy_expired", "The policy was saved but has already expired. Renew it with wallet policy configure or rebuild permissions with setup.");
+        throw new WalletError("policy_expired", "The policy was saved but has already expired. Renew it with wallet policy configure or rebuild permissions with incentiv-mcp setup.");
       }
     });
   }

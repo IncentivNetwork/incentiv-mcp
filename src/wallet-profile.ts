@@ -30,8 +30,8 @@ export function profileGuidance(text: string, profile: string): string {
   if (profile === "default") return text;
   const command = `incentiv-mcp --wallet-profile ${walletProfile(profile).name}`;
   return text.replace(
-    /\b(incentiv-mcp --wallet-profile [a-z0-9-]+ )?(?:incentiv-mcp )?(wallet (?:agent-consent revoke|operation resolve|policy configure|approve|x402 clear-(?:archive|bindings)|capabilities approve|upgrade-implementation|disable|test-transfer|doctor|recover|backup|restore|init))\b|\bincentiv-mcp (setup)\b/g,
-    (match, qualified, wallet, setup) => qualified ? match : `${command} ${wallet ?? setup}`,
+    /\b(incentiv-mcp --wallet-profile [a-z0-9-]+ )?(?:incentiv-mcp )?(wallet (?:agent-consent revoke|operation resolve|policy configure|approve|x402 clear-(?:archive|bindings)|capabilities approve|upgrade-implementation|disable|test-transfer|doctor|recover|backup|restore|init))\b|\bincentiv-mcp (setup)\b|\b([Rr]erun|[Rr]un|with) setup\b/g,
+    (match, qualified, wallet, setup, verb) => qualified ? match : verb ? `${verb} ${command} setup` : `${command} ${wallet ?? setup}`,
   );
 }
 

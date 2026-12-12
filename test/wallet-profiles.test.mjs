@@ -8,11 +8,12 @@ import { WalletError } from "../src/wallet/errors.ts";
 import { registerWalletTools } from "../src/wallet/tools.ts";
 import { registerX402Tools } from "../src/x402/tools.ts";
 import { MAINNET } from "../src/config.ts";
+import { REGISTRY_APPROVAL_HINT } from "../src/setup-policy.ts";
 import { Ctx } from "../src/context.ts";
 import { createLocalStdioMcpServer } from "../src/server.ts";
 import { walletDirectory } from "../src/network.ts";
 import { localWalletStore } from "../src/wallet/store.ts";
-import { parseWalletProfileArgs, walletProfile } from "../src/wallet-profile.ts";
+import { parseWalletProfileArgs, profileGuidance, walletProfile } from "../src/wallet-profile.ts";
 
 test("default wallet profile preserves the existing directory and credential namespace", () => {
   assert.deepEqual(walletProfile(), { name: "default", root: join(homedir(), ".incentiv-mcp"), credentialService: "io.incentiv.mcp.wallet.v1" });
@@ -95,5 +96,20 @@ test("wallet and x402 recovery commands preserve startup profile without rewriti
     assert.equal(paid.next_action, `${command}setup`);
     assert.equal(paid.content.text, text);
     assert.equal(paid.seller_error, text);
+  }
+});
+
+test("bare setup instructions name the selected profile and qualification is idempotent", () => {
+  const cases = [
+    [REGISTRY_APPROVAL_HINT, "run incentiv-mcp --wallet-profile fresh wallet capabilities approve, then rerun incentiv-mcp --wallet-profile fresh setup."],
+    ["Setup cancelled. Rerun setup to continue with the same wallet.", "Rerun incentiv-mcp --wallet-profile fresh setup to continue"],
+    ["Renew it with wallet policy configure or rebuild permissions with incentiv-mcp setup.", "rebuild permissions with incentiv-mcp --wallet-profile fresh setup."],
+    ["Choose 2 to finish setup.", "Choose 2 to finish setup."],
+  ];
+  for (const [text, expected] of cases) {
+    const once = profileGuidance(text, "fresh");
+    assert.ok(once.includes(expected), once);
+    assert.equal(profileGuidance(once, "fresh"), once);
+    assert.equal(profileGuidance(text, "default"), text);
   }
 });
