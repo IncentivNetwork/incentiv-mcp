@@ -2,9 +2,10 @@
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { spawn } from "node:child_process";
 import { loadConfig } from "./config.js";
-import { verifyNetwork } from "./network.js";
+import { WalletError } from "./wallet/errors.js";
+import { NetworkError, verifyNetwork } from "./network.js";
 import { Ctx } from "./context.js";
-import { parseWalletProfileArgs } from "./wallet-profile.js";
+import { parseWalletProfileArgs, profileGuidance } from "./wallet-profile.js";
 import {
   VERSION,
   createLocalStdioMcpServer,
@@ -26,7 +27,7 @@ try { launch = parseWalletProfileArgs(process.argv.slice(2)); }
 catch (error) { console.error(error instanceof Error ? error.message : "Invalid startup arguments"); process.exit(1); }
 const { args, profile } = launch;
 if (args[0] === "--help" || args[0] === "-h" || (args[0] === "setup" && args[1] === "--help")) {
-  console.log(`Incentiv MCP v${VERSION}
+  console.log(profileGuidance(`Incentiv MCP v${VERSION}
 
   incentiv-mcp setup                         Guided wallet setup and app connection
   incentiv-mcp --wallet-profile NAME setup   Set up a separate named wallet
@@ -45,7 +46,7 @@ if (args[0] === "--help" || args[0] === "-h" || (args[0] === "setup" && args[1] 
 
 With no command, starts the local stdio MCP server. Node.js 22.18+ required.
 Guide: https://github.com/IncentivNetwork/incentiv-mcp#readme
-Setup never sends funds. Passwords are entered only in your own terminal.`);
+Setup never sends funds. Passwords are entered only in your own terminal.`, profile));
 } else if ((args[0] === "wallet" || args[0] === "setup") && process.allowedNodeEnvironmentFlags.has("--use-system-ca") && !process.execArgv.includes("--use-system-ca")) {
   // The installed command must trust the same OS certificate store as its app launcher.
   // Inherit the user's terminal; no passwords or wallet data cross this boundary.
@@ -58,7 +59,7 @@ Setup never sends funds. Passwords are entered only in your own terminal.`);
     : import("./wallet/cli.js").then(m => m.runWalletCli(args.slice(1), profile));
   command.catch(e => {
     // Only explicitly typed wallet/network errors may cross the CLI boundary.
-    console.error(e && typeof e.code === "string" && e.constructor?.name.endsWith("Error") && ["WalletError", "NetworkError"].includes(e.constructor.name) ? e.message : "Command failed. Existing wallet data was preserved. See https://github.com/IncentivNetwork/incentiv-mcp#readme");
+    console.error(e instanceof WalletError || e instanceof NetworkError ? profileGuidance(e.message, profile) : "Command failed. Existing wallet data was preserved. See https://github.com/IncentivNetwork/incentiv-mcp#readme");
     process.exitCode = 1;
   });
 } else if (args[0] === "--version" || args[0] === "-v") {

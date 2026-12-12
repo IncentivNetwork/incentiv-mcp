@@ -5,7 +5,7 @@ import { assertBridgeChainNames } from "./bridge.js";
 import { loadConfig } from "./config.js";
 import { Ctx } from "./context.js";
 import { verifyNetwork } from "./network.js";
-import { walletProfile } from "./wallet-profile.js";
+import { profileGuidance, walletProfile } from "./wallet-profile.js";
 import { spendPolicyExpired, WalletService, WALLET_CANDIDATE_SIGNING_ENABLED } from "./wallet/service.js";
 import { localWalletStore } from "./wallet/store.js";
 import { nativeCredentials } from "./wallet/credentials.js";
@@ -54,7 +54,7 @@ export async function setupWallet(service: WalletService, root: string, io: Setu
       const disabled = !review.wallet.policy.enabled || await service.signingDisabled();
       const expired = spendPolicyExpired(review.wallet.policy.limits);
       const defaultAction = disabled || expired ? "2" : "1";
-      if (expired) tell("The wallet policy has expired. Choose 2 and rebuild permissions without a deadline, or use wallet policy configure to change only the deadline. Saving the renewed policy enables signing.");
+      if (expired) tell(profileGuidance("The wallet policy has expired. Choose 2 and rebuild permissions without a deadline, or use wallet policy configure to change only the deadline. Saving the renewed policy enables signing.", profile));
       if (disabled) tell("Signing is disabled. Choose 2 to finish setup.");
       else if (!expired) tell("The existing wallet policy is active.");
       const action = await answer(ask, tell, `1: reconnect app only; 2: review permissions, back up and enable [${defaultAction}]: `, value => {
@@ -79,10 +79,10 @@ export async function setupWallet(service: WalletService, root: string, io: Setu
         if (registry.agentRegistry) limits = withLinkPermission(config, limitsSchema.parse({ ...limits, agentRegistry: registry.agentRegistry }));
         const warning = registry.agentRegistry && linkGasWarning(limits);
         if (warning) tell(warning);
-      } else tell(REGISTRY_APPROVAL_HINT);
+      } else tell(profileGuidance(REGISTRY_APPROVAL_HINT, profile));
     } else if (config.manifest.agentRegistry && limits.agentRegistry && !hasLinkPermission(config, limits)) {
       // The approved registry moved to a new proxy: the kept parents stay, but link() is allowed only on the old address.
-      if (review.wallet.manifest_id !== config.manifest.manifestId) tell(REGISTRY_APPROVAL_HINT);
+      if (review.wallet.manifest_id !== config.manifest.manifestId) tell(profileGuidance(REGISTRY_APPROVAL_HINT, profile));
       else if (await yesNo(ask, tell, `The Agent Registry is now at ${config.manifest.agentRegistry.proxy.address.toLowerCase()}, and the kept permissions do not allow sending a link there. Add that link permission, keeping the allowed Portal accounts (${limits.agentRegistry.parents.join(", ")}) and every other limit? Connections are permanent.`, true)) {
         limits = withLinkPermission(config, limits);
         const warning = linkGasWarning(limits);
@@ -102,7 +102,7 @@ export async function setupWallet(service: WalletService, root: string, io: Setu
     ({ limits, tokens } = await promptPolicy(config, ref => service.chain.token(ref), ask, tell, !review || review.wallet.manifest_id === config.manifest.manifestId, review?.wallet.account));
   }
   const outstanding = review ? await service.agentConsentsRemovedBy(limits) : [];
-  if (outstanding.length) tell(`Outstanding consent for ${outstanding.join(", ")} may remain usable until it expires or you run wallet agent-consent revoke.`);
+  if (outstanding.length) tell(profileGuidance(`Outstanding consent for ${outstanding.join(", ")} may remain usable until it expires or you run wallet agent-consent revoke.`, profile));
   tell(policySummary(limits, tokens, config.identity.nativeSymbol));
   tell(SAME_USER_LIMIT);
   if (!await yesNo(ask, tell, review ? "Continue with these permissions and create an encrypted backup?" : "Create this wallet DISABLED and make an encrypted backup?")) {
@@ -168,7 +168,7 @@ export async function runSetup(args: string[], profile = "default") {
   if (process.env.INCENTIV_ALLOW_FILE_KEY === "1") throw new WalletError("policy_denied", "Guided setup requires OS credential storage. Remove INCENTIV_ALLOW_FILE_KEY and rerun setup; existing wallets are preserved.");
   tell("Checking network identity and OS credential storage…");
   try { await verifyNetwork(config, undefined, "local"); }
-  catch (error) { tell("Network check failed. Run incentiv-mcp wallet doctor; fix connectivity before retrying. Never bypass an identity mismatch."); throw error; }
+  catch (error) { tell(profileGuidance("Network check failed. Run incentiv-mcp wallet doctor; fix connectivity before retrying. Never bypass an identity mismatch.", profile)); throw error; }
   try { await checkCredentials(); }
   catch { throw new WalletError("wallet_locked", "Unlock your OS credential session and rerun setup. Linux requires an unlocked Secret Service session; see the troubleshooting guide."); }
   tell(`Checks passed. Profile: ${profile}; wallet directory: ${location.root}`);

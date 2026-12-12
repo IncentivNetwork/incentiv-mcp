@@ -1,3 +1,4 @@
+import { profileGuidance } from "./wallet-profile.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Ctx } from "./context.js";
 import { renderMarkdown } from "./docs.js";
@@ -26,6 +27,7 @@ export function makeServer(
   ctx: Ctx,
   registerWallet: (server: McpServer, screening: WormholeScreening) => ToolDoc[],
   screening = WormholeScreening.load(),
+  profile = "default",
 ): ServerBundle {
   if (typeof registerWallet !== "function") throw new Error("The local server requires explicit wallet dependencies");
 
@@ -45,7 +47,7 @@ export function makeServer(
         {
           uri: uri.href,
           mimeType: "text/markdown",
-          text: renderMarkdown(ctx.config, catalog),
+          text: profileGuidance(renderMarkdown(ctx.config, catalog), profile),
         },
       ],
     }),
@@ -60,5 +62,8 @@ export async function createLocalStdioMcpServer(ctx: Ctx, profile = "default"): 
   const { registerWalletTools } = await import("./wallet/tools.js");
   const { registerX402Tools } = await import("./x402/tools.js");
   const wallet = new WalletService(ctx, localWalletStore(ctx.config, profile));
-  return makeServer(ctx, (server, screening) => [...registerWalletTools(server, wallet, screening), ...registerX402Tools(server, wallet, screening)]);
+  return makeServer(ctx, (server, screening) => [
+    ...registerWalletTools(server, wallet, screening, profile),
+    ...registerX402Tools(server, wallet, screening, profile),
+  ], undefined, profile);
 }

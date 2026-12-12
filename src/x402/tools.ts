@@ -1,3 +1,4 @@
+import { profileGuidance, walletResultJson } from "../wallet-profile.js";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ToolDoc } from "../tools.js";
@@ -16,7 +17,7 @@ const PAYMENT_RESPONSE_META_KEY = "x402/payment-response";
  * Paying for HTTP resources with x402 from the local wallet. Like the wallet tools, these run only in the local
  * stdio server: they make requests from the user's computer.
  */
-export function registerX402Tools(server: McpServer, wallet: WalletService, screening = WormholeScreening.load()): ToolDoc[] {
+export function registerX402Tools(server: McpServer, wallet: WalletService, screening = WormholeScreening.load(), profile = "default"): ToolDoc[] {
   const catalog: ToolDoc[] = [];
   /** "read" changes nothing; "request" sends the caller's request on, which an endpoint may act on; "pay" signs. */
   const add = (name: string, description: string, shape: Record<string, z.ZodType>, kind: "read" | "request" | "pay", handler: (args: Record<string, unknown>, signal?: AbortSignal) => Promise<{ result: unknown; meta?: Record<string, unknown> }>) => {
@@ -25,10 +26,10 @@ export function registerX402Tools(server: McpServer, wallet: WalletService, scre
     server.registerTool(name, { description, inputSchema: z.strictObject(shape), annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly, idempotentHint: false, openWorldHint: true } }, async (args, extra) => {
       try {
         const { result, meta } = await handler(args, extra?.signal);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(meta ? { _meta: meta } : {}) };
+        return { content: [{ type: "text" as const, text: kind === "read" ? JSON.stringify(result) : walletResultJson(result, profile) }], ...(meta ? { _meta: meta } : {}) };
       } catch (error) {
         const known = error instanceof WalletError || error instanceof NetworkError;
-        const result = { code: known ? error.code : "x402_request_failed", message: known ? publicErrorMessage(error) : `The request failed: ${publicErrorMessage(error).slice(0, 200)}` };
+        const result = { code: known ? error.code : "x402_request_failed", message: known ? profileGuidance(publicErrorMessage(error), profile) : `The request failed: ${publicErrorMessage(error).slice(0, 200)}` };
         return { isError: true, content: [{ type: "text" as const, text: JSON.stringify(screening.fields(result, ["message"])) }] };
       }
     });
