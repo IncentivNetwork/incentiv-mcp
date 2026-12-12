@@ -183,15 +183,24 @@ async function clearStops(directory: string, paths: string[], reviewed: string, 
     // Claim before comparing. Never unlink a live path that a new disable can replace.
     const claimed = join(directory, `.commit-${randomUUID()}.tmp`);
     await renameWalletPath(path, claimed, assertOwned);
+    let reviewedFile = false, returned = false;
     try {
-      let reviewedFile = false;
       try { reviewedFile = markerIdentity(await readPrivate(claimed)) === ids[i]; }
       finally {
         // Put a stop back unless the claim is exactly the reviewed file, including when it cannot be read.
-        if (!reviewedFile) await writeNew(path, randomUUID()).catch(error => { if (!isExists(error)) throw error; });
+        if (!reviewedFile) await writeNew(path, randomUUID()).catch(async error => {
+          if (isExists(error)) return;
+          // Never delete a claimed stop that could not be replaced. Move it back
+          // unless a concurrent disable has already put a newer stop there.
+          if (!await exists(path)) {
+            returned = true;
+            await renameWalletPath(claimed, path, assertOwned);
+          }
+          throw error;
+        });
       }
       if (!reviewedFile) throw changed();
-    } finally { await removeOwned(claimed); }
+    } finally { if (!returned) await removeOwned(claimed); }
   }
 }
 

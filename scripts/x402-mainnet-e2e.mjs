@@ -7,6 +7,7 @@ import { hostname, tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { createInterface } from "node:readline/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { decodePaymentRequiredHeader } from "@x402/core/http";
@@ -21,7 +22,7 @@ import { WalletService } from "../dist/wallet/service.js";
 import { activationDigest, localWalletStore } from "../dist/wallet/store.js";
 import { walletProfile } from "../dist/wallet-profile.js";
 import { NETWORK, PRICE, SCHEME, preflightSeller, startSeller, startTunnel } from "./x402-mainnet-seller.mjs";
-import { disableBuyer } from "./x402-buyer-cleanup.mjs";
+import { REENABLE_HINT, clearBuyerStops, disableBuyer } from "./x402-buyer-cleanup.mjs";
 import { installTestPackage } from "./install-test-package.mjs";
 
 const directory = resolve(process.env.X402_E2E_DIR ?? ".x402-mainnet-e2e");
@@ -222,8 +223,41 @@ async function configureBuyer(run, policy, enabled = true) {
     const service = new WalletService(new Ctx(MAINNET), localWalletStore(MAINNET, run.buyerProfile));
     // Automated checks must never authorize clearing an emergency marker.
     const activation = await service.store.session(async s => activationDigest(s.envelope));
-    await service.configure(policy, passphrase, false, digest([]), enabled, [], activation);
+    await service.configure(policy, passphrase, false, digest([]), enabled, [], activation).catch(error => {
+      if (error?.code === "approval_required") error.message += `. ${REENABLE_HINT}`;
+      throw error;
+    });
   } finally { passphrase.fill(0); }
+}
+
+/**
+ * Human-only: clear the buyer's emergency stops after checking the wallet. The
+ * runner never does this. The buyer is left disabled under a policy that cannot pay.
+ */
+async function reenable(run) {
+  // A guard against accidental automation, not a security boundary: the passphrase is in the OS store.
+  if (!process.stdin.isTTY) throw new Error("Run reenable yourself in an interactive terminal");
+  await mkdir(directory, { mode: 0o700, recursive: true });
+  await acquireLock();
+  try { await reenableBuyer(run); }
+  finally { await unlink(lock); }
+}
+
+async function reenableBuyer(run) {
+  const service = new WalletService(new Ctx(MAINNET), localWalletStore(MAINNET, run.buyerProfile));
+  const review = await service.review();
+  assert.equal(getAddress(review.wallet.account), getAddress(run.buyer));
+  console.log(JSON.stringify({ wallet: review.wallet, records: review.records }, null, 2));
+  const prompt = createInterface({ input: process.stdin, output: process.stdout });
+  const answer = await prompt.question("Type CLEAR STOP to remove the buyer's emergency stops and leave it disabled: ").finally(() => prompt.close());
+  if (answer.trim() !== "CLEAR STOP") throw new Error("Cancelled. The buyer's stops are unchanged.");
+  const credentials = await nativeCredentials(walletProfile(run.buyerProfile).credentialService);
+  const passphrase = await credentials.read(adminKey);
+  assert.ok(passphrase, "The isolated test wallet's administration credential is unavailable");
+  // This policy allows no recipient and no x402 site.
+  try { await clearBuyerStops(service, { recordsDigest: digest(review.records), activationDigest: review.activationDigest }, passphrase, limits()); }
+  finally { passphrase.fill(0); }
+  console.log("The buyer's emergency stops are cleared and the buyer is disabled. Run preflight or the suite again.");
 }
 
 async function verifyFreeRefusals(run, seller, dist, signal) {
@@ -506,8 +540,8 @@ async function main(args) {
   const flags = args.slice(2);
   const fundedRun = args[0] === "run" && args[1] === "--approve-mainnet-spend" &&
     flags.length === new Set(flags).size && flags.every(flag => ["--retry-failed", "--drop-response"].includes(flag));
-  if (!fundedRun && !(args.length === 1 && ["status", "preflight"].includes(args[0]))) {
-    throw new Error("Use prepare, preflight, status, unlock, or run --approve-mainnet-spend [--retry-failed] [--drop-response]. One purchase may spend up to 0.05 real USDC.");
+  if (!fundedRun && !(args.length === 1 && ["status", "preflight", "reenable"].includes(args[0]))) {
+    throw new Error("Use prepare, preflight, status, unlock, reenable, or run --approve-mainnet-spend [--retry-failed] [--drop-response]. One purchase may spend up to 0.05 real USDC.");
   }
   const run = await load("run.json");
   assert.ok(run, "Prepare the isolated mainnet test wallet first");
@@ -515,6 +549,7 @@ async function main(args) {
   assert.equal(run.chainId, MAINNET.identity.chainId);
   assert.equal(run.buyerProfile, `x402-e2e-b-${run.id}`);
   assert.equal(run.sellerProfile, `x402-e2e-s-${run.id}`);
+  if (args[0] === "reenable") return reenable(run);
   return args[0] === "status" ? status(run) : runSuite(run, {
     freeOnly: !fundedRun, retryFailed: flags.includes("--retry-failed"), dropResponse: flags.includes("--drop-response"),
   });

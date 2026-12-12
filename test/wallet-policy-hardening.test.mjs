@@ -6,6 +6,7 @@ import fs, { rm } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { digest } from "../src/wallet/journal.ts";
+import { writeNew } from "../src/wallet/files.ts";
 import { fixture, args, password, limits } from "../scripts/wallet-pipeline-fixture.mjs";
 import { loadConfig, MAINNET, parseConfig } from "../src/config.ts";
 import { Ctx } from "../src/context.ts";
@@ -299,7 +300,10 @@ test("disable during the final activation write survives a restart without eithe
   assert.equal(reopened.submissions.length, 0);
 });
 
-for (const replacements of [1, 2]) test(`review tolerates ${replacements === 1 ? "a repeated disable" : "two repeated disables"} replacing an open marker before stat`, async t => {
+// Windows refuses to replace an open file, so only POSIX reaches the second reopen.
+for (const replacements of [1, 2]) test(`review tolerates ${replacements === 1 ? "a repeated disable" : "two repeated disables"} replacing an open marker before stat`, {
+  skip: replacements === 2 && process.platform === "win32" && "Windows does not replace an open file",
+}, async t => {
   const f = await fixture(t);
   await f.store.disable();
   const target = join(f.root, "wallet", "disabled");
@@ -455,8 +459,9 @@ test("a blocked first marker cannot leave an earlier activation valid", async t 
 });
 
 // An older client writes the same text each time, and only when `disabled` is absent.
+// Like the older client, use the private writer so Windows gets an owner-only ACL.
 async function olderClientDisable(root) {
-  await fs.writeFile(join(root, "wallet", "disabled"), "disabled\n", { mode: 0o600, flag: "wx" })
+  await writeNew(join(root, "wallet", "disabled"), "disabled\n")
     .catch(error => { if (error.code !== "EEXIST") throw error; });
 }
 const activate = (service, review) =>
@@ -557,6 +562,28 @@ test("a blocked reissue of an older-client stop still refuses with wallet_locked
   assert.equal(await fs.readFile(target, "utf8"), "disabled\n");
   await rm(target);
   await assert.rejects(activate(f.service, stale), { code: "approval_required" });
+  await activate(f.service, await f.service.review());
+  assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
+});
+
+test("activation moves a claimed stop back when it cannot write a replacement", async t => {
+  const f = await fixture(t);
+  await f.store.disable();
+  const review = await f.service.review();
+  const target = join(f.root, "wallet", "disabled");
+  const original = await fs.readFile(target, "utf8");
+  const { open } = fs;
+  const mock = t.mock.method(fs, "open", async (path, flags, ...rest) => {
+    const writing = typeof flags === "number" && (flags & (constants.O_WRONLY | constants.O_RDWR)) !== 0;
+    if (/[\\/]\.commit-[0-9a-f-]{36}\.tmp$/.test(path) && !writing) throw Object.assign(new Error("read failed"), { code: "EIO" });
+    if (path === target && writing) throw Object.assign(new Error("write failed"), { code: "EIO" });
+    return open(path, flags, ...rest);
+  });
+  syncBuiltinESMExports();
+  try { await assert.rejects(activate(f.service, review), { code: "wallet_recovery_required" }); }
+  finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(await fs.readFile(target, "utf8"), original);
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
   await activate(f.service, await f.service.review());
   assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
 });
