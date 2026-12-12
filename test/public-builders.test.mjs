@@ -450,6 +450,21 @@ test("portfolio prices respect current holdings and expire when the catalog is u
   assert.equal((await portfolio()).total_value_usd_excl_native, undefined);
 });
 
+test("search and get_asset cannot return an expired catalog price through cached labels", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  ctx.indexer.getAsset = async () => { throw new Error("offline"); };
+  const asset = async () => data(await client.callTool({ name: "get_asset", arguments: { asset: "USDC" } }));
+  const search = async () => data(await client.callTool({ name: "search", arguments: { query: usdc } })).token;
+  assert.equal((await asset()).price, 2);
+  assert.equal((await search()).price, 2);
+  now += 300_000;
+  assert.equal((await asset()).price, undefined);
+  assert.equal((await search()).price, undefined);
+  assert.equal(ctx.cachedTokens().find(token => token.address.toLowerCase() === usdc.toLowerCase()).price, undefined);
+});
+
 test("get_portfolio preserves finite valuations when explorer prices overflow", async t => {
   const { ctx } = context();
   let usdcPrice = 2, otherBalance = 2n;

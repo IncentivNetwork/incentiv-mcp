@@ -95,13 +95,13 @@ export class Ctx {
           const contract = (a.contract || a.assetId) as string | undefined;
           if (!contract || !isAddress(contract)) continue;
           if (a.type !== "ERC20" && a.type !== "erc20" && a.type !== "native") continue;
-          if (typeof a.price === "number" && a.price > 0) prices.set(contract.toLowerCase(), a.price);
+          if (typeof a.price === "number" && Number.isFinite(a.price) && a.price >= 0) prices.set(contract.toLowerCase(), a.price);
+          else prices.delete(contract.toLowerCase());
           this.tokenCache.set(contract.toLowerCase(), {
             address: getAddress(contract),
             symbol: String(a.symbol ?? ""),
             name: String(a.name ?? ""),
             decimals: Number(a.decimals ?? 18),
-            price: typeof a.price === "number" && a.price > 0 ? a.price : undefined,
             holders: typeof a.totalHolders === "number" ? a.totalHolders : undefined,
           });
         }
@@ -151,7 +151,8 @@ export class Ctx {
       if (blockNumber === undefined && symbol !== undefined && name !== undefined && this.tokenCache.get(key) === listed) {
         this.tokenCache.set(key, labelled);
       }
-      return labelled;
+      // Labels can outlive their catalog snapshot. Attach a price only at read time.
+      return { ...labelled, price: this.catalogPrice(address)?.price };
     };
     return { token, withLabels };
   }
@@ -226,7 +227,7 @@ export class Ctx {
       ...info,
       symbol: actualSymbol,
       name: typeof candidate.name === "string" && candidate.name ? candidate.name : info.name,
-      price: typeof candidate.price === "number" && candidate.price > 0 ? candidate.price : info.price,
+      price: candidate.price,
       holders: candidate.totalHolders ?? info.holders,
     };
   }
@@ -239,13 +240,16 @@ export class Ctx {
 
   /** Only the most recent complete catalog load can supply fallback prices. */
   catalogPrice(address: Address) {
-    if (Date.now() - this.tokenListLoaded >= CATALOG_TTL_MS) return;
+    const age = Date.now() - this.tokenListLoaded;
+    if (age < 0 || age >= CATALOG_TTL_MS) return;
     const price = this.catalogPrices.get(address.toLowerCase());
     return price === undefined ? undefined : { price, fetchedAt: this.tokenListLoaded };
   }
 
   cachedTokens(): TokenInfo[] {
-    return [...this.tokenCache.values()];
+    return [...this.tokenCache.values()].map(token => ({
+      ...token, price: token.address === NATIVE ? undefined : this.catalogPrice(token.address)?.price,
+    }));
   }
 
   explorerTx(hash: string): string {
