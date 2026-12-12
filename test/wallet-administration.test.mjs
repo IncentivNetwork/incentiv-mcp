@@ -270,3 +270,22 @@ test("resume refuses to promote an incomplete staged restore with missing histor
   assert.equal(await exists(join(staged, "wallet.json")), true);
   assert.equal(await exists(join(destination.root, "wallet")), false);
 });
+
+test("a configured legacy wallet that fits but is not portable can still approve a new capability manifest", async t => {
+  const f = await fixture(t), prefix = "https://example.org/", file = join(f.root, "wallet", "wallet.json");
+  const size = async () => (await readFile(file)).length;
+  // Older releases had no write-side reservation: size a file-key wallet five bytes under the read limit.
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, enabled: false, restored: false, limits: { ...limits, independentRpcOrigins: [prefix] } }));
+  const pad = MAX_WALLET_JSON_BYTES - 5 - await size();
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, independentRpcOrigins: [prefix + "a".repeat(pad)] } }));
+  assert.equal(await size(), MAX_WALLET_JSON_BYTES - 5);
+  const config = proposed(), store = f.store.withConfig(config);
+  // Every ordinary session is refused until approval, so the policy cannot be reduced first.
+  await assert.rejects(backupWallet(config, store, join(f.parent, "blocked.json"), password, password), { code: "capability_manifest_unapproved" });
+  const approved = await approveCapabilities(store, MAINNET, config, password, digest(await reviewCapabilities(store, MAINNET, config)));
+  assert.equal(approved.approval, "updated_policy_review_required");
+  assert.equal(approved.policy.enabled, false);
+  assert.equal(await size(), MAX_WALLET_JSON_BYTES - 5);
+  // The approved wallet now opens, and backup still asks for a smaller policy rather than writing an unrestorable copy.
+  await assert.rejects(backupWallet(config, store, join(f.parent, "large.json"), password, password), { code: "validation_failed", message: /64 KiB/ });
+});

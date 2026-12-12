@@ -537,9 +537,10 @@ export class WalletStore {
               if (updated.account !== session.envelope.account || updated.owner !== session.envelope.owner || updated.walletId !== session.envelope.walletId) throw new WalletError("wallet_recovery_required", "Wallet update would change its owner or account");
               const json = verifiedWalletJson(this.config, updated, key);
               if (transition) {
-                // Check the exact target before committing lineage or cancelling any pending reviews.
-                // An existing legacy implementation must still be upgradable to edit its limits.
-                if (!session.envelope.policy.configured || transitionScope === "capability") assertPortablePolicy(updated);
+                // The exact target was checked above, before committing lineage or cancelling any pending reviews.
+                // A configured legacy wallet must still be able to approve a release before its limits can be edited,
+                // so only a newly chosen policy must also be portable. configure and backup enforce portability later.
+                if (!session.envelope.policy.configured) assertPortablePolicy(updated);
                 await transition.journal.save();
                 await checkpoint(transition.checkpoint);
                 await lock.assertOwned();
