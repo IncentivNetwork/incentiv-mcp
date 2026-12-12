@@ -425,3 +425,31 @@ test("emergency disable still rejects unsafe directories and linked marker desti
     await assert.rejects(f.store().disable(), { code: "wallet_permissions_invalid" });
   }
 });
+
+test("a wallet session tolerates an emergency disable publishing its marker during the tree check", async t => {
+  const f = await fixture(t);
+  const store = f.store();
+  await store.createOrLoad();
+  const directory = join(f.root, "wallet");
+  const { readdir } = fs;
+  let disabling;
+  // The disable's temporary is listed, then renamed onto the marker before the session inspects it.
+  const listing = t.mock.method(fs, "readdir", async (path, ...options) => {
+    if (path === directory && !disabling) {
+      disabling = f.store().disable();
+      while (!(await readdir(path)).some(name => name.startsWith(".commit-"))) await new Promise(resolve => setImmediate(resolve));
+      const entries = await readdir(path, ...options);
+      await disabling;
+      return entries;
+    }
+    return readdir(path, ...options);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(await store.session(s => s.disabled()), true);
+    assert.ok(disabling);
+  } finally {
+    listing.mock.restore();
+    syncBuiltinESMExports();
+  }
+});

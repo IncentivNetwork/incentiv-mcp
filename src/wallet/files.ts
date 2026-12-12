@@ -94,11 +94,20 @@ export async function verifyPaths(paths: string[]): Promise<void> {
 export async function verifyTree(root: string): Promise<void> {
   const paths: string[] = [];
   async function visit(path: string): Promise<void> {
+    let directory: boolean;
+    // A lock-free emergency disable can rename its temporary file away after readdir lists it.
+    try { directory = await inspect(path); } catch (error) { if (path !== root && isMissing(error)) return; throw error; }
     paths.push(path);
-    if (await inspect(path)) for (const name of await readdir(path)) await visit(join(path, name));
+    if (directory) for (const name of await readdir(path)) await visit(join(path, name));
   }
   await visit(root);
-  if (process.platform === "win32") await windows("verify", paths);
+  if (process.platform !== "win32") return;
+  try { await windows("verify", paths); } catch (error) {
+    const present = [];
+    for (const path of paths) if (await exists(path)) present.push(path);
+    if (present.length === paths.length) throw error;
+    await windows("verify", present);
+  }
 }
 
 export async function privateDirectory(path: string): Promise<void> {
