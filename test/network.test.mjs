@@ -370,6 +370,22 @@ test("live bridge quotes and delivery checks keep network scopes independent", a
   assert.deepEqual(calls, []);
 });
 
+test("malformed contract responses cannot outrank a verified mismatch", async () => {
+  const cfg = fixture(), good = mockedRpc(cfg);
+  const verify = code => verifyNetwork(cfg, (url, method, params) =>
+    method === "eth_getCode" ? code(params[0]) : good(url, method, params), "local", AbortSignal.timeout(1000));
+  for (const invalid of [null, "0x1", "not bytecode"]) {
+    await assert.rejects(verify(() => invalid), { code: "wallet_network_mismatch", pinMismatch: false });
+  }
+  const pins = localContractPins(cfg);
+  const target = pins.at(-1).address;
+  await assert.rejects(verify(address => address === target ? "0x" : null), error => {
+    assert.equal(error.pinMismatch, true);
+    assert.ok(error.message.endsWith(target));
+    return true;
+  });
+});
+
 test("bridge quotes report a code mismatch even when another pin on the same RPC fails first", async () => {
   const cfg = fixture(), good = mockedRpc(cfg);
   cfg.endpoints.rpcUrls = cfg.endpoints.rpcUrls.slice(0, 1);

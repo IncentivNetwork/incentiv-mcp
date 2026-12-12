@@ -97,7 +97,11 @@ async function verifyPins(url: string, pins: ContractPin[], block: Hex, request:
   const unique = new Map(pins.map((p) => [p.address.toLowerCase(), p]));
   const checks = [...unique.values()].map(async (pin) => {
     const code = await request(url, "eth_getCode", [pin.address, block]);
-    if (typeof code !== "string" || !/^0x(?:[0-9a-fA-F]{2})+$/.test(code) || keccak256(code as Hex) !== pin.codeHash) {
+    // Empty bytecode proves the contract is absent. A malformed response proves nothing.
+    if (typeof code !== "string" || !/^0x(?:[0-9a-fA-F]{2})*$/.test(code)) {
+      throw new RpcUnavailable("eth_getCode returned invalid bytecode");
+    }
+    if (code === "0x" || keccak256(code as Hex) !== pin.codeHash) {
       throw new ContractMismatch(`Contract code mismatch at ${pin.address}`);
     }
   });
