@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { concatHex, fromRlp, keccak256, serializeTransaction, toRlp, decodeFunctionData, encodeAbiParameters, encodeEventTopics, formatUnits, getAddress, HttpRequestError, RpcRequestError, zeroAddress } from "viem";
+import { ContractFunctionRevertedError as RevertedError, InvalidInputRpcError } from "viem";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { MAINNET } from "../src/config.ts";
@@ -27,26 +28,27 @@ function context() {
       { contract: usdc, symbol: "USDC", name: "USD Coin", type: "ERC20", decimals: 18, price: 2 },
       { contract: indivisible, symbol: "WHOLE", name: "Indivisible", type: "ERC20", decimals: 6 },
     ] }),
-    accountAssets: async () => ({ items: [{ assetId: usdc }] }),
+    accountAssets: async () => ({ items: [{ assetId: usdc, symbol: "USDC", name: "USD Coin", price: 2 }] }),
   };
   ctx.client = {
-    getBlock: async () => ({ baseFeePerGas: 1n }),
+    getBlock: async () => ({ baseFeePerGas: 1n, number: 42n, hash: "0x" + "ab".repeat(32) }),
     getCode: async () => "0x6000",
     getBalance: async () => max,
     getTransactionCount: async () => 7,
     estimateGas: async () => 21000n,
-    readContract: async ({ address, functionName }) => {
+    readContract: async ({ address, functionName, args }) => {
       reads.push({ address, functionName });
       if (functionName === "decimals") return address.toLowerCase() === indivisible ? 0 : 6;
       if (functionName === "symbol") return address.toLowerCase() === indivisible ? "WHOLE" : "USDC";
       if (functionName === "balanceOf") return max;
-      if (functionName === "readBalances") return [1000000n];
+      if (functionName === "readBalances") return args[1].map(token => token.toLowerCase() === usdc.toLowerCase() ? 1000000n : 0n);
       if (functionName === "checkApproval") return { reject: 0 };
       if (functionName === "getNonce") return 0n;
       if (functionName === "quoteExactInputSingle") return [10n ** 18n, 0n, 0, 100000n];
       assert.fail(`Unexpected contract read: ${functionName}`);
     },
   };
+  ctx.deadlineClient = () => ctx.client;
   return { ctx, reads };
 }
 
@@ -58,6 +60,459 @@ async function connect(t, ctx, screening) {
   t.after(async () => { await client.close(); await bundle.server.close(); });
   return client;
 }
+
+test("get_portfolio still reports canonical tokens, and says discovery failed, when the explorer is down", async t => {
+  const { ctx } = context();
+  const weth = MAINNET.manifest.canonicalTokens.WETH.address;
+  const down = async () => { throw new Error("explorer unavailable"); };
+  ctx.indexer.listAssets = down;
+  ctx.indexer.accountAssets = down;
+  const requested = [];
+  const readBalances = ctx => {
+    const read = ctx.client.readContract;
+    ctx.client.readContract = async call => {
+      if (call.functionName !== "readBalances") return read(call);
+      requested.push(...call.args[1]);
+      return call.args[1].map(token => token.toLowerCase() === weth.toLowerCase() ? 5n * 10n ** 18n : 0n);
+    };
+  };
+  readBalances(ctx);
+  const portfolio = data(await (await connect(t, ctx)).callTool({ name: "get_portfolio", arguments: { address: account } }));
+  assert.equal(portfolio.discovery_available, false);
+  assert.equal(portfolio.discovery_truncated, undefined);
+  assert.match(portfolio.warning, /could not list/);
+  for (const pin of Object.values(MAINNET.manifest.canonicalTokens)) assert.ok(requested.some(token => token.toLowerCase() === pin.address.toLowerCase()), pin.address);
+  assert.ok(requested.includes(getAddress(MAINNET.manifest.contracts.wcent.address)));
+  assert.equal(portfolio.positions.find(p => p.address?.toLowerCase() === weth.toLowerCase())?.token, "WETH");
+
+  const { ctx: healthy } = context();
+  let catalogLoads = 0;
+  healthy.indexer.listAssets = async () => { catalogLoads++; return { items: [] }; };
+  readBalances(healthy);
+  const complete = data(await (await connect(t, healthy)).callTool({ name: "get_portfolio", arguments: { address: account } }));
+  assert.equal(complete.discovery_available, true);
+  assert.equal(complete.discovery_truncated, false);
+  assert.equal(complete.warning, undefined);
+  assert.equal(catalogLoads, 0, "complete discovery must not load the global catalog");
+  assert.ok(complete.positions.some(p => p.address?.toLowerCase() === weth.toLowerCase()));
+});
+
+test("get_portfolio keeps completed pages when explorer discovery is interrupted", async t => {
+  // Nothing has loaded the token catalog yet, as in a fresh server process.
+  const { ctx } = context();
+  const indexer = new IndexerClient("https://explorer.example.test/api/v2");
+  ctx.indexer.accountAssets = indexer.accountAssets.bind(indexer);
+  const holdings = Array.from({ length: 201 }, (_, i) => ({
+    token: { address_hash: "0x" + (1000 + i).toString(16).padStart(40, "0") },
+  }));
+  let failure, observedAbort = false;
+  const deadline = new AbortController(), timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => ms === 10_000 ? deadline.signal : timeout(ms));
+  t.mock.method(globalThis, "fetch", async (url, { signal }) => {
+    const next = new URL(url).searchParams.has("page");
+    if (failure === "initial" || (failure === "malformed" && next)) return Response.json({ error: "busy" });
+    if (failure === "invalid holding") return Response.json({ items: [{ token: { address_hash: "invalid" } }, ...holdings.slice(1, 200)] });
+    if (failure === "timeout" && next) {
+      deadline.abort(new DOMException("Discovery timed out", "TimeoutError"));
+      observedAbort = signal.aborted;
+      signal.throwIfAborted();
+    }
+    return Response.json(next
+      ? { items: holdings.slice(200), next_page_params: null }
+      : { items: holdings.slice(0, 200), next_page_params: { page: 2 } });
+  });
+  const batches = [];
+  const verified = getAddress(holdings[199].token.address_hash);
+  const read = ctx.client.readContract;
+  ctx.client.readContract = async call => {
+    const { functionName, args, blockNumber } = call;
+    if (functionName !== "readBalances") return read(call);
+    assert.equal(blockNumber, 42n);
+    batches.push(args[1]);
+    return args[1].map(token => token === verified ? 3_000_000n : 0n);
+  };
+  ctx.client.getBalance = async ({ blockNumber }) => {
+    assert.equal(blockNumber, 42n);
+    return 0n;
+  };
+  const client = await connect(t, ctx);
+  const portfolio = async () => data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }));
+  const partial = await portfolio();
+  assert.equal(partial.discovery_available, true);
+  assert.equal(partial.discovery_truncated, true);
+  assert.match(partial.warning, /reached its limit/);
+  assert.ok(batches.length > 1);
+  assert.ok(batches.every(batch => batch.length <= 200));
+  assert.ok(batches.flat().includes(getAddress(holdings[199].token.address_hash)));
+  assert.ok(batches.flat().includes(getAddress(indivisible)));
+
+  failure = "initial";
+  const unavailable = await portfolio();
+  assert.equal(unavailable.discovery_available, false);
+  assert.match(unavailable.warning, /could not list/);
+  assert.ok(!unavailable.positions.some(position => position.address === verified));
+
+  for (const outcome of ["malformed", "invalid holding", "timeout"]) {
+    failure = outcome;
+    const incomplete = await portfolio();
+    assert.equal(incomplete.discovery_available, true);
+    assert.equal(incomplete.discovery_truncated, true, outcome);
+    assert.match(incomplete.warning, /incomplete list/);
+    assert.equal(incomplete.positions.find(position => position.address === verified)?.balance, "3");
+  }
+  assert.equal(observedAbort, true);
+});
+
+test("get_portfolio reads decimals at the snapshot even when other units are cached", async t => {
+  const { ctx } = context();
+  assert.equal((await ctx.resolveToken(usdc)).decimals, 6);
+  const read = ctx.client.readContract;
+  ctx.client.readContract = async call => {
+    if (call.functionName !== "decimals") return read(call);
+    assert.equal(call.blockNumber, 42n);
+    return 3;
+  };
+  const client = await connect(t, ctx);
+  const portfolio = data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }));
+  const position = portfolio.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase());
+  assert.equal(position.balance, "1000");
+  assert.equal(position.value_usd, 2000);
+  assert.equal((await ctx.resolveToken(usdc)).decimals, 6);
+});
+
+test("get_portfolio refuses balances when the block hash changes at the same height", async t => {
+  const { ctx } = context();
+  const getBlock = ctx.client.getBlock, read = ctx.client.readContract;
+  let reorganized = false;
+  ctx.client.readContract = async call => {
+    if (call.functionName === "decimals") reorganized = true;
+    return read(call);
+  };
+  ctx.client.getBlock = async args => {
+    const block = await getBlock();
+    return reorganized && args.blockNumber === block.number ? { ...block, hash: "0x" + "cd".repeat(32) } : block;
+  };
+  const client = await connect(t, ctx);
+  const result = await client.callTool({ name: "get_portfolio", arguments: { address: account } });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /snapshot changed/);
+});
+
+test("get_portfolio reads snapshot decimals in parallel and never shows base units as a balance", async t => {
+  const { ctx } = context();
+  const weth = MAINNET.manifest.canonicalTokens.WETH.address.toLowerCase();
+  const read = ctx.client.readContract;
+  let inFlight = 0, peak = 0;
+  ctx.client.readContract = async call => {
+    if (call.functionName === "readBalances") return call.args[1].map(() => 5n);
+    if (call.functionName !== "decimals") return read(call);
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    await sleep(5);
+    inFlight--;
+    if (call.address.toLowerCase() === weth) throw new Error("RPC unavailable");
+    return read(call);
+  };
+  const portfolio = data(await (await connect(t, ctx)).callTool({ name: "get_portfolio", arguments: { address: account } }));
+  const pinnedCount = new Set([...Object.values(MAINNET.manifest.canonicalTokens), MAINNET.manifest.contracts.wcent].map(pin => pin.address.toLowerCase())).size;
+  assert.ok(pinnedCount > 1);
+  assert.ok(peak > 1 && peak <= 16, `peak ${peak}`);
+  const failed = portfolio.positions.find(p => p.address?.toLowerCase() === weth);
+  assert.equal(failed.token, "WETH");
+  assert.equal(failed.raw, "5");
+  assert.equal(failed.balance, undefined);
+  assert.match(failed.note, /decimals unavailable/i);
+  assert.equal(portfolio.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase()).balance, "0.000005");
+});
+
+test("get_portfolio stops waiting for a stalled token catalog", async t => {
+  const { ctx } = context();
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => timeout(ms === 5_000 ? 20 : ms));
+  ctx.indexer.accountAssets = async () => { throw new Error("explorer unavailable"); };
+  ctx.indexer.listAssets = () => new Promise(() => {});
+  const client = await connect(t, ctx);
+  const portfolio = data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }, undefined, { timeout: 2_000 }));
+  assert.equal(portfolio.discovery_available, false);
+  assert.equal(portfolio.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase()).balance, "1");
+});
+
+test("get_portfolio bounds stalled reads and stops them when the caller cancels", async t => {
+  const stalled = stall => {
+    const { ctx } = context();
+    const calls = [], started = Promise.withResolvers(), stopped = Promise.withResolvers();
+    ctx.deadlineClient = signal => Object.fromEntries(Object.entries(ctx.client).map(([method, run]) => [method, async call => {
+      signal.throwIfAborted();
+      const name = call?.functionName ?? method;
+      calls.push(name);
+      if (name !== stall) return run(call);
+      started.resolve();
+      return new Promise((_, reject) => signal.addEventListener("abort", () => { stopped.resolve(); reject(signal.reason); }, { once: true }));
+    }]));
+    return { ctx, calls, started, stopped };
+  };
+  const timeout = AbortSignal.timeout;
+  let shortened;
+  t.mock.method(AbortSignal, "timeout", ms => timeout(ms === shortened ? 20 : ms));
+  const call = (client, options) => client.callTool({ name: "get_portfolio", arguments: { address: account } }, undefined, { timeout: 2_000, ...options });
+
+  // Metadata that stalls costs only the formatting, and the snapshot is still confirmed.
+  shortened = 35_000;
+  const metadata = stalled("decimals");
+  const position = data(await call(await connect(t, metadata.ctx))).positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase());
+  assert.equal(position.raw, "1000000");
+  assert.equal(position.balance, undefined);
+  assert.equal(metadata.calls.at(-1), "getBlock");
+
+  shortened = 45_000;
+  const result = await call(await connect(t, stalled("readBalances").ctx));
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /could not be read in time/);
+
+  shortened = undefined;
+  for (const stall of ["readBalances", "decimals"]) {
+    const cancelled = stalled(stall), caller = new AbortController();
+    const rejected = assert.rejects(call(await connect(t, cancelled.ctx), { signal: caller.signal }));
+    await cancelled.started.promise;
+    caller.abort();
+    await rejected;
+    await cancelled.stopped.promise;
+    await sleep(20);
+    assert.equal(cancelled.calls.at(-1), stall, "a cancelled request must not start more reads");
+  }
+});
+
+test("get_portfolio formats optional holdings while canonical decimals are stalled", async t => {
+  const { ctx } = context();
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => timeout(ms === 35_000 ? 20 : ms));
+  const list = ctx.indexer.accountAssets;
+  ctx.indexer.accountAssets = async () => ({
+    items: [...(await list()).items, { assetId: indivisible, symbol: "WHOLE", name: "Indivisible", price: 2 }],
+  });
+  const read = ctx.client.readContract;
+  ctx.deadlineClient = signal => ({ ...ctx.client, readContract: async call => {
+    signal.throwIfAborted();
+    if (call.functionName === "readBalances" && call.args[1].includes(indivisible)) {
+      return call.args[1].map(token => token === indivisible ? 7n : 0n);
+    }
+    if (call.functionName === "decimals" && call.address.toLowerCase() === usdc.toLowerCase()) {
+      return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    }
+    return read(call);
+  } });
+
+  const client = await connect(t, ctx);
+  const result = data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }, undefined, { timeout: 2_000 }));
+  const canonical = result.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase());
+  assert.equal(canonical.raw, "1000000");
+  assert.equal(canonical.balance, undefined);
+  const optional = result.positions.find(p => p.address === indivisible);
+  assert.equal(optional.balance, "7");
+  assert.equal(optional.value_usd, 14);
+});
+
+test("get_portfolio formats completed batches and keeps metadata slots moving", async t => {
+  const { ctx } = context();
+  const tokens = Array.from({ length: 40 }, (_, i) => getAddress("0x" + (1000 + i).toString(16).padStart(40, "0")));
+  ctx.indexer.accountAssets = async () => ({ items: tokens.map(assetId => ({ assetId, symbol: "T", name: "Token" })) });
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => timeout(ms === 35_000 ? 50 : ms));
+  const read = ctx.client.readContract;
+  let inFlight = 0, peak = 0;
+  ctx.deadlineClient = signal => ({ ...ctx.client, readContract: async call => {
+    signal.throwIfAborted();
+    const stall = () => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    if (call.functionName === "readBalances" && call.args[1].includes(tokens[20])) {
+      if (call.args[1].includes(tokens[0])) throw new RevertedError({ abi: [], functionName: "readBalances", message: "execution reverted" });
+      return stall();
+    }
+    if (call.functionName === "readBalances" && call.args[1].includes(tokens[0])) return call.args[1].map(() => 5n);
+    if (call.functionName !== "decimals") return read(call);
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    try {
+      if (call.address === tokens[0]) return await stall();
+      await sleep(2);
+      return 0;
+    } finally {
+      inFlight--;
+    }
+  } });
+
+  const client = await connect(t, ctx);
+  const result = data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }, undefined, { timeout: 2_000 }));
+  assert.equal(result.positions.find(p => p.address === tokens[0]).balance, undefined);
+  assert.equal(result.positions.find(p => p.address === tokens[19]).balance, "5");
+  assert.deepEqual(result.unreadable_tokens, tokens.slice(20));
+  assert.ok(peak > 1 && peak <= 16, `peak ${peak}`);
+});
+
+test("get_portfolio releases a full set of stalled metadata slots", async t => {
+  const { ctx } = context();
+  const tokens = Array.from({ length: 17 }, (_, i) => getAddress("0x" + (1000 + i).toString(16).padStart(40, "0")));
+  const healthy = tokens.at(-1);
+  ctx.indexer.accountAssets = async () => ({ items: tokens.map(assetId => ({ assetId, symbol: "T", name: "Token" })) });
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => timeout(ms === 5_000 ? 20 : ms === 35_000 ? 150 : ms));
+  const read = ctx.client.readContract;
+  let timedOut = 0;
+  ctx.deadlineClient = signal => ({ ...ctx.client, readContract: async call => {
+    signal.throwIfAborted();
+    if (call.functionName === "readBalances") return call.args[1].map(token => tokens.includes(token) ? 5n : 0n);
+    if (call.functionName !== "decimals") return read(call);
+    if (call.address === healthy) return 0;
+    return new Promise((_, reject) => signal.addEventListener("abort", () => {
+      timedOut++;
+      reject(signal.reason);
+    }, { once: true }));
+  } });
+  const client = await connect(t, ctx);
+  const result = data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }, undefined, { timeout: 2_000 }));
+  assert.equal(timedOut, 16);
+  assert.equal(result.positions.find(p => p.address === tokens[0]).raw, "5");
+  assert.equal(result.positions.find(p => p.address === healthy).balance, "5");
+});
+
+test("get_portfolio isolates tokens whose balance cannot be read", async t => {
+  const { ctx } = context();
+  const addr = i => getAddress("0x" + (1000 + i).toString(16).padStart(40, "0"));
+  const bad = [addr(7), addr(150)], good = addr(8);
+  ctx.indexer.accountAssets = async () => ({ items: Array.from({ length: 200 }, (_, i) => ({ assetId: addr(i), symbol: "T" + i, name: "T" })) });
+  const read = ctx.client.readContract;
+  let reads = 0, failure = () => new RevertedError({ abi: [], functionName: "readBalances", message: "execution reverted" });
+  ctx.client.readContract = async call => {
+    if (call.functionName !== "readBalances") return read(call);
+    reads++;
+    if (call.args[1].some(token => bad.includes(token))) throw failure();
+    return call.args[1].map(token => token === good || token.toLowerCase() === usdc.toLowerCase() ? 1000000n : 0n);
+  };
+  const client = await connect(t, ctx);
+  const call = () => client.callTool({ name: "get_portfolio", arguments: { address: account } });
+  // Over HTTP, viem reports a -32000 answer as invalid input, which also covers RPC failures.
+  const outOfGas = () => new InvalidInputRpcError(new RpcRequestError({ body: {}, url: "https://rpc.example", error: { code: -32000, message: "out of gas" } }));
+  for (const next of [failure, outOfGas]) {
+    failure = next;
+    reads = 0;
+    const portfolio = data(await call());
+    assert.deepEqual(portfolio.unreadable_tokens, bad);
+    assert.match(portfolio.warning, /unknown, not zero/);
+    for (const held of [usdc, good]) assert.equal(portfolio.positions.find(p => p.address?.toLowerCase() === held.toLowerCase()).balance, "1");
+    assert.ok(reads < 40, `${reads} reads`);
+  }
+
+  // An RPC outage is not a bad token, so it fails the call without splitting.
+  failure = () => new HttpRequestError({ url: "https://rpc.example", status: 503 });
+  reads = 0;
+  assert.equal((await call()).isError, true);
+  assert.equal(reads, 2);
+
+  // When time runs out, unread tokens are named and the pinned balances still return.
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => timeout(ms === 15_000 ? 20 : ms));
+  ctx.deadlineClient = signal => ({ ...ctx.client, readContract: async request => {
+    signal.throwIfAborted();
+    const stalls = request.functionName === "readBalances" && request.args[1].includes(good);
+    if (!stalls) return ctx.client.readContract(request);
+    return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  } });
+  const partial = data(await call());
+  assert.equal(partial.unreadable_tokens.length, 200);
+  assert.equal(partial.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase()).balance, "1");
+
+  // The budget also ends at the metadata deadline, so a late start still leaves time to confirm the snapshot.
+  t.mock.method(AbortSignal, "timeout", ms => timeout(ms === 35_000 ? 50 : ms));
+  const started = Date.now();
+  const late = data(await call());
+  assert.ok(Date.now() - started < 1_000, `${Date.now() - started} ms`);
+  assert.equal(late.unreadable_tokens.length, 200);
+  assert.equal(late.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase()).balance, "1");
+});
+
+test("get_portfolio preserves finite valuations when explorer prices overflow", async t => {
+  const { ctx } = context();
+  let usdcPrice = 2, otherBalance = 2n;
+  ctx.indexer.accountAssets = async () => ({ items: [
+    { assetId: usdc, price: usdcPrice },
+    { assetId: indivisible, price: 1e308 },
+  ] });
+  const read = ctx.client.readContract;
+  ctx.client.readContract = async call => call.functionName === "readBalances"
+    ? call.args[1].map(address => address.toLowerCase() === usdc.toLowerCase() ? 1000000n : address === indivisible ? otherBalance : 0n)
+    : read(call);
+  const client = await connect(t, ctx);
+  const portfolio = async () => data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }));
+
+  const partial = await portfolio();
+  assert.equal(partial.total_value_usd_excl_native, 2);
+  assert.equal(partial.positions.find(p => p.address === indivisible).value_usd, undefined);
+  assert.match(partial.valuation_warning, /omit holdings/);
+
+  usdcPrice = 1e308;
+  otherBalance = 1n;
+  const overflow = await portfolio();
+  assert.equal(overflow.positions.find(p => p.address === indivisible).value_usd, 1e308);
+  assert.equal(overflow.total_value_usd_excl_native, undefined);
+  assert.match(overflow.valuation_warning, /subtotal exceeds/);
+});
+
+test("account discovery treats a missing or empty cursor as incomplete and keeps that page's holdings", async t => {
+  const indexer = new IndexerClient("https://explorer.example.test/api/v2");
+  let page;
+  t.mock.method(globalThis, "fetch", async () => Response.json(page));
+  for (const body of [{ items: [{ token: { address_hash: indivisible } }] }, { items: [{ token: { address_hash: indivisible } }], next_page_params: {} }]) {
+    page = body;
+    const holdings = await indexer.accountAssets(account);
+    assert.equal(holdings.interrupted, true, JSON.stringify(body));
+    assert.deepEqual(holdings.items.map(item => item.assetId), [indivisible]);
+  }
+  page = { items: [{ token: { address_hash: indivisible } }], next_page_params: null };
+  assert.equal((await indexer.accountAssets(account)).interrupted, false);
+});
+
+test("get_portfolio reports a canonical token that cannot report its balance and keeps the others", async t => {
+  const { ctx } = context();
+  const weth = getAddress(MAINNET.manifest.canonicalTokens.WETH.address);
+  const read = ctx.client.readContract;
+  ctx.client.readContract = async call => {
+    if (call.functionName !== "readBalances") return read(call);
+    if (call.args[1].includes(weth)) throw new RevertedError({ abi: [], functionName: "readBalances", message: "execution reverted" });
+    return call.args[1].map(token => token.toLowerCase() === usdc.toLowerCase() ? 1000000n : 0n);
+  };
+  const client = await connect(t, ctx);
+  const portfolio = data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }));
+  assert.deepEqual(portfolio.unreadable_tokens, [weth]);
+  assert.match(portfolio.warning, /unknown, not zero/);
+  assert.equal(portfolio.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase()).balance, "1");
+  const { tools } = await client.listTools();
+  const description = tools.find(tool => tool.name === "get_portfolio").description;
+  for (const field of ["discovery_available", "discovery_truncated", "unreadable_tokens", "valuation_warning"]) assert.match(description, new RegExp(field));
+});
+
+test("account discovery stops at a repeated cursor and keeps the received holdings", async t => {
+  const indexer = new IndexerClient("https://explorer.example.test/api/v2");
+  let reads = 0;
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    items: [{ token: { address_hash: reads++ ? recipient : indivisible } }],
+    next_page_params: { page: 2 },
+  }));
+  const holdings = await indexer.accountAssets(account);
+  assert.equal(reads, 2);
+  assert.equal(holdings.interrupted, true);
+  assert.deepEqual(holdings.items.map(item => item.assetId), [indivisible, recipient]);
+});
+
+test("explorer valuations accept numeric prices and reject coerced values", async t => {
+  const indexer = new IndexerClient("https://explorer.example.test/api/v2");
+  const rates = [true, [2], "0x10", "-5", "2.5e-1", 2];
+  const tokens = rates.map(exchange_rate => ({ address_hash: indivisible, exchange_rate }));
+  t.mock.method(globalThis, "fetch", async url => Response.json({
+    items: new URL(url).pathname.includes("/addresses/") ? tokens.map(token => ({ token })) : tokens,
+  }));
+  const expected = [undefined, undefined, undefined, undefined, 0.25, 2];
+  assert.deepEqual((await indexer.accountAssets(account)).items.map(item => item.price), expected);
+  assert.deepEqual((await indexer.listAssets()).items.map(item => item.price), expected);
+});
 
 function data(response) {
   assert.ok(!response.isError, JSON.stringify(response));
@@ -825,7 +1280,9 @@ test("public transfers, swaps and portfolio use authoritative units instead of e
   const swapBatch = decodeFunctionData({ abi: accountAbi, data: swap.user_operation.callData });
   assert.equal(decodeFunctionData({ abi: swapRouterAbi, data: swapBatch.args[2][1] }).args[0].amountIn, 1000000n);
   const portfolio = data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }));
-  assert.equal(portfolio.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase()).balance, "1");
+  const usdcPosition = portfolio.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase());
+  assert.equal(usdcPosition.balance, "1");
+  assert.equal(usdcPosition.value_usd, 2);
   const largest = data(await client.callTool({ name: "build_transfer", arguments: { account, to: recipient, token: "WHOLE", amount: max.toString() } }));
   const largestBatch = decodeFunctionData({ abi: accountAbi, data: largest.user_operation.callData });
   assert.equal(decodeFunctionData({ abi: erc20Abi, data: largestBatch.args[2][0] }).args[1], max);

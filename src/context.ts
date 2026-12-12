@@ -118,12 +118,13 @@ export class Ctx {
   }
 
   /** Resolve authoritative units separately from optional labels. */
-  readAddressToken(address: Address, client = this.client) {
+  readAddressToken(address: Address, client = this.client, blockNumber?: bigint) {
     const key = address.toLowerCase(), listed = this.tokenCache.get(key);
     const token = (async () => {
-      const decimals = this.tokenDecimals.get(key) ?? await client.readContract({ address, abi: erc20Abi, functionName: "decimals" });
+      const cachedDecimals = blockNumber === undefined ? this.tokenDecimals.get(key) : undefined;
+      const decimals = cachedDecimals ?? await client.readContract({ address, abi: erc20Abi, functionName: "decimals", blockNumber });
       if (!Number.isInteger(decimals) || decimals < 0 || decimals > 255) throw new Error("Invalid on-chain token decimals");
-      this.tokenDecimals.set(key, decimals);
+      if (blockNumber === undefined) this.tokenDecimals.set(key, decimals);
       return { ...listed, address, symbol: listed?.symbol ?? "?", name: listed?.name ?? "?", decimals };
     })();
     const withLabels = async (signal?: AbortSignal): Promise<TokenInfo> => {
@@ -134,7 +135,7 @@ export class Ctx {
       }) : undefined;
       const readLabel = (functionName: "symbol" | "name") => {
         if (signal?.aborted) return;
-        const read = labelClient.readContract({ address, abi: erc20Abi, functionName }).catch(() => undefined);
+        const read = labelClient.readContract({ address, abi: erc20Abi, functionName, blockNumber }).catch(() => undefined);
         return expired ? Promise.race([read, expired]) : read;
       };
       const [info, symbol, name] = await Promise.all([
@@ -142,7 +143,7 @@ export class Ctx {
       ]);
       const labelled = { ...info, symbol: symbol ?? "?", name: name ?? "?" };
       // Pricing or label reads can outlast an explorer refresh. Keep the newer entry.
-      if (symbol !== undefined && name !== undefined && this.tokenCache.get(key) === listed) {
+      if (blockNumber === undefined && symbol !== undefined && name !== undefined && this.tokenCache.get(key) === listed) {
         this.tokenCache.set(key, labelled);
       }
       return labelled;
@@ -228,6 +229,10 @@ export class Ctx {
   /** Token discovery metadata; resolve a token before using its units. */
   async knownTokens(): Promise<TokenInfo[]> {
     await this.loadTokenList();
+    return this.cachedTokens();
+  }
+
+  cachedTokens(): TokenInfo[] {
     return [...this.tokenCache.values()];
   }
 

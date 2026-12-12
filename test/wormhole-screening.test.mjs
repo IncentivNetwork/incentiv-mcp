@@ -68,12 +68,12 @@ function context(t, {
     }
   });
   ctx.client = {
-    getBlock: async () => ({ baseFeePerGas: 1n }),
+    getBlock: async () => ({ baseFeePerGas: 1n, number: 123n, hash }),
     getCode: async () => "0x6000",
     getBalance: async () => 10n ** 18n,
-    readContract: async ({ functionName }) => {
+    readContract: async ({ functionName, args }) => {
       switch (functionName) {
-        case "readBalances": return [1000000n, 2000000n];
+        case "readBalances": return args[1].map(address => address === token ? 1000000n : address === usdc ? 2000000n : 0n);
         case "decimals": return 6;
         case "symbol": return "ONCHAIN";
         case "name": return canaryText;
@@ -84,6 +84,7 @@ function context(t, {
       }
     },
   };
+  ctx.deadlineClient = () => ctx.client;
   return ctx;
 }
 
@@ -189,6 +190,9 @@ test("MCP screens token labels while preserving balances, benign text, and inter
   const ctx = context(t);
   const client = await connect(t, ctx);
   const portfolio = await call(client, "get_portfolio", { address: account });
+  // A complete listing, so labels are screened on the normal path, not the incomplete-discovery fallback.
+  assert.equal(portfolio.discovery_available, true);
+  assert.equal(portfolio.discovery_truncated, false);
   const flagged = portfolio.positions.find(p => p.address === token);
   assert.equal(flagged.balance, "1");
   assert.equal(flagged.raw, "1000000");

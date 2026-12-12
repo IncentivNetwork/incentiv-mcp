@@ -16,6 +16,13 @@ function num(v: unknown): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
+function exchangeRate(value: unknown): number | undefined {
+  if (typeof value === "string" && !/^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) return undefined;
+  if (typeof value !== "string" && typeof value !== "number") return undefined;
+  const rate = num(value);
+  return rate !== undefined && rate >= 0 ? rate : undefined;
+}
+
 /** "ERC-20" to "ERC20". */
 function normType(v: unknown): string | undefined {
   return typeof v === "string" ? v.replace(/-/g, "") : undefined;
@@ -161,21 +168,33 @@ export class IndexerClient {
   }
 
   // Accounts
-  async accountAssets(address: string, max = 200) {
+  async accountAssets(address: string, max = 200, signal?: AbortSignal) {
     // ERC-20 holdings only.
-    const raw = await this.getPaged(`/addresses/${address}/tokens`, { type: "ERC-20" }, max);
-    return {
-      total: undefined as number | undefined,
-      items: raw.map((r) => {
-        const token = (r.token ?? {}) as Rec;
-        return {
-          assetId: token.address_hash,
-          symbol: token.symbol,
-          decimals: num(token.decimals),
-          balance: r.value, // display-only; caller re-reads on-chain
-        };
-      }),
-    };
+    const received: Rec[] = [];
+    let interrupted = false;
+    const raw = await this.getPaged(`/addresses/${address}/tokens`, { type: "ERC-20" }, max + 1, true, signal,
+      page => { received.push(...page); }).catch(error => {
+      if (received.length === 0) throw error;
+      interrupted = true;
+      return received;
+    });
+    const items = raw.slice(0, max).flatMap(r => {
+      const token = (r?.token ?? {}) as Rec;
+      if (typeof token.address_hash !== "string" || !isAddress(token.address_hash) || token.address_hash.toLowerCase() === zeroAddress) {
+        interrupted = true;
+        return [];
+      }
+      return [{
+        assetId: token.address_hash,
+        symbol: typeof token.symbol === "string" ? token.symbol : undefined,
+        name: typeof token.name === "string" ? token.name : undefined,
+        price: exchangeRate(token.exchange_rate),
+        decimals: num(token.decimals),
+        balance: r.value, // display-only; caller re-reads on-chain
+      }];
+    });
+    if (interrupted && items.length === 0) throw new Error("Explorer returned no usable holdings");
+    return { total: undefined as number | undefined, truncated: raw.length > max, interrupted, items };
   }
 
   async accountTransfers(address: string, max = 25) {
@@ -277,7 +296,7 @@ function mapToken(t: Rec) {
     name: t.name,
     decimals: num(t.decimals),
     type: normType(t.type),
-    price: num(t.exchange_rate),
+    price: exchangeRate(t.exchange_rate),
     totalHolders: num(t.holders_count),
     totalSupply: t.total_supply,
   };
