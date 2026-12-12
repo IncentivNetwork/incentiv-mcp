@@ -267,7 +267,7 @@ async function verifyFreeRefusals(run, seller, dist, signal) {
   const cases = [
     { name: "disabled wallet", policy, enabled: false, code: "wallet_locked" },
     { name: "x402 disabled", policy: limits(), message: /x402 payments are off/ },
-    { name: "expired policy", policy: { ...policy, expiresAt: 1 }, message: /expired/ },
+    { name: "expired policy", policy, waitForExpiry: true, message: /expired/ },
     { name: "origin allowlist", policy: { ...policy, x402: { ...policy.x402, origins: { mode: "allowlist", origins: ["https://example.com"] } } }, message: /x402_origin_not_allowed/, quoteMessage: /does not allow this site/ },
     { name: "seller allowlist", policy: { ...policy, x402: { ...policy.x402, payTo: { mode: "allowlist", addresses: [run.buyer] } } }, reason: "x402_pay_to_not_allowed" },
     { name: "spend cap", policy: { ...policy, x402: { ...policy.x402, maxPerPayment: (price - 1n).toString() } }, reason: "x402_payment_limit" },
@@ -275,7 +275,12 @@ async function verifyFreeRefusals(run, seller, dist, signal) {
   await withBuyer(run.buyerProfile, async call => {
     for (const check of cases) {
       signal.throwIfAborted();
-      await configureBuyer(run, check.policy, check.enabled);
+      // Activation rejects past deadlines. Let a valid policy expire before asking MCP to use it.
+      const current = check.waitForExpiry ? { ...check.policy, expiresAt: Date.now() + 30_000 } : check.policy;
+      await configureBuyer(run, current, check.enabled);
+      if (check.waitForExpiry) {
+        while (Date.now() < current.expiresAt) await delay(current.expiresAt - Date.now(), undefined, { signal });
+      }
       const before = seller.seen.unpaid;
       const code = check.code ?? "policy_denied";
       const { result: quote } = await call("get_x402_payment_requirements", { url: seller.url }, check.reason ? undefined : code);

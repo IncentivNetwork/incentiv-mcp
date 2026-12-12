@@ -1969,29 +1969,35 @@ export class WalletService {
         throw new WalletError("approval_required", "Review a configured wallet with an emergency stop before clearing it");
       }
       if (old.configured) await authorize(old, passphrase);
+      if (enabled) assertNewDeadlineLive(limits);
       const journal = await Journal.open(s, !old.configured); await this.reconcile(journal);
       if (digest(journal.data.records.filter(r => !terminal(r.status))) !== reviewedDigest) throw new WalletError("approval_required", "Pending operations changed; review them again");
       if (this.consentParentsOutsidePolicy(journal, limits).some(parent => !reviewedConsentParents.includes(parent))) {
         throw new WalletError("approval_required", "Outstanding consent changed. Review the wallet policy and affected parents again");
       }
       if (mode !== "disable" && old.configured && old.restored && !acknowledgedRestored) throw new WalletError("policy_denied", "Confirm the source wallet is disabled or destroyed before re-enabling this restored wallet");
-      const checkDisable = async () => {
+      const checkActivation = async () => {
         if (!enabled && reviewedActivation === undefined) return;
         const marker = await reviewedDisableMarker(s);
         // Unreviewed edits may only update an already active policy.
         if (reviewedActivation === undefined ? !old.enabled || marker !== undefined : activationDigest(s.envelope, marker) !== reviewedActivation) {
           throw new WalletError("approval_required", "Wallet disable status changed. Review permissions before re-enabling");
         }
+        if (enabled) assertNewDeadlineLive(limits);
         return marker;
       };
-      await checkDisable();
+      await checkActivation();
       await this.chain.state(s.envelope); // Reconcile the live nonce before re-enable.
+      // A stop during reconciliation must be recorded even when the deadline also passed.
+      await checkActivation();
       await journal.save();
-      const reviewedDisable = await checkDisable();
+      const reviewedDisable = await checkActivation();
       if (enabled && reviewedDisable) {
         // Invalidate all earlier reviews before a crash can leave a partial set of markers.
         await s.savePolicy({ ...old, enabled: false });
+        assertNewDeadlineLive(limits);
         await s.clearDisabled(reviewedDisable);
+        assertNewDeadlineLive(limits);
       }
       await s.savePolicy({ schemaVersion: 1, configured: true, enabled, limits, administration: old.configured ? old.administration : await newAdministration(passphrase), ...(enabled ? { restored: false } : old.configured && old.restored !== undefined ? { restored: old.restored } : {}) });
       if (mode === "clear-stops") {
@@ -2007,6 +2013,12 @@ export class WalletService {
         return activationDigest(s.envelope, reviewedDisable);
       }
       if (enabled && await latchDisabled(s)) throw new WalletError("wallet_locked", "Wallet disabled during configuration. Review permissions before re-enabling");
+      // Journal and policy writes can outlast a short deadline. The save is durable at this point,
+      // so tell the administrator what actually happened. This stays the session's last step so an
+      // early return from the session cannot skip it.
+      if (enabled && spendPolicyExpired(limits)) {
+        throw new WalletError("policy_expired", "The policy was saved but has already expired. Renew it with wallet policy configure or rebuild permissions with setup.");
+      }
     });
   }
   async approve(id: string, passphrase: Buffer, reviewedDigest: Hex, liveTest = false) {
@@ -2834,7 +2846,7 @@ function neverSent(error: unknown) {
 class SpendPolicyExpiredError extends WalletError {}
 
 /** Whether the local policy has expired, which stops original wallet spends until the user renews it. */
-const spendPolicyExpired = (limits: Limits | undefined, now = Date.now()) => limits?.expiresAt !== undefined && now >= limits.expiresAt;
+export const spendPolicyExpired = (limits: Limits | undefined, now = Date.now()) => limits?.expiresAt !== undefined && now >= limits.expiresAt;
 
 /** Expiry stops original wallet spends. Terminal same-nonce cancellation remains available. */
 function assertSpendPolicyLive(limits: Limits, record?: OperationRecord, now = Date.now()) {
@@ -2843,6 +2855,14 @@ function assertSpendPolicyLive(limits: Limits, record?: OperationRecord, now = D
     ? ` A signed operation still holds its nonce. Check its status or review a replacement with wallet operation resolve ${record.requestId} --replace.`
     : "";
   throw new SpendPolicyExpiredError("policy_expired", `Local wallet policy has expired. Renew it with incentiv-mcp setup in your local terminal.${recovery}`);
+}
+
+/**
+ * A policy being saved as enabled must not already be past its deadline. The wording points at the new limits,
+ * not the stored policy. It names both JSON entry points (wallet policy configure and the test-transfer request) and covers setup too: permissions kept there can expire before ENABLE, and setup cannot edit expiresAt.
+ */
+function assertNewDeadlineLive(limits: Limits) {
+  if (spendPolicyExpired(limits)) throw new SpendPolicyExpiredError("policy_expired", "The new policy's expiresAt has already passed, so it was not saved. In the policy JSON for wallet policy configure or wallet test-transfer, set expiresAt to a future Unix timestamp in milliseconds or remove it. With setup, rebuild permissions without a deadline.");
 }
 
 /** Policy expiry is checked again at the last moment before a payment is signed or first leaves this computer. */
