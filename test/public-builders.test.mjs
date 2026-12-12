@@ -6,6 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { MAINNET } from "../src/config.ts";
 import { Ctx } from "../src/context.ts";
+import { ContractFunctionExecutionError, ContractFunctionRevertedError, decodeFunctionResult } from "viem";
 import { IndexerClient } from "../src/indexer.ts";
 import { accountAbi, erc20Abi, swapRouterAbi } from "../src/abi.ts";
 import { computeUserOpHash, userOpToJson, waitForUserOp } from "../src/userop.ts";
@@ -37,6 +38,7 @@ function context() {
     readContract: async ({ address, functionName }) => {
       reads.push({ address, functionName });
       if (functionName === "decimals") return address.toLowerCase() === indivisible ? 0 : 6;
+      if (functionName === "symbol") return address.toLowerCase() === indivisible ? "WHOLE" : "USDC";
       if (functionName === "balanceOf") return max;
       if (functionName === "readBalances") return [1000000n];
       if (functionName === "checkApproval") return { reject: 0 };
@@ -541,7 +543,7 @@ test("a pending gas quote preserves a newer explorer refresh for duplicate ticke
     return Response.json({ result: { callGasLimit: "0x100", verificationGasLimit: "0x100", preVerificationGas: "0x100" } });
   });
   const client = await connect(t, ctx);
-  assert.equal((await ctx.resolveToken("DUP")).address, first);
+  assert.deepEqual((await ctx.knownTokens()).filter(token => token.symbol === "DUP").map(token => token.holders), [1000, 10]);
   now += 299_999;
   const pending = client.callTool({ name: "get_gas_payment_options", arguments: {} }, undefined, { timeout: 2_000 });
   try {
@@ -554,10 +556,186 @@ test("a pending gas quote preserves a newer explorer refresh for duplicate ticke
     resumeQuote.resolve();
   }
   assert.ok(data(await pending).options.some(option => option.address === first));
-  const transfer = data(await client.callTool({ name: "build_transfer", arguments: { account, to: recipient, token: "DUP", amount: "1" } }));
-  const batch = decodeFunctionData({ abi: accountAbi, data: transfer.user_operation.callData });
-  assert.equal(batch.args[0][0], second);
   assert.deepEqual((await ctx.knownTokens()).filter(token => token.symbol === "DUP").map(token => token.holders), [1, 80]);
+});
+
+test("a duplicate ticker is refused with its candidates, even when one has far more holders", async t => {
+  const { ctx } = context();
+  const popular = "0x0000000000000000000000000000000000000011";
+  const copycat = "0x0000000000000000000000000000000000000012";
+  // Airdropping dust is a cheap way to make a copycat look dominant by holder count.
+  ctx.indexer.listAssets = async ({ q } = {}) => ({ items: [
+    { contract: popular, symbol: "DUP", name: "Original", type: "ERC20", totalHolders: 50 },
+    ...(q ? [{ contract: copycat, symbol: "DUP", name: "Untrusted explorer label", type: "ERC20", totalHolders: 50_000 }] : []),
+  ] });
+  ctx.indexer.sampleAssetAddresses = async () => ({ addresses: [], truncated: false });
+  ctx.deadlineClient = () => ({ readContract: async ({ functionName }) => functionName === "decimals" ? 18 : "DUP" });
+  ctx.client = ctx.deadlineClient();
+  await assert.rejects(ctx.resolveToken("DUP"), error => error.message.includes(popular) && error.message.includes(copycat) && /ambiguous/.test(error.message) && /confirm the address with the user/i.test(error.message));
+  const response = await (await connect(t, ctx)).callTool({ name: "build_transfer", arguments: { account, to: recipient, token: "DUP", amount: "1" } });
+  assert.equal(response.isError, true);
+  const message = JSON.stringify(response.content);
+  assert.match(message, /ambiguous/);
+  assert.doesNotMatch(message, /Untrusted explorer label/);
+  // search must not report a duplicate ticker as nonexistent.
+  const found = data(await (await connect(t, ctx)).callTool({ name: "search", arguments: { query: "DUP" } }));
+  assert.equal(found.kind, "ambiguous_token");
+  assert.deepEqual(found.candidates, [popular, copycat]);
+  assert.match(found.note, /confirm the address with the user/i);
+  const searchClient = await connect(t, ctx);
+  // A symbol no candidate carries is still reported as missing.
+  assert.equal(data(await searchClient.callTool({ name: "search", arguments: { query: "NOPE" } })).kind, "none");
+  const { tools } = await searchClient.listTools();
+  assert.match(tools.find(tool => tool.name === "search").description, /ambiguous_token[\s\S]*unverified_token/);
+
+  // A duplicate already in the cache counts even when the targeted search misses it, and candidates are sorted.
+  const later = "0x0000000000000000000000000000000000000009";
+  ctx.indexer.listAssets = async ({ q } = {}) => ({ items: q
+    ? [{ contract: copycat, symbol: "SOLO", type: "ERC20" }]
+    : [{ contract: later, symbol: "SOLO", type: "ERC20" }] });
+  await ctx.knownTokens();
+  assert.deepEqual(data(await searchClient.callTool({ name: "search", arguments: { query: "SOLO" } })).candidates, [later, copycat].sort());
+  // A cached token the targeted search misses is not reported as nonexistent.
+  ctx.indexer.listAssets = async () => ({ items: [] });
+  assert.equal(data(await searchClient.callTool({ name: "search", arguments: { query: "SOLO" } })).kind, "unverified_token");
+  await assert.rejects(ctx.resolveToken("SOLO"), /Could not verify a unique address/);
+  // A matching row without a usable address could hide a duplicate.
+  ctx.indexer.listAssets = async () => ({ items: [{ contract: popular, symbol: "DUP", type: "ERC20" }, { symbol: "DUP", type: "ERC20" }] });
+  assert.equal(data(await searchClient.callTool({ name: "search", arguments: { query: "DUP" } })).kind, "unverified_token");
+});
+
+test("a cached noncanonical symbol requires a successful, untruncated targeted lookup", async t => {
+  const { ctx } = context();
+  const realListAssets = ctx.indexer.listAssets;
+  await ctx.knownTokens();
+  ctx.indexer.listAssets = async () => { throw new Error("explorer offline"); };
+  await assert.rejects(ctx.resolveToken("WHOLE"), /Could not verify a unique address/);
+  const found = data(await (await connect(t, ctx)).callTool({ name: "search", arguments: { query: "WHOLE" } }));
+  assert.equal(found.kind, "unverified_token");
+  assert.match(found.note, /Could not verify a unique address/);
+  assert.equal((await ctx.resolveToken(indivisible)).address, indivisible);
+  assert.equal((await ctx.resolveToken("USDC")).address, usdc);
+  assert.equal((await ctx.resolveToken("WCENT")).address, getAddress(MAINNET.manifest.contracts.wcent.address));
+
+  const { items } = await realListAssets();
+  ctx.indexer.listAssets = async () => ({ items: [...items, ...items] });
+  assert.equal((await ctx.resolveToken("WHOLE")).address, indivisible);
+  ctx.indexer.listAssets = async () => ({ items: [
+    ...items, ...Array.from({ length: 49 }, () => ({ symbol: "OTHER" })),
+  ] });
+  await assert.rejects(ctx.resolveToken("WHOLE"), /Could not verify a unique address/);
+
+  // A cut-off search must not present the duplicates it happened to see as the complete candidate list.
+  ctx.indexer.listAssets = async () => ({ items: [
+    ...items, { contract: recipient, symbol: "WHOLE", type: "ERC20" }, ...Array.from({ length: 48 }, () => ({ symbol: "OTHER" })),
+  ] });
+  const cutOff = data(await (await connect(t, ctx)).callTool({ name: "search", arguments: { query: "WHOLE" } }));
+  assert.equal(cutOff.kind, "unverified_token");
+  assert.equal(cutOff.candidates, undefined);
+});
+
+test("search reports a failed token read instead of saying nothing matches", async t => {
+  const { ctx } = context();
+  const read = ctx.client.readContract;
+  ctx.client.readContract = async call => {
+    if (call.functionName === failing) throw new HttpRequestError({ url: "https://rpc.example", status: 503, details: "RPC unavailable" });
+    return call.functionName === "symbol" ? "WHOLE" : read(call);
+  };
+  let failing = "decimals";
+  const client = await connect(t, ctx);
+  for (const [query, read] of [["USDC", "decimals"], ["WHOLE", "decimals"], ["WHOLE", "symbol"]]) {
+    failing = read;
+    const result = await client.callTool({ name: "search", arguments: { query } });
+    assert.equal(result.isError, true, `${query} ${read}`);
+    assert.match(result.content[0].text, /RPC unavailable/);
+  }
+  // A contract that rejects symbol() still cannot be verified.
+  ctx.client.readContract = async call => {
+    if (call.functionName === "symbol") throw new ContractFunctionRevertedError({ abi: [], functionName: "symbol", message: "execution reverted" });
+    return read(call);
+  };
+  assert.equal(data(await client.callTool({ name: "search", arguments: { query: "WHOLE" } })).kind, "unverified_token");
+  // A symbol() that answers bytes32 instead of a string cannot be decoded, so it cannot be verified either.
+  const bytes32Symbol = `0x${Buffer.from("WHOLE").toString("hex").padEnd(64, "0")}`;
+  ctx.client.readContract = async call => {
+    if (call.functionName !== "symbol") return read(call);
+    try {
+      return decodeFunctionResult({ abi: erc20Abi, functionName: "symbol", data: bytes32Symbol });
+    } catch (cause) {
+      // viem's readContract wraps a decoding failure this way.
+      throw new ContractFunctionExecutionError(cause, { abi: erc20Abi, functionName: "symbol", contractAddress: call.address });
+    }
+  };
+  const undecodable = data(await client.callTool({ name: "search", arguments: { query: "WHOLE" } }));
+  assert.equal(undecodable.kind, "unverified_token");
+  await assert.rejects(ctx.resolveToken("WHOLE"), /Could not verify a unique address/);
+  // An empty query is not a symbol, so it must not list the whole catalog as candidates.
+  ctx.indexer.listAssets = async () => assert.fail("an empty query must not search");
+  for (const query of ["", "  "]) assert.equal(data(await client.callTool({ name: "search", arguments: { query } })).kind, "none");
+});
+
+test("symbol lookup checks the contract and does not wait for the global explorer catalog", async () => {
+  const { ctx } = context();
+  const list = ctx.indexer.listAssets, searches = [];
+  ctx.indexer.listAssets = (params = {}) => {
+    searches.push(params);
+    return list();
+  };
+  assert.equal((await ctx.resolveToken("WHOLE")).address, indivisible);
+  // A catalog load would call listAssets without q; its failures are swallowed, so record calls instead of asserting inside.
+  assert.equal(searches.length, 1);
+  assert.equal(searches[0].q, "WHOLE");
+  assert.equal(searches[0].type, "ERC20");
+  assert.equal(searches[0].requireCompletePages, true);
+  // One row past the limit is what shows a search was cut off.
+  assert.equal(searches[0].max, 51);
+  const read = ctx.client.readContract;
+  ctx.client.readContract = args => args.functionName === "symbol" ? Promise.resolve("RENAMED") : read(args);
+  await assert.rejects(ctx.resolveToken("WHOLE"), /Could not verify a unique address/);
+  assert.equal((await ctx.resolveToken(indivisible, { loadExplorer: false })).address, indivisible);
+});
+
+test("targeted explorer pagination preserves the filters and caps the decoded response", async t => {
+  const indexer = new IndexerClient("https://explorer.example.test/api/v2");
+  let oversized = false;
+  const queries = [];
+  t.mock.method(globalThis, "fetch", async url => {
+    const query = new URL(url).searchParams;
+    queries.push(query);
+    if (oversized) return Response.json({ items: [], padding: "x".repeat(1024 * 1024) });
+    return Response.json(query.has("page")
+      ? { items: [], next_page_params: null }
+      : { items: [{ address_hash: indivisible, symbol: "WHOLE" }], next_page_params: { page: 2, q: "OTHER", type: "ERC-721" } });
+  });
+  const params = { q: "WHOLE", type: "ERC20", requireCompletePages: true };
+  assert.equal((await indexer.listAssets(params)).items.length, 1);
+  assert.equal(queries.length, 2);
+  assert.equal(queries[1].get("q"), "WHOLE");
+  assert.equal(queries[1].get("type"), "ERC-20");
+  oversized = true;
+  await assert.rejects(indexer.listAssets(params), /exceeds the byte limit/);
+});
+
+test("a symbol search refuses a page without a cursor or a repeated cursor as unverifiable", async t => {
+  const foo = "0x00000000000000000000000000000000000000f1";
+  let next;
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    items: Array.from({ length: 50 }, (_, i) => ({ address_hash: i ? `0x${(i + 1).toString(16).padStart(40, "0")}` : foo, symbol: i ? `OTHER${i}` : "FOO", type: "ERC-20" })),
+    ...(next === undefined ? {} : { next_page_params: next }),
+  }));
+  const indexer = new IndexerClient("https://explorer.example.test/api/v2");
+  // Above one page, as the 51-row symbol search is, so the cursor is followed.
+  const params = { q: "FOO", type: "ERC20", max: 200, requireCompletePages: true };
+  // The explorer ends a list with an explicit null; a page without the field could hide a second FOO on the next one.
+  next = undefined;
+  await assert.rejects(indexer.listAssets(params), /invalid list or pagination cursor/);
+  assert.equal((await indexer.listAssets({ q: "FOO", type: "ERC20" })).items.length, 50, "a plain listing still reads it");
+  const ctx = new Ctx(MAINNET);
+  await assert.rejects(ctx.resolveToken("FOO"), /Could not verify a unique address/);
+  next = { page: 2 };
+  await assert.rejects(indexer.listAssets(params), /repeated a pagination cursor/);
+  next = null;
+  assert.equal((await indexer.listAssets(params)).items.length, 50);
 });
 
 test("aborting explorer sampling cancels a stalled response body", async t => {

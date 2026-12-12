@@ -22,7 +22,7 @@ import {
 } from "viem";
 import { waitForTransactionReceipt } from "viem/actions";
 import type { Ctx, TokenInfo } from "./context.js";
-import { NATIVE } from "./context.js";
+import { NATIVE, TokenSymbolError } from "./context.js";
 import { isTransportFailure } from "./agent-registry.js";
 import {
   bulkBalanceReaderAbi,
@@ -871,7 +871,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     "search",
     {
       title: "Search Incentiv",
-      description: "Search the Incentiv explorer for a block, transaction, user operation, address, or token.",
+      description: "Search the Incentiv explorer for a block, transaction, user operation, address, or token. A token symbol that several contracts share returns kind `ambiguous_token` with candidate addresses, and one that cannot be checked returns `unverified_token`; confirm the token's address with the user before using either.",
       inputSchema: {
         query: z.string().describe("Hash, address, block number, or token symbol"),
         type: z.enum(["block", "transaction", "userOperation"]).optional().describe("Restrict lookup to one kind"),
@@ -921,7 +921,21 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       }
 
       // Otherwise a token symbol.
-      const token = await ctx.resolveToken(q).catch(() => undefined);
+      let symbolError: TokenSymbolError | undefined;
+      const token = await ctx.resolveToken(q).catch(e => {
+        // Any other failure, such as an RPC outage, does not show that nothing matches.
+        if (!(e instanceof TokenSymbolError)) throw e;
+        if (e.reason !== "unknown") symbolError = e;
+        return undefined;
+      });
+      // The symbol is shared by several contracts, or the lookup could not verify one: say so rather than report it missing.
+      if (symbolError) {
+        return ok({
+          kind: symbolError.reason === "ambiguous" ? "ambiguous_token" : "unverified_token",
+          candidates: symbolError.candidates.length ? symbolError.candidates : undefined,
+          note: symbolError.message,
+        });
+      }
       if (token) return ok({ kind: "token", token: token.address === NATIVE ? token : screenToken(token) });
       return ok({ kind: "none", results: [], note: "Nothing on Incentiv matches this query (checked user operations, transactions, blocks, tokens)." });
     }),
