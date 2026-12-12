@@ -407,6 +407,32 @@ test("bridge quotes report a code mismatch even when another pin on the same RPC
   });
 });
 
+test("deadline-bound verification reports a mismatch without waiting for a stalled sibling read", async () => {
+  const cfg = fixture(), good = mockedRpc(cfg), controller = new AbortController();
+  cfg.endpoints.rpcUrls = cfg.endpoints.rpcUrls.slice(0, 1);
+  const [stalled, target] = localContractPins(cfg).map(pin => pin.address);
+  // The stalled read settles only when the deadline aborts, as a real RPC read does.
+  const request = async (url, method, params) => {
+    if (method === "eth_getCode" && params[0] === stalled) {
+      await new Promise((_, reject) => controller.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+    }
+    if (method === "eth_getCode" && params[0] === target) return "0x";
+    return good(url, method, params);
+  };
+  let timer;
+  try {
+    const result = await Promise.race([
+      verifyNetwork(cfg, request, "local", controller.signal).then(() => "verified", error => error),
+      new Promise(resolve => { timer = setTimeout(resolve, 500, "waited for the deadline"); }),
+    ]);
+    assert.equal(result?.pinMismatch, true, String(result));
+    assert.ok(result.message.endsWith(target));
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+});
+
 test("deadline-bound verification reports a pinned mismatch over a sibling RPC failure and retries rate limits", async t => {
   const cfg = fixture(), good = mockedRpc(cfg), [first] = cfg.endpoints.rpcUrls;
   let scenario = "sibling", limited = 0;

@@ -108,14 +108,18 @@ async function verifyPins(url: string, pins: ContractPin[], block: Hex, request:
   await verifyChecks(checks, signal, error => error instanceof ContractMismatch);
 }
 
-// Only optional quotes have a shared deadline. Within it, prefer a verified mismatch over
+// Deadline-bound callers (bridge quotes and remote broadcasts) prefer a verified mismatch over
 // a sibling outage, both among pins on one RPC and among RPCs on the selected networks.
+// A mismatch is reported as soon as it arrives; an outage waits for siblings that may still prove one.
 async function verifyChecks(checks: Promise<void>[], signal: AbortSignal | undefined, mismatch: (error: unknown) => boolean) {
   if (!signal) {
     await Promise.all(checks);
     return;
   }
-  const failures = (await Promise.allSettled(checks)).filter(result => result.status === "rejected");
+  const mismatched = new Promise<never>((_, reject) => {
+    for (const check of checks) check.catch(error => { if (mismatch(error)) reject(error); });
+  });
+  const failures = (await Promise.race([Promise.allSettled(checks), mismatched])).filter(result => result.status === "rejected");
   const failure = failures.find(result => mismatch(result.reason)) ?? failures[0];
   if (failure) throw failure.reason;
 }
