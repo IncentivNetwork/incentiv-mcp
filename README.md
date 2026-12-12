@@ -126,6 +126,8 @@ The server reads from three first-party sources:
 
 Token balances are always re-read on-chain. The explorer is used only to discover which tokens an account holds and to serve history. The balances in `get_portfolio` come from an on-chain `BulkBalanceReader` call, so a lagging indexer cannot produce a wrong balance.
 
+`get_agent_wallet` fails if it cannot read the native balance or a policy-listed token. If a read of any other pinned token fails, that token is missing from `balances` and `spendable_before_new_gas`, and its address is listed in `unavailable_balance_assets`. Treat that balance as unknown, not zero.
+
 ## Development
 
 ```bash
