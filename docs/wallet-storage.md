@@ -177,7 +177,8 @@ an error. Keep any stop file that was written and retry the command.
 
 The CLI then tries to save the disable in the authenticated policy. **Keep
 both files.** If the CLI cannot open a verified session, losing both files
-before the policy is saved can undo the stop. A later status check, policy
+before the policy is saved can undo the stop. The same applies if a later
+session sees the stop but cannot write the policy. A later status check, policy
 review, activation check, x402 check or signing attempt that sees a new stop
 tries to record it, even before first setup or when signing is already disabled.
 
@@ -186,10 +187,18 @@ activation reviews even if both stop files later disappear. After that write,
 `disabled.observed` caches a digest of the nonce and the stop files so repeated
 checks of the same stop can preserve a fresh review. The receipt may remain
 after reactivation. It cannot enable or disable signing on its own. If it is
-missing while a stop is present, the next check records the stop again and
-the user may need to repeat the review. If a verified session cannot read a
-stop file or its receipt, it tries to save a disabled policy and invalidate
-prior reviews before reporting the read error.
+missing or damaged while a stop is present, the next check records the stop
+again and replaces it, and the user may need to repeat the review. If a
+verified session cannot read a stop file, it tries to save a disabled policy
+and invalidate prior reviews before reporting the read error.
+
+Each disable writes a random identifier. Older clients and restore write fixed
+text, so a stop they write after a loss would look like one already recorded.
+A session that sees fixed text replaces each existing stop file with a fresh
+identifier before it records the stop. It adds no second file, so an older
+client can still clear the stop. If the replacement fails, the session still
+refuses and requires a new review. An older client still skips its disable
+when `disabled` already exists.
 
 To re-enable, review the wallet again and supply the administration passphrase.
 The review identifies the encrypted policy version and the exact set of stop

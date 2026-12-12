@@ -84,41 +84,83 @@ async function publishStop(path: string, id: string) {
   }
 }
 
-const markerIdentity = async (path: string) => digest((await readPrivate(path)).toString("hex"));
-
-async function readStops(paths: string[]) {
-  const ids = await Promise.all(paths.map(async path => {
-    if (!await exists(path)) return null;
-    try { return await markerIdentity(path); }
-    catch (error) {
-      // A replacement between open and fstat leaves the old handle with zero
-      // links. Reopen once with all the same type, link, size and ACL checks.
-      if (!(error instanceof WalletError && error.code === "wallet_recovery_required")) throw error;
-      return markerIdentity(path);
-    }
-  }));
-  return { ids, identity: ids.some(id => id !== null) ? digest(ids) : undefined };
+// An open destination can block replacement on Windows. Give the other path
+// its own chance to invalidate a prior review, but report partial failure.
+async function publishStops(directory: string, id: string) {
+  let failure: unknown;
+  for (const path of stopPaths(directory)) {
+    try { await publishStop(path, id); }
+    catch (error) { failure ??= error; }
+  }
+  if (failure) throw failure;
 }
 
-// If a marker or receipt cannot be read, invalidate outstanding reviews before
-// reporting the error. Never treat damaged evidence as permission to continue.
+// Each disable from this version writes a fresh UUID. Older clients and restore
+// write fixed text, which can come back with the same identity after a loss.
+const UNIQUE_STOP = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const markerIdentity = (content: Buffer) => digest(content.toString("hex"));
+
+async function readMarker(path: string) {
+  // A replacement between open and fstat leaves the old handle with zero links.
+  // Reopen with all the same type, link, size and ACL checks. A burst of
+  // disables can replace the file again, so allow a few attempts.
+  for (let attempt = 1; ; attempt++) {
+    try { return await readPrivate(path); }
+    catch (error) {
+      if (attempt >= 5 || !(error instanceof WalletError && error.code === "wallet_recovery_required")) throw error;
+    }
+  }
+}
+
+async function readStops(paths: string[]) {
+  const contents = await Promise.all(paths.map(async path => await exists(path) ? readMarker(path) : null));
+  const ids = contents.map(content => content === null ? null : markerIdentity(content));
+  return {
+    ids, identity: ids.some(id => id !== null) ? digest(ids) : undefined,
+    fixed: contents.some(content => content !== null && !UNIQUE_STOP.test(content.toString())),
+  };
+}
+
+// The caller holds the wallet lock. A stop with fixed text is reissued with a
+// fresh UUID before it is recorded, so a later stop never matches its receipt.
+async function observeStops(directory: string, assertOwned: () => Promise<void>) {
+  const paths = stopPaths(directory);
+  const stops = await readStops(paths);
+  if (!stops.fixed) return stops.identity;
+  await assertOwned();
+  const id = randomUUID();
+  try {
+    // Replace only existing files. An older client clears `disabled` alone,
+    // so creating `disabled.pending` here would block its reactivation.
+    for (const [i, path] of paths.entries()) if (stops.ids[i] !== null) await publishStop(path, id);
+  } catch {
+    // The stop still blocks this call. An identity no review can match reseals
+    // the policy now and forces a new review after the write succeeds.
+    return digest({ unrecorded: randomUUID() });
+  }
+  return (await readStops(paths)).identity;
+}
+
+// If a marker cannot be read, invalidate outstanding reviews before reporting
+// the error. Never treat damaged evidence as permission to continue.
 async function readStopEvidence<T>(s: WalletSession, read: () => Promise<T>): Promise<T> {
   try { return await read(); }
   catch (error) {
-    await s.savePolicy({ ...s.envelope.policy, enabled: false });
+    // Report the read error even if this write fails too. Both refuse the call.
+    await s.savePolicy({ ...s.envelope.policy, enabled: false }).catch(() => undefined);
     throw error;
   }
 }
 
 // A disabled flag alone cannot distinguish two stops. Remember which exact
-// marker set this disabled envelope has already recorded. Losing the receipt
-// only forces another reseal. It never authorizes activation or marker removal.
+// marker set this disabled envelope has already recorded. Losing or damaging
+// the receipt only forces another reseal, which then overwrites it. It never
+// authorizes activation or marker removal.
 export async function recordStop(s: WalletSession, marker: string) {
-  const receipt = join(s.directory, "disabled.observed");
   const policy = s.envelope.policy;
   if (!policy.enabled) {
-    const recorded = await readStopEvidence(s, async () =>
-      await exists(receipt) && (await readPrivate(receipt)).toString() === activationDigest(s.envelope, marker));
+    const recorded = await readPrivate(join(s.directory, "disabled.observed"))
+      .then(receipt => receipt.toString() === activationDigest(s.envelope, marker), () => false);
     if (recorded) return;
   }
   await s.savePolicy({ ...policy, enabled: false });
@@ -142,10 +184,13 @@ async function clearStops(directory: string, paths: string[], reviewed: string, 
     const claimed = join(directory, `.commit-${randomUUID()}.tmp`);
     await renameWalletPath(path, claimed, assertOwned);
     try {
-      if (await markerIdentity(claimed) !== ids[i]) {
-        await writeNew(path, randomUUID()).catch(error => { if (!isExists(error)) throw error; });
-        throw changed();
+      let reviewedFile = false;
+      try { reviewedFile = markerIdentity(await readPrivate(claimed)) === ids[i]; }
+      finally {
+        // Put a stop back unless the claim is exactly the reviewed file, including when it cannot be read.
+        if (!reviewedFile) await writeNew(path, randomUUID()).catch(error => { if (!isExists(error)) throw error; });
       }
+      if (!reviewedFile) throw changed();
     } finally { await removeOwned(claimed); }
   }
 }
@@ -214,15 +259,7 @@ export class WalletStore {
     // Only inspect the directories we traverse and the destinations we replace.
     // A journal commit or lock release can remove unrelated entries during a tree walk.
     await verifyPaths([this.deps.root, directory]);
-    const id = randomUUID();
-    // An open destination can block replacement on Windows. Give the other
-    // path its own chance to invalidate a prior review, but report partial failure.
-    let failure: unknown;
-    for (const path of stopPaths(directory)) {
-      try { await publishStop(path, id); }
-      catch (error) { failure ??= error; }
-    }
-    if (failure) throw failure;
+    await publishStops(directory, randomUUID());
   }
 
   async restore(snapshot: RestoreSnapshot) {
@@ -422,7 +459,7 @@ export class WalletStore {
                 authenticationConfig = this.config;
               } finally { owner.fill(0); }
             },
-            disableDigest: () => readStopEvidence(session, async () => (await readStops(stops)).identity),
+            disableDigest: () => readStopEvidence(session, () => observeStops(target, lock.assertOwned)),
             clearDisabled: async reviewed => {
               if (session.envelope.policy.enabled) throw new WalletError("wallet_locked", "Disable the policy before clearing its marker");
               await clearStops(target, stops, reviewed, lock.assertOwned);
