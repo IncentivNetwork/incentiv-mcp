@@ -18,9 +18,10 @@ import { nativeCredentials } from "../dist/wallet/credentials.js";
 import { syncDirectory } from "../dist/wallet/files.js";
 import { digest } from "../dist/wallet/journal.js";
 import { WalletService } from "../dist/wallet/service.js";
-import { localWalletStore } from "../dist/wallet/store.js";
+import { activationDigest, localWalletStore } from "../dist/wallet/store.js";
 import { walletProfile } from "../dist/wallet-profile.js";
 import { NETWORK, PRICE, SCHEME, preflightSeller, startSeller, startTunnel } from "./x402-mainnet-seller.mjs";
+import { disableBuyer } from "./x402-buyer-cleanup.mjs";
 import { installTestPackage } from "./install-test-package.mjs";
 
 const directory = resolve(process.env.X402_E2E_DIR ?? ".x402-mainnet-e2e");
@@ -219,7 +220,9 @@ async function configureBuyer(run, policy, enabled = true) {
   assert.ok(passphrase, "The isolated test wallet's administration credential is unavailable");
   try {
     const service = new WalletService(new Ctx(MAINNET), localWalletStore(MAINNET, run.buyerProfile));
-    await service.configure(policy, passphrase, false, digest([]), enabled);
+    // Automated checks must never authorize clearing an emergency marker.
+    const activation = await service.store.session(async s => activationDigest(s.envelope));
+    await service.configure(policy, passphrase, false, digest([]), enabled, [], activation);
   } finally { passphrase.fill(0); }
 }
 
@@ -230,7 +233,7 @@ async function verifyFreeRefusals(run, seller, dist, signal) {
   const cases = [
     { name: "disabled wallet", policy, enabled: false, code: "wallet_locked" },
     { name: "x402 disabled", policy: limits(), message: /x402 payments are off/ },
-    { name: "expired policy", policy: { ...policy, expiresAt: 1 }, message: /expired/ },
+    { name: "expired policy", policy, waitForExpiry: true, message: /expired/ },
     { name: "origin allowlist", policy: { ...policy, x402: { ...policy.x402, origins: { mode: "allowlist", origins: ["https://example.com"] } } }, message: /x402_origin_not_allowed/, quoteMessage: /does not allow this site/ },
     { name: "seller allowlist", policy: { ...policy, x402: { ...policy.x402, payTo: { mode: "allowlist", addresses: [run.buyer] } } }, reason: "x402_pay_to_not_allowed" },
     { name: "spend cap", policy: { ...policy, x402: { ...policy.x402, maxPerPayment: (price - 1n).toString() } }, reason: "x402_payment_limit" },
@@ -238,7 +241,12 @@ async function verifyFreeRefusals(run, seller, dist, signal) {
   await withBuyer(run.buyerProfile, async call => {
     for (const check of cases) {
       signal.throwIfAborted();
-      await configureBuyer(run, check.policy, check.enabled);
+      // Activation rejects past deadlines. Let a valid policy expire before asking MCP to use it.
+      const current = check.waitForExpiry ? { ...check.policy, expiresAt: Date.now() + 30_000 } : check.policy;
+      await configureBuyer(run, current, check.enabled);
+      if (check.waitForExpiry) {
+        while (Date.now() < current.expiresAt) await delay(current.expiresAt - Date.now(), undefined, { signal });
+      }
       const before = seller.seen.unpaid;
       const code = check.code ?? "policy_denied";
       const { result: quote } = await call("get_x402_payment_requirements", { url: seller.url }, check.reason ? undefined : code);
@@ -378,6 +386,7 @@ async function runSuite(run, { retryFailed = false, freeOnly = false, dropRespon
   // Reserve the suite before enabling the wallet. Only one runner may reach the funded case.
   await acquireLock();
   const store = localWalletStore(MAINNET, run.buyerProfile);
+  const service = new WalletService(new Ctx(MAINNET), store);
   let enabled = false, temp, passed;
   const controller = new AbortController(), { signal } = controller;
   const interrupted = name => {
@@ -393,7 +402,6 @@ async function runSuite(run, { retryFailed = false, freeOnly = false, dropRespon
     else assert.equal(await load("attempt.json"), undefined, "A funded attempt was already recorded. Use status.");
     temp = await mkdtemp(join(tmpdir(), "incentiv-x402-package-"));
     const { dist, tarballSha256 } = await installTestPackage(root, temp);
-    const service = new WalletService(new Ctx(MAINNET), store);
     const review = await service.review();
     assert.equal(getAddress(review.wallet.account), getAddress(run.buyer));
     assert.equal(review.records.length, 0);
@@ -470,7 +478,7 @@ async function runSuite(run, { retryFailed = false, freeOnly = false, dropRespon
   } finally {
     // Only the suite cleans up. No more work can start from this invocation once it reaches this block.
     try {
-      try { if (enabled) await store.disable(); }
+      try { if (enabled) await disableBuyer(service); }
       finally { if (temp) await rm(temp, { recursive: true, force: true }); }
       await unlink(lock);
     } finally {
