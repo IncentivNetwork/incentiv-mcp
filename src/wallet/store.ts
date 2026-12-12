@@ -6,7 +6,7 @@ import { assertWalletNetwork, NetworkError, verifyWalletSession, type NetworkSco
 import { walletProfile } from "../wallet-profile.js";
 import { assertImplementationUpgrade } from "../account-upgrade.js";
 import { nativeCredentials, type CredentialStore } from "./credentials.js";
-import { exists, isMissing, prepareRoot, privateDirectory, readJson, readPrivate, renameWalletPath, replacePublic, syncDirectory, verifyTree, writeNew } from "./files.js";
+import { exists, isExists, isMissing, prepareRoot, privateDirectory, readJson, readPrivate, renameWalletPath, replacePublic, syncDirectory, verifyTree, writeNew } from "./files.js";
 import { creationLock } from "./lock.js";
 import { authenticateWallet, bindingSchema, generateOwnerKey, manifestApproval, parseEnvelope, publicWallet, sealWallet, unlockWallet, WalletError, type WalletBinding, type WalletEnvelope } from "./keystore.js";
 import { replacePrivate, removeOwned } from "./files.js";
@@ -333,6 +333,9 @@ export class WalletStore {
               await renameWalletPath(disabledPath, claimed, lock.assertOwned);
               try {
                 if (digest((await readPrivate(claimed)).toString("hex")) !== reviewed) {
+                  // Preserve the newer stop even for a stale review of an already-disabled policy.
+                  // A still newer marker at the live path always wins.
+                  await writeNew(disabledPath, randomUUID()).catch(error => { if (!isExists(error)) throw error; });
                   throw new WalletError("approval_required", "Wallet disabled again. Review permissions before re-enabling");
                 }
               } finally { await removeOwned(claimed); }

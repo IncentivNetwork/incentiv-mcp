@@ -47,7 +47,7 @@ export async function setupWallet(service: WalletService, root: string, io: Setu
   const { ask, tell } = io, config = service.ctx.config;
   const existing = await exists(join(root, "wallet"));
   let review = existing ? await service.review() : undefined;
-  const reviewedDisable = review?.disableDigest;
+  const reviewedActivation = review?.activationDigest;
   if (review) {
     tell(`Existing wallet: ${review.wallet.account}. Setup will keep this account and its history.`);
     if (review.wallet.policy.configured) {
@@ -137,7 +137,7 @@ export async function setupWallet(service: WalletService, root: string, io: Setu
       tell("Activation skipped. New wallets remain disabled. Rerun setup to continue.");
       return { account: review.wallet.account, configured: true, activated: false };
     }
-    await service.configure(limits, administration, true, digest(review.records), true, outstanding, reviewedDisable);
+    await service.configure(limits, administration, true, digest(review.records), true, outstanding, reviewedActivation);
     tell(WALLET_CANDIDATE_SIGNING_ENABLED ? "Wallet enabled under the displayed policy. Your AI app may also request approval. No transaction was sent." : "Policy saved; this build's signing gate remains disabled.");
     return { account: review.wallet.account, configured: true, activated: true };
   } finally { administration.fill(0); }

@@ -79,6 +79,10 @@ async function flightActive(flight: X402Flight): Promise<boolean> {
 }
 const dispatch = (dispatch: X402Dispatch) => ({ dispatch });
 
+// The authenticated policy can remain disabled after the marker has been removed.
+// A review from before that disable must never authorize a later activation.
+const activationDigest = (enabled: boolean, marker?: string) => digest({ enabled, marker: marker ?? null });
+
 export class WalletService {
   constructor(readonly ctx: Ctx, readonly store: WalletStore = localWalletStore(ctx.config), readonly chain: WalletChain = new WalletChain(ctx), private readonly signingEnabled = WALLET_CANDIDATE_SIGNING_ENABLED, readonly http: HttpTransport = httpsTransport) {}
   /** Loads `@incentiv/x402` on first payment; tests replace it. */
@@ -1938,10 +1942,10 @@ export class WalletService {
         assertApprovalReview(record, digest(s.envelope.policy));
         if (!record.operation || !record.userOpHash) throw new WalletError("approval_required", "Review the current locally validated operation first");
       }
-      return { wallet: publicWallet(s.envelope), records, disableDigest: await s.disableDigest() };
+      return { wallet: publicWallet(s.envelope), records, activationDigest: activationDigest(s.envelope.policy.enabled, await s.disableDigest()) };
     });
   }
-  async configure(limits: Limits, passphrase: Buffer, acknowledgedRestored: boolean, reviewedDigest: Hex, enabled = true, reviewedConsentParents: readonly string[] = [], reviewedDisable?: string) {
+  async configure(limits: Limits, passphrase: Buffer, acknowledgedRestored: boolean, reviewedDigest: Hex, enabled = true, reviewedConsentParents: readonly string[] = [], reviewedActivation?: string) {
     limitsSchema.parse(limits);
     await this.store.session(async s => {
       const old = s.envelope.policy;
@@ -1953,14 +1957,18 @@ export class WalletService {
       }
       if (enabled && old.configured && old.restored && !acknowledgedRestored) throw new WalletError("policy_denied", "Confirm the source wallet is disabled or destroyed before re-enabling this restored wallet");
       const checkDisable = async () => {
-        if (enabled && await s.disableDigest() !== reviewedDisable) {
+        if (!enabled) return;
+        const marker = await s.disableDigest();
+        // Internal callers without a review can never clear a marker.
+        if (reviewedActivation === undefined ? marker !== undefined : activationDigest(old.enabled, marker) !== reviewedActivation) {
           throw new WalletError("approval_required", "Wallet disable status changed. Review permissions before re-enabling");
         }
+        return marker;
       };
       await checkDisable();
       await this.chain.state(s.envelope); // Reconcile the live nonce before re-enable.
       await journal.save();
-      await checkDisable();
+      const reviewedDisable = await checkDisable();
       if (enabled && reviewedDisable) {
         // A crash after claiming a marker must leave signing disabled.
         if (old.enabled) await s.savePolicy({ ...old, enabled: false });

@@ -124,7 +124,7 @@ test("a disable that cannot take the policy lock survives concurrent activation"
     const f = await fixture(t);
     if (repeated) await f.store.disable();
     const review = await f.service.review();
-    const activate = review => f.service.configure(limits, password, false, digest(review.records), true, [], review.disableDigest);
+    const activate = review => f.service.configure(limits, password, false, digest(review.records), true, [], review.activationDigest);
     const state = f.chain.state;
     f.chain.state = async () => {
       await f.store.disable();
@@ -150,6 +150,20 @@ test("a newer disable between the final check and marker removal leaves the poli
     s.clearDisabled = async reviewed => { await f.store.disable(); await clear(reviewed); };
     return work(s);
   });
-  await assert.rejects(f.service.configure(limits, password, false, digest(review.records), true, [], review.disableDigest), { code: "approval_required" });
+  await assert.rejects(f.service.configure(limits, password, false, digest(review.records), true, [], review.activationDigest), { code: "approval_required" });
   assert.equal(await session(async s => s.envelope.policy.enabled), false);
+  assert.equal(await session(s => s.disabled()), true);
+});
+
+test("a review from before a latched disable cannot enable signing after marker removal", async t => {
+  const f = await fixture(t);
+  const stale = await f.service.review();
+  await f.store.disable();
+  await f.service.latchDisable();
+  await rm(join(f.root, "wallet", "disabled"));
+  const activate = review => f.service.configure(limits, password, false, digest(review.records), true, [], review.activationDigest);
+  await assert.rejects(activate(stale), { code: "approval_required" });
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
+  await activate(await f.service.review());
+  assert.equal((await f.service.review()).wallet.policy.enabled, true);
 });
