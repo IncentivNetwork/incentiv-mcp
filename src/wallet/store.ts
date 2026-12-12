@@ -100,6 +100,24 @@ async function readStops(paths: string[]) {
   return { ids, identity: ids.some(id => id !== null) ? digest(ids) : undefined };
 }
 
+// A disabled flag alone cannot distinguish two stops. Remember which exact
+// marker set this disabled envelope has already recorded. Losing the receipt
+// only forces another reseal. It never authorizes activation or marker removal.
+export async function recordStop(s: WalletSession, marker: string) {
+  const receipt = join(s.directory, "disabled.observed");
+  const policy = s.envelope.policy;
+  if (!policy.enabled && await exists(receipt) &&
+      (await readPrivate(receipt)).toString() === activationDigest(s.envelope, marker)) return;
+  await s.savePolicy({ ...policy, enabled: false });
+  await rememberStop(s, marker);
+}
+
+export async function rememberStop(s: WalletSession, marker: string) {
+  if (s.envelope.policy.enabled) throw new WalletError("wallet_locked", "Cannot record a stop against an enabled policy");
+  await s.assertOwned();
+  await replacePrivate(join(s.directory, "disabled.observed"), activationDigest(s.envelope, marker), { beforeRetry: s.assertOwned });
+}
+
 async function clearStops(directory: string, paths: string[], reviewed: string, assertOwned: () => Promise<void>) {
   const changed = () => new WalletError("approval_required", "Wallet disabled again. Review permissions before re-enabling");
   const { ids, identity } = await readStops(paths);

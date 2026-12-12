@@ -332,3 +332,65 @@ test("review still rejects an oversized emergency marker after retry", async t =
   await assert.rejects(f.service.review(), { code: "wallet_recovery_required" });
   assert.equal(await f.store.session(s => s.disabled()), true);
 });
+
+for (const initial of ["enabled", "disabled", "unconfigured"]) {
+  for (const observer of ["status", "review", "activation", "changed journal", "send", "quote"]) {
+    test(`${observer} invalidates a pre-stop ${initial} review even after restart and loss of both files`, async t => {
+      const f = await fixture(t, { existing: initial === "unconfigured" });
+      if (initial === "unconfigured") await f.store.createOrLoad();
+      if (initial === "disabled") await f.service.latchDisable();
+      const stale = await f.service.review();
+      const activate = (service, snapshot) => service.configure(limits, password, false, digest(snapshot.records), true, [], snapshot.activationDigest);
+      await f.store.disable(); // No CLI session to persist this stop.
+      if (observer === "status") await f.service.get();
+      if (observer === "review") await f.service.review();
+      if (observer === "activation") await assert.rejects(activate(f.service, stale), { code: "approval_required" });
+      if (observer === "changed journal") await assert.rejects(
+        f.service.configure(limits, password, false, digest(["stale"]), true, [], stale.activationDigest), { code: "approval_required" });
+      if (observer === "send" || observer === "quote") await assert.rejects(observer === "send"
+        ? f.service.send("transfer", args(randomUUID()))
+        : f.service.x402Requirements({ url: "https://api.example.com/weather" }), {
+        code: initial === "unconfigured" ? "policy_not_configured" : "wallet_locked",
+      });
+      await removeStops(f.root);
+      const { service } = await fixture(t, { root: f.root, existing: true });
+      await assert.rejects(activate(service, stale), { code: "approval_required" });
+      const fresh = await service.review();
+      assert.equal(fresh.wallet.policy.enabled, false);
+      await activate(service, fresh);
+      assert.equal((await service.review()).wallet.policy.enabled, true);
+    });
+  }
+}
+
+test("a disable during replacement signing leaves the reviewed draft unsigned on disk", async t => {
+  const f = await fixture(t), id = randomUUID();
+  await f.service.send("transfer", args(id));
+  const [draft] = (await f.service.reviewReplacement(id)).records;
+  const sign = f.service.signRaw.bind(f.service);
+  f.service.signRaw = async (...params) => {
+    const signature = await sign(...params);
+    await f.store.disable();
+    return signature;
+  };
+  await assert.rejects(f.service.replace(id, password, digest(draft)), { code: "wallet_locked" });
+  assert.equal(f.submissions.length, 1);
+  const { service } = await fixture(t, { root: f.root, existing: true });
+  const [record] = (await service.review(id)).records;
+  assert.deepEqual(record, draft);
+});
+
+test("repeat observations preserve a fresh review and a lost receipt only forces another review", async t => {
+  const f = await fixture(t);
+  await f.store.disable();
+  const first = await f.service.review();
+  await f.service.get();
+  assert.equal((await f.service.review()).activationDigest, first.activationDigest);
+  await rm(join(f.root, "wallet", "disabled.observed"));
+  const activate = review => f.service.configure(limits, password, false, digest(review.records), true, [], review.activationDigest);
+  await assert.rejects(activate(first), { code: "approval_required" });
+  const fresh = await f.service.review();
+  await f.service.get();
+  await activate(fresh);
+  assert.equal((await f.service.review()).wallet.policy.enabled, true);
+});

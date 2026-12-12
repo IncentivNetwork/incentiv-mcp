@@ -653,3 +653,12 @@ test("reconnect persists a stop that arrives after setup's initial review", asyn
   for (const name of ["disabled", "disabled.pending"]) await rm(join(f.root, "wallet", name));
   assert.equal((await review()).wallet.policy.enabled, false);
 });
+
+test("setup carries a reviewed offline stop through first policy creation and backup", async t => {
+  const f = await fixture(t, { existing: true });
+  await f.store.createOrLoad();
+  await f.store.disable();
+  const { io } = interaction(freshAnswers(), join(f.parent, "first-backup.json"));
+  assert.equal((await setupWallet(f.service, f.root, io)).activated, true);
+  assert.equal(await f.store.session(s => s.disabled()), false);
+});

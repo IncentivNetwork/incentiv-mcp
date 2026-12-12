@@ -130,6 +130,7 @@ and native credential APIs do not guarantee complete memory zeroization.
     master.key                  # explicit file-key mode only
     disabled                    # emergency-stop marker, when present
     disabled.pending            # second stop file until reviewed reactivation
+    disabled.observed           # optional receipt for the last recorded stop
     operations/
       journal.json              # authenticated atomic history and spend ledger
 ```
@@ -175,8 +176,16 @@ command checks the destination paths without walking the changing journal.
 The CLI then tries to save the disable in the authenticated policy. **Keep
 both files.** If the CLI cannot open a verified session, losing both files
 before the policy is saved can undo the stop. A later status check, policy
-review, activation check, x402 check or signing attempt that sees a marker
-on an enabled wallet tries to save the disable again.
+review, activation check, x402 check or signing attempt that sees a new stop
+tries to record it, even before first setup or when signing is already disabled.
+
+Recording a stop reseals the wallet with a fresh nonce. This invalidates earlier
+activation reviews even if both stop files later disappear. After that write,
+`disabled.observed` caches a digest of the nonce and the stop files so repeated
+checks of the same stop can preserve a fresh review. The receipt may remain
+after reactivation. It cannot enable or disable signing on its own. If it is
+missing while a stop is present, the next check records the stop again and
+the user may need to repeat the review.
 
 To re-enable, review the wallet again and supply the administration passphrase.
 The review identifies the encrypted policy version and the exact set of stop

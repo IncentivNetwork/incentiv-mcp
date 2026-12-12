@@ -13,7 +13,7 @@ import { BundlerEstimateRejectedError, BundlerUnavailableError, userOpToJson } f
 import { publicWallet, unlockWallet, WalletError } from "./keystore.js";
 import { RpcDisagreementError, WalletLockBusyError } from "./errors.js";
 import { rpcOutage } from "./outage.js";
-import { activationDigest, localWalletStore, type WalletSession, type WalletStore } from "./store.js";
+import { activationDigest, localWalletStore, recordStop, rememberStop, type WalletSession, type WalletStore } from "./store.js";
 import { archivedSchema, Journal, digest, holdsMainNonce, intentSchema, ownsNonce, pendingReservation, signedReplacements, terminal, unsignedReviewLapsed, type ArchivedMainOperation, type Intent, type OperationRecord } from "./journal.js";
 import { addSpend, assessPolicy, authorize, limitsSchema, newAdministration, policyViolations, registryParentAllowed, x402QuoteViolations, x402Violations, type Limits, type PolicyAssessment, type Spend } from "./policy.js";
 import { MIN_SWAP_REMAINING_SECONDS, REORG_MARGIN_BLOCKS, SWAP_DEADLINE_SECONDS, WalletChain, isTransportFailure, type ChainState } from "./chain.js";
@@ -85,11 +85,12 @@ export class WalletService {
   x402Loader: typeof incentivX402 = incentivX402;
   create() { return this.store.createOrLoad(); }
   async signingDisabled(): Promise<boolean> {
-    return this.store.session(async s => !s.envelope.policy.enabled || await latchDisabled(s));
+    return this.store.session(async s => await latchDisabled(s) || !s.envelope.policy.enabled);
   }
   private async enabled(s: WalletSession): Promise<Limits> {
+    const disabled = await latchDisabled(s);
     if (!s.envelope.policy.configured) throw new WalletError("policy_not_configured", "Run incentiv-mcp setup in your local terminal");
-    if (!s.envelope.policy.enabled || await latchDisabled(s)) throw new WalletError("wallet_locked", "Wallet is disabled; local administration authorization is required");
+    if (disabled || !s.envelope.policy.enabled) throw new WalletError("wallet_locked", "Wallet is disabled; local administration authorization is required");
     return s.envelope.policy.limits;
   }
   /**
@@ -1084,9 +1085,10 @@ export class WalletService {
     // The request goes out from this computer and the endpoint may act on it, so x402 must be on and the site allowed.
     const checkPolicy = async (s: WalletSession) => {
       await s.assertOwned();
+      const stopped = await latchDisabled(s);
       const policy = s.envelope.policy;
       if (!policy.configured) throw new WalletError("policy_not_configured", "Run incentiv-mcp setup in your local terminal; nothing was sent");
-      if (!policy.enabled || await latchDisabled(s)) throw new WalletError("wallet_locked", "Wallet is disabled, so it sends no x402 requests; local administration authorization is required. Nothing was sent");
+      if (stopped || !policy.enabled) throw new WalletError("wallet_locked", "Wallet is disabled, so it sends no x402 requests; local administration authorization is required. Nothing was sent");
       assertPolicyLive(policy.limits, "nothing was sent");
       if (!policy.limits.x402) throw new WalletError("policy_denied", "x402 payments are off in local wallet policy, so this wallet sends no x402 requests; the user can enable them with incentiv-mcp setup");
       if (x402Violations(policy.limits, req.origin, ZERO_ADDRESS, "0").includes("x402_origin_not_allowed")) throw new WalletError("policy_denied", "Local wallet policy does not allow this site for x402, so nothing was sent");
@@ -1121,9 +1123,10 @@ export class WalletService {
     const unproven = (error: WalletError) => postActed ? new WalletError(error.code, `${error.detail}.${postActed}`) : error;
     // Use the same fresh policy for seller content and payment eligibility.
     const current = await this.store.session(async s => {
+      const stopped = await latchDisabled(s);
       const policy = s.envelope.policy;
       if (!policy.configured) return { limits: undefined, reasons: ["policy_not_configured"] };
-      const disabled = !policy.enabled || await latchDisabled(s);
+      const disabled = stopped || !policy.enabled;
       return { limits: policy.limits, reasons: disabled ? ["wallet_disabled"] : [] };
     }).catch((error: unknown) => {
       // Keep a known non-payment HTTP outcome even if the wallet cannot reopen after transmission.
@@ -1907,7 +1910,7 @@ export class WalletService {
       const spendable = Object.fromEntries(Object.entries(balances).map(([token, amount]) => [token, (BigInt(amount) > BigInt(reserved[token] ?? "0") ? BigInt(amount) - BigInt(reserved[token] ?? "0") : 0n).toString()]));
       const gasDeposit = await this.chain.gasDeposit(s.envelope);
       // The CLI writes the marker without the wallet lock, including while these reads are in flight.
-      const disabled = latched || !policy.enabled || await latchDisabled(s);
+      const disabled = latched || await latchDisabled(s) || !policy.enabled;
       // release_approved is retained as a legacy alias for the local signing gate.
       // It never attests to public release review or npm publication.
       return { ...publicWallet(s.envelope), reason: !policy.configured ? "policy_not_configured" : disabled ? "wallet_disabled" : "operation_required_for_gas_estimate", deployed: state.deployed, balances, ...(unavailableBalanceAssets.length ? { unavailable_balance_assets: unavailableBalanceAssets } : {}), entrypoint_gas_deposit_wei: gasDeposit, pending_reservations: reserved, spendable_before_new_gas: spendable, gas_options: policy.configured ? Object.keys(policy.limits.tokens) : [], estimated_max_gas_payment: null, pending_operations: journal.data.records.filter(r => !terminal(r.status)).map(statusResult(s, journal)), candidate_signing_enabled: this.signingEnabled, release_approved: this.signingEnabled, next_action: !policy.configured ? "Run incentiv-mcp setup in your own terminal" : disabled ? "Run incentiv-mcp setup to review permissions, back up and re-enable" : "Provide a transfer or swap intent to check exact transfer-plus-gas readiness" };
@@ -1948,6 +1951,8 @@ export class WalletService {
   async configure(limits: Limits, passphrase: Buffer, acknowledgedRestored: boolean, reviewedDigest: Hex, enabled = true, reviewedConsentParents: readonly string[] = [], reviewedActivation?: string) {
     limitsSchema.parse(limits);
     return this.store.session(async s => {
+      // Authorization and journal reconciliation can both exit before the final activation checks.
+      await reviewedDisableMarker(s);
       const old = s.envelope.policy;
       if (old.configured) await authorize(old, passphrase);
       const journal = await Journal.open(s, !old.configured); await this.reconcile(journal);
@@ -1976,7 +1981,10 @@ export class WalletService {
       }
       await s.savePolicy({ schemaVersion: 1, configured: true, enabled, limits, administration: old.configured ? old.administration : await newAdministration(passphrase), ...(enabled ? { restored: false } : old.configured && old.restored !== undefined ? { restored: old.restored } : {}) });
       // Carry the original marker through setup's own disabled policy write.
-      if (!enabled && reviewedActivation !== undefined) return activationDigest(s.envelope, reviewedDisable);
+      if (!enabled && reviewedActivation !== undefined) {
+        if (reviewedDisable) await rememberStop(s, reviewedDisable);
+        return activationDigest(s.envelope, reviewedDisable);
+      }
       if (enabled && await latchDisabled(s)) throw new WalletError("wallet_locked", "Wallet disabled during configuration. Review permissions before re-enabling");
     });
   }
@@ -2206,7 +2214,10 @@ export class WalletService {
       await this.checkReplacementBalance(journal, r, gasToken, validated.gasCharge.toString(), state).catch((error: unknown) => { throw rpcOutage(error); });
       await this.canSubmit(s);
       if (replacement.expiresAt <= Date.now()) throw new WalletError("approval_required", "Replacement review expired before signing");
-      replacement.operation.signature = await this.signRaw(s, validated.hash);
+      const signature = await this.signRaw(s, validated.hash);
+      await this.canSubmit(s);
+      if (replacement.expiresAt <= Date.now()) throw new WalletError("approval_required", "Replacement review expired during signing");
+      replacement.operation.signature = signature;
       replacement.signed = true; replacement.fromBlock = state.block.toString();
       // Keep all signed candidates' reservations until the winning operation is known.
       addSpend(r.reservation, gasToken, validated.gasCharge);
@@ -2565,21 +2576,21 @@ const originListed = (limits: Limits, origin: string) =>
 // the stop before returning a review or rejecting a concurrent activation.
 async function reviewedDisableMarker(s: WalletSession) {
   const marker = await s.disableDigest();
-  const policy = s.envelope.policy;
-  if (marker !== undefined && policy.enabled) await s.savePolicy({ ...policy, enabled: false });
+  if (marker !== undefined) await recordStop(s, marker);
   return marker;
 }
 
 /**
- * Whether the emergency-disable marker is present. An enabled policy that sees it is saved disabled, so only
- * re-enabling with the administration passphrase, not deleting the marker, can resume signing.
+ * Record each distinct stop even on an already disabled or unconfigured wallet.
+ * An older activation review must stay invalid after the stop files disappear.
  */
 async function latchDisabled(s: WalletSession): Promise<boolean> {
-  if (!await s.disabled()) return false;
-  const policy = s.envelope.policy;
-  // A failed write still refuses this call, and the next session that sees the marker tries again.
-  // A wallet that no longer authenticates must still surface as such.
-  if (policy.configured && policy.enabled) await s.savePolicy({ ...policy, enabled: false }).catch((error: unknown) => { if (error instanceof WalletError && error.code === "wallet_recovery_required") throw error; });
+  const marker = await s.disableDigest();
+  if (marker === undefined) return false;
+  // A failed write still refuses this call. Retry on the next observation.
+  await recordStop(s, marker).catch((error: unknown) => {
+    if (error instanceof WalletError && error.code === "wallet_recovery_required") throw error;
+  });
   return true;
 }
 
