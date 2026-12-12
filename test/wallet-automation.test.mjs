@@ -3,7 +3,8 @@ import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { ResourceNotFoundRpcError, encodeAbiParameters, encodeEventTopics, keccak256, parseAbiItem, zeroAddress } from "viem";
+import { ResourceNotFoundRpcError, encodeAbiParameters, encodeEventTopics, encodeFunctionData, keccak256, parseAbiItem, zeroAddress } from "viem";
+import { erc20Abi } from "../src/abi.ts";
 import { MAINNET } from "../src/config.ts";
 import { Ctx } from "../src/context.ts";
 import { operationEvent } from "../src/userop-receipt.ts";
@@ -23,6 +24,94 @@ test("default local candidate signs within policy without implying publication a
   const state = await service.get();
   assert.equal(state.candidate_signing_enabled, true);
   assert.equal((await service.send("transfer", args(randomUUID()))).status, "submitted");
+  assert.equal(f.submissions.length, 1);
+});
+
+test("dust in a token the policy does not list does not block spending", async t => {
+  const f = await fixture(t), balances = f.chain.balances, weth = MAINNET.manifest.canonicalTokens.WETH.address.toLowerCase();
+  // Anyone can send an unlisted canonical token to the public account address.
+  f.chain.balances = async (wallet, tokens) => ({ ...await balances(wallet, tokens), [weth]: "1" });
+  assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
+});
+
+test("a listed balance above its cap blocks a transfer that does not spend it", async t => {
+  const f = await fixture(t), balances = f.chain.balances;
+  const usdc = MAINNET.manifest.canonicalTokens.USDC.address.toLowerCase();
+  await f.store.session(s => s.savePolicy({
+    ...s.envelope.policy, limits: { ...limits, tokens: { ...limits.tokens, [usdc]: { ...limits.tokens.native, exposure: "5" } } },
+  }));
+  // The excess shows only if the listed USDC balance is read for a native transfer.
+  f.chain.balances = async (wallet, tokens, block) => {
+    const result = await balances(wallet, tokens, block);
+    if (tokens.some(token => token.toLowerCase() === usdc)) result[usdc] = "6";
+    return result;
+  };
+  const pending = await f.service.send("transfer", args(randomUUID()));
+  assert.equal(pending.status, "approval_required");
+  assert.ok(pending.reasons.includes("exposure_limit"));
+  assert.equal(f.submissions.length, 0);
+});
+
+test("an unreadable unlisted balance does not block an unrelated transfer", async t => {
+  const f = await fixture(t), balances = f.chain.balances;
+  const weth = MAINNET.manifest.canonicalTokens.WETH.address.toLowerCase();
+  f.chain.balances = async (wallet, tokens, block) => {
+    assert.ok(!tokens.some(token => token.toLowerCase() === weth), "unrelated WETH balance must not be read");
+    return balances(wallet, tokens, block);
+  };
+  assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
+});
+
+test("get_agent_wallet reports an unavailable unlisted balance without hiding wallet status", async t => {
+  const f = await fixture(t), balances = f.chain.balances;
+  const weth = MAINNET.manifest.canonicalTokens.WETH.address.toLowerCase();
+  const usdc = MAINNET.manifest.canonicalTokens.USDC.address.toLowerCase();
+  f.chain.balances = async (wallet, tokens, block) => {
+    if (tokens.includes(weth)) throw new RpcDisagreementError("RPC balances disagree");
+    return balances(wallet, tokens, block);
+  };
+  const state = await f.service.get();
+  assert.equal(state.balances.native, "1000000");
+  assert.equal(state.balances[usdc], "0");
+  assert.equal(state.balances[weth], undefined);
+  assert.equal(state.spendable_before_new_gas[weth], undefined);
+  assert.deepEqual(state.unavailable_balance_assets, [weth]);
+
+  await f.store.session(s => s.savePolicy({
+    ...s.envelope.policy, limits: { ...limits, tokens: { ...limits.tokens, [weth]: limits.tokens.native } },
+  }));
+  await assert.rejects(f.service.get(), { code: "rpc_unavailable" });
+});
+
+test("spending an unlisted pinned token still requires exact-operation approval", async t => {
+  const f = await fixture(t), id = randomUUID();
+  const weth = MAINNET.manifest.canonicalTokens.WETH.address.toLowerCase();
+  const request = { ...args(id), token: "WETH" };
+  const nativeToken = f.chain.token;
+  f.chain.token = ref => ref === "WETH" ? Promise.resolve({ address: weth, decimals: 18 }) : nativeToken(ref);
+  const balances = f.chain.balances;
+  f.chain.balances = async (...params) => {
+    const result = await balances(...params);
+    assert.ok(Object.hasOwn(result, weth), "the exact input balance must be read");
+    result[weth] = "1000";
+    return result;
+  };
+  f.chain.build = async (wallet, intent, state) => {
+    const built = unsigned(wallet, intent, state);
+    const data = encodeFunctionData({ abi: erc20Abi, functionName: "transfer", args: [intent.to, BigInt(intent.amount)] });
+    built.op.callData = encodeExecuteBatch([{ to: weth, value: 0n, data }]);
+    built.userOpHash = computeUserOpHash(built.op, MAINNET.identity.entryPoint.address, MAINNET.identity.chainId);
+    return built;
+  };
+
+  const pending = await f.service.send("transfer", request);
+  assert.equal(pending.status, "approval_required");
+  assert.ok(pending.reasons.includes("per_transaction_limit"));
+  assert.ok(pending.reasons.includes("daily_limit"));
+  assert.equal(f.submissions.length, 0);
+  const [reviewed] = (await f.service.review(id, { forApproval: true })).records;
+  await f.service.approve(id, password, digest(reviewed));
+  assert.equal((await f.service.send("transfer", request)).status, "submitted");
   assert.equal(f.submissions.length, 1);
 });
 
@@ -261,6 +350,29 @@ test("a signed exception kept from relay by expiry names its replacement after r
   assert.equal(f.submissions.length, 0);
   const [replacement] = (await f.service.reviewReplacement(id)).records;
   assert.equal((await f.service.replace(id, password, digest(replacement))).status, "superseding");
+});
+
+test("an old exposure review is checked against current balances before exact approval", async t => {
+  const f = await fixture(t), id = randomUUID(), balances = f.chain.balances;
+  const request = { ...args(id), to: "0x0000000000000000000000000000000000000003" };
+  assert.equal((await f.service.send("transfer", request)).status, "approval_required");
+  // An older build could record this reason for dust in an unlisted token.
+  await f.store.session(async session => {
+    const journal = await Journal.open(session);
+    const record = journal.data.records.find(record => record.requestId === id);
+    record.reasons.push("exposure_limit");
+    await journal.save();
+  });
+  const [reviewed] = (await f.service.review(id, { forApproval: true })).records;
+  assert.ok(reviewed.reasons.includes("exposure_limit"));
+
+  f.chain.balances = async (...params) => ({ ...await balances(...params), native: "10000001" });
+  await assert.rejects(f.service.approve(id, password, digest(reviewed)), { code: "policy_denied", message: /reduce wallet funding/ });
+  assert.equal(f.submissions.length, 0);
+
+  f.chain.balances = balances;
+  await f.service.approve(id, password, digest(reviewed));
+  assert.equal((await f.service.send("transfer", request)).status, "submitted");
 });
 
 test("a signed exception refused for exposure while its approval is live is offered a retry", async t => {

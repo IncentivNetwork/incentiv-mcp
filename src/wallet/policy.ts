@@ -112,9 +112,11 @@ export function assessPolicy(limits: Limits, input: {
       dailyLimitAssets.push(id);
     }
   }
+  // Only listed tokens can be spent without exact-operation approval, so only they carry exposure.
+  // Anyone can send an unlisted token to the account; counting it would let them block all spending.
   for (const [id, amount] of Object.entries(input.balances)) {
     const cap = tokenLimits(limits, id);
-    if (BigInt(amount) > 0n && (!cap || BigInt(amount) > BigInt(cap.exposure))) reasons.push("exposure_limit");
+    if (cap && BigInt(amount) > BigInt(cap.exposure)) reasons.push("exposure_limit");
   }
   if (input.gasCost > BigInt(limits.maxGasCostWei) || input.fee > BigInt(limits.maxFeePerGas) || input.gasUnits > BigInt(limits.maxGasUnits)) reasons.push("gas_limit");
   const gas = tokenLimits(limits, input.gasToken);

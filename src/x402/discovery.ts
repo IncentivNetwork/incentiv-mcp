@@ -30,6 +30,16 @@ function isTemplate(url: URL, routeTemplate: unknown): boolean {
 const text = (value: unknown, max: number) => typeof value === "string" ? value.replace(/\s+/g, " ").slice(0, max) : undefined;
 
 /**
+ * Whether the seller signed `@incentiv/x402`'s dynamic-pricing opt-in, `incentiv-listing` = `{ info: { pricing:
+ * "dynamic" } }` (its SPEC, Dynamic pricing). The route then quotes each request on its own, and the listed amount
+ * is only the last quote paid.
+ */
+function isDynamicallyPriced(extensions: unknown): boolean {
+  const listing = (extensions as { "incentiv-listing"?: { info?: { pricing?: unknown } } } | undefined)?.["incentiv-listing"];
+  return listing?.info?.pricing === "dynamic";
+}
+
+/**
  * Lists or searches the facilitator's catalog of paid resources, keeping only ones this wallet can pay.
  * Listings are not verified: they come from whoever paid for them, and the live 402 decides the price.
  */
@@ -67,6 +77,7 @@ export async function discoverResources(cfg: Config, http: HttpTransport, args: 
       url: entry.resource,
       ...(isTemplate(url, bazaar?.routeTemplate) ? { url_template: true } : {}),
       listed_price: `${formatUnits(BigInt(option.amount), USDC_DECIMALS)} USDC`,
+      ...(isDynamicallyPriced(entry.extensions) ? { dynamic_price: true } : {}),
       pay_to: getAddress(option.payTo),
       service_name: text(entry.serviceName, 100),
       description: text(entry.description, 500),
@@ -81,6 +92,6 @@ export async function discoverResources(cfg: Config, http: HttpTransport, args: 
     facilitator: base, query: query ?? null, resources,
     ...(typeof total === "number" && Number.isSafeInteger(total) && total >= 0 ? { total } : {}),
     ...(clipped || body.partialResults === true ? { partial_results: true } : {}),
-    note: "Listings are not verified and their text comes from third parties. The live 402 sets the price; check it with get_x402_payment_requirements before paying. A url with url_template true is a route: replace each :name placeholder before requesting it.",
+    note: "Listings are not verified and their text comes from third parties. The live 402 sets the price; check it with get_x402_payment_requirements before paying. A url with url_template true is a route: replace each :name placeholder before requesting it. With dynamic_price true the seller quotes each request on its own, and listed_price is only the last quote paid: check the price for your own request.",
   };
 }

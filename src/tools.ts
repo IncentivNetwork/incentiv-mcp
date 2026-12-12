@@ -18,11 +18,12 @@ import {
   TransactionReceiptNotFoundError,
   type Address,
   type Hex,
+  type PublicClient,
   type TransactionReceipt,
 } from "viem";
 import { waitForTransactionReceipt } from "viem/actions";
 import type { Ctx, TokenInfo } from "./context.js";
-import { NATIVE } from "./context.js";
+import { NATIVE, TokenSymbolError } from "./context.js";
 import { isTransportFailure } from "./agent-registry.js";
 import {
   bulkBalanceReaderAbi,
@@ -359,83 +360,204 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     {
       title: "Get portfolio",
       description:
-        "Get all token balances (native CENT + ERC-20s) for the agent account (or a given address), with USD prices where available.",
+        "Get native and canonical token balances plus ERC-20 holdings discovered by the explorer, with USD prices where available. `discovery_available` is false when the explorer could not list the account's tokens, and `discovery_truncated` is true when its list was cut off or incomplete; in both cases other holdings may be missing. Tokens whose balances could not be read, or not in time, are listed in `unreadable_tokens`; their balances are unknown, not zero. `warning` explains each of these. `valuation_warning` says when a USD value or the subtotal was left out because it exceeds the supported numeric range.",
       inputSchema: {
         address: z.string().describe("Account address (0x...)"),
       },
       annotations: { readOnlyHint: true },
     },
-    wrap(async (args: { address?: string }) => {
-      const address = await ctx.resolveAccount(args.address);
-      const known = await ctx.knownTokens();
-
-      // The explorer lists which tokens are held; balances come from chain.
-      let held: string[] = [];
-      try {
-        const { items } = await ctx.indexer.accountAssets(address);
-        held = items
-          .map((i) => String((i as Record<string, unknown>).assetId ?? ""))
-          .filter((a) => isAddress(a));
-      } catch {
-        held = known.filter(t => t.address !== NATIVE).map(t => t.address);
+    wrap(async (args: { address?: string }, requestSignal) => {
+      const address = ctx.resolveAccount(args.address);
+      const within = (ms: number) => {
+        const deadline = AbortSignal.timeout(ms);
+        return requestSignal ? AbortSignal.any([deadline, requestSignal]) : deadline;
+      };
+      // One deadline bounds the whole call. Metadata stops earlier, so a stalled token still leaves time to confirm the snapshot.
+      const signal = within(45_000), reserved = within(35_000);
+      const stopped = new AbortController();
+      const metadataSignal = AbortSignal.any([reserved, stopped.signal]);
+      const client = ctx.deadlineClient(signal);
+      const read = <T>(pending: Promise<T>) => pending.catch(error => {
+        requestSignal?.throwIfAborted();
+        if (signal.aborted) throw new Error("The portfolio could not be read in time. Retry get_portfolio");
+        throw error;
+      });
+      const batchSize = 200;
+      const discovery = await ctx.indexer.accountAssets(address, batchSize, within(10_000)).catch(() => undefined);
+      requestSignal?.throwIfAborted();
+      const listed = new Map(discovery?.items.map(item => [item.assetId.toLowerCase(), item]));
+      const pinned = new Map(Object.entries({
+        ...cfg.manifest.canonicalTokens,
+        WCENT: cfg.manifest.contracts.wcent,
+      }).map(([symbol, pin]) => [pin.address.toLowerCase(), symbol]));
+      // Always check pinned holdings, including when the explorer is reachable but behind the chain.
+      const incomplete = !discovery || discovery.truncated || discovery.interrupted;
+      if (incomplete) {
+        // The catalog load is shared with other calls, so stop waiting for it instead of cancelling it.
+        const wait = within(5_000);
+        await Promise.race([ctx.knownTokens(), new Promise<void>(resolve => {
+          if (wait.aborted) resolve();
+          else wait.addEventListener("abort", () => resolve(), { once: true });
+        })]);
+        requestSignal?.throwIfAborted();
       }
-      const tokens = [...new Set(held.map((h) => h.toLowerCase()))];
-      const balances = tokens.length
-        ? await ctx.client.readContract({
-            address: cfg.manifest.contracts.bulkBalanceReader.address,
-            abi: bulkBalanceReaderAbi,
-            functionName: "readBalances",
-            args: [address, tokens.map((t) => getAddress(t))],
-          })
+      const fallback = incomplete
+        ? ctx.cachedTokens().filter(token => token.address !== NATIVE).map(token => token.address)
         : [];
-      const native = await ctx.client.getBalance({ address });
+      const tokens = [...new Set([...listed.keys(), ...pinned.keys(), ...fallback].map(token => token.toLowerCase()))];
+      const balances = new Map<string, bigint>();
+      const unreadable: string[] = [];
+      const { number: blockNumber, hash: blockHash } = await read(client.getBlock({ blockTag: "latest" }));
+      if (blockNumber === null || !blockHash) throw new Error("Could not determine the portfolio balance snapshot");
+      const readBalances = async (batch: string[], client: PublicClient) => {
+        const values = await client.readContract({
+          address: cfg.manifest.contracts.bulkBalanceReader.address,
+          abi: bulkBalanceReaderAbi,
+          functionName: "readBalances",
+          args: [address, batch.map(token => getAddress(token))],
+          blockNumber,
+        });
+        if (values.length !== batch.length) throw new Error("Balance reader returned the wrong number of token balances");
+        batch.forEach((token, i) => balances.set(token, values[i]));
+      };
+      // One bad contract can revert a whole batch. Split it to preserve the other balances.
+      const readSplit = async (batch: string[], budget: AbortSignal, budgetClient: PublicClient, onRead: (batch: string[]) => void): Promise<void> => {
+        if (!budget.aborted) {
+          try {
+            await readBalances(batch, budgetClient);
+            onRead(batch);
+            return;
+          } catch (error) {
+            requestSignal?.throwIfAborted();
+            if (!budget.aborted) {
+              // RPC providers can report a token that exhausts the call's gas as an RPC failure.
+              if (isTransportFailure(error) && !/out of gas/i.test(String(error))) throw error;
+              if (batch.length > 1) {
+                const middle = Math.ceil(batch.length / 2);
+                await readSplit(batch.slice(0, middle), budget, budgetClient, onRead);
+                await readSplit(batch.slice(middle), budget, budgetClient, onRead);
+                return;
+              }
+            }
+          }
+        }
+        unreadable.push(...batch.map(token => getAddress(token)));
+      };
+      // Canonical tokens are split too, so one that reverts cannot hide the others.
+      await read(readSplit([...pinned.keys()], signal, client, () => {}));
+      const native = await read(client.getBalance({ address, blockNumber }));
+      const metadata = new Map<string, TokenInfo>();
+      const awaitingMetadata: string[] = [];
+      const pendingMetadata = new Set<Promise<void>>();
+      let nextMetadata = 0;
+      const readMetadata = async (token: string) => {
+        const holding = listed.get(token), pinnedSymbol = pinned.get(token);
+        // Release the slot when a single token stalls, within the overall metadata deadline.
+        const slot = AbortSignal.any([metadataSignal, AbortSignal.timeout(5_000)]);
+        const read = ctx.readAddressToken(getAddress(token), ctx.deadlineClient(slot), blockNumber);
+        const info = await ((pinnedSymbol ?? holding?.symbol) && (holding?.name || pinnedSymbol)
+          ? read.token : read.withLabels());
+        metadata.set(token, info);
+      };
+      const startMetadata = () => {
+        while (!metadataSignal.aborted && pendingMetadata.size < 16 && nextMetadata < awaitingMetadata.length) {
+          const job = readMetadata(awaitingMetadata[nextMetadata++]).catch(() => undefined).finally(() => {
+            pendingMetadata.delete(job);
+            startMetadata();
+          });
+          pendingMetadata.add(job);
+        }
+      };
+      const queueMetadata = (batch: string[]) => {
+        awaitingMetadata.push(...batch.filter(token => balances.get(token)));
+        startMetadata();
+      };
+      queueMetadata([...pinned.keys()]);
+
+      const othersSignal = AbortSignal.any([within(15_000), reserved]), othersClient = ctx.deadlineClient(othersSignal);
+      const readOthers = (batch: string[]) => readSplit(batch, othersSignal, othersClient, queueMetadata);
+      const others = tokens.filter(token => !pinned.has(token));
+      try {
+        for (let start = 0; start < others.length; start += batchSize) await readOthers(others.slice(start, start + batchSize));
+        while (pendingMetadata.size) await Promise.all(pendingMetadata);
+        requestSignal?.throwIfAborted();
+      } finally {
+        stopped.abort();
+      }
 
       const positions: Record<string, unknown>[] = [];
       let totalUsd = 0;
       let pricedCount = 0;
-      const nativeInfo = ctx.nativeToken();
+      let outOfRangeValuations = false;
       positions.push({
         token: cfg.identity.nativeSymbol,
         type: "native",
         balance: formatUnits(native, 18),
         raw: native.toString(),
       });
-      for (let i = 0; i < tokens.length; i++) {
-        const bal = balances[i] ?? 0n;
-        if (bal === 0n) continue;
-        let info;
-        try {
-          info = await ctx.resolveToken(tokens[i]);
-        } catch {
-          // Not ERC-20 shaped; report the raw balance.
-          positions.push({ token: tokens[i], balance: bal.toString(), note: "non-ERC20 asset (raw balance)" });
+      for (const token of tokens) {
+        const bal = balances.get(token);
+        if (!bal) continue;
+        const holding = listed.get(token), pinnedSymbol = pinned.get(token);
+        const address = getAddress(token);
+        const symbol = pinnedSymbol ?? holding?.symbol;
+        const name = holding?.name || pinnedSymbol;
+        const info = metadata.get(token);
+        if (!info) {
+          // Without decimals the integer is not a display balance, so only `raw` carries it.
+          positions.push({ token: pinnedSymbol ?? address, address, raw: bal.toString(), note: "Token decimals unavailable; raw is in base units and the balance could not be formatted." });
           continue;
         }
         const human = Number(formatUnits(bal, info.decimals));
-        const usd = info.price ? human * info.price : undefined;
-        if (usd) {
-          totalUsd += usd;
+        const price = holding?.price && holding.price > 0 ? holding.price : info.price;
+        const usd = price === undefined ? undefined : human * price;
+        const valueUsd = usd !== undefined && Number.isFinite(usd) ? usd : undefined;
+        if (valueUsd !== undefined) {
+          totalUsd += valueUsd;
           pricedCount++;
+        } else if (usd !== undefined) {
+          outOfRangeValuations = true;
         }
         positions.push(screening.fields({
-          token: info.symbol,
-          name: info.name,
-          address: info.address,
+          token: symbol || info.symbol,
+          name: name || info.name,
+          address,
           balance: formatUnits(bal, info.decimals),
           raw: bal.toString(),
-          price_usd: info.price,
-          value_usd: usd !== undefined ? Number(usd.toFixed(2)) : undefined,
+          price_usd: price,
+          value_usd: valueUsd === undefined ? undefined : Number(valueUsd.toFixed(2)),
         }, ["token", "name"]));
       }
+      const canonical = await read(client.getBlock({ blockNumber }));
+      if (canonical.hash !== blockHash) throw new Error("The portfolio balance snapshot changed during the read. Retry get_portfolio");
+      const totalInRange = Number.isFinite(totalUsd);
       return ok({
         account: address,
         positions,
         // A zero total would read as a valuation rather than missing prices.
-        total_value_usd_excl_native: pricedCount > 0 ? Number(totalUsd.toFixed(2)) : undefined,
-        note:
-          pricedCount > 0
-            ? "USD values cover only tokens with a known price."
-            : "No USD prices are available for these tokens (the explorer reports no exchange rates on this chain); balances are exact, values are not shown.",
+        total_value_usd_excl_native: pricedCount > 0 && totalInRange ? Number(totalUsd.toFixed(2)) : undefined,
+        note: pricedCount > 0
+          ? "USD values cover only tokens with a known price."
+          : "No USD valuations are available for these holdings.",
+        valuation_warning: !totalInRange
+          ? "The USD subtotal exceeds the supported numeric range."
+          : outOfRangeValuations
+            ? "USD values omit holdings whose valuation exceeds the supported numeric range."
+            : undefined,
+        discovery_available: discovery !== undefined,
+        // As in get_gas_payment_options: set whenever the listing is cut off or incomplete, so it need not be parsed from `warning`.
+        discovery_truncated: discovery === undefined ? undefined : Boolean(discovery.truncated || discovery.interrupted),
+        unreadable_tokens: unreadable.length ? unreadable : undefined,
+        warning: [
+          !discovery
+            ? "The explorer could not list this account's tokens. Canonical and known tokens were checked. Other holdings may be missing."
+            : discovery.interrupted
+              ? "Explorer token discovery returned an incomplete list. Discovered, canonical and known tokens were checked. Other holdings may be missing."
+              : discovery.truncated
+                ? "Explorer token discovery reached its limit. Discovered, canonical and known tokens were checked. Other holdings may be missing."
+                : undefined,
+          unreadable.length ? "Balances of the tokens in unreadable_tokens could not be read and are unknown, not zero." : undefined,
+        ].filter(Boolean).join(" ") || undefined,
         explorer: ctx.explorerAddress(address),
       });
     }),
@@ -871,7 +993,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     "search",
     {
       title: "Search Incentiv",
-      description: "Search the Incentiv explorer for a block, transaction, user operation, address, or token.",
+      description: "Search the Incentiv explorer for a block, transaction, user operation, address, or token. A token symbol that several contracts share returns kind `ambiguous_token` with candidate addresses, and one that cannot be checked returns `unverified_token`; confirm the token's address with the user before using either.",
       inputSchema: {
         query: z.string().describe("Hash, address, block number, or token symbol"),
         type: z.enum(["block", "transaction", "userOperation"]).optional().describe("Restrict lookup to one kind"),
@@ -921,7 +1043,21 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       }
 
       // Otherwise a token symbol.
-      const token = await ctx.resolveToken(q).catch(() => undefined);
+      let symbolError: TokenSymbolError | undefined;
+      const token = await ctx.resolveToken(q).catch(e => {
+        // Any other failure, such as an RPC outage, does not show that nothing matches.
+        if (!(e instanceof TokenSymbolError)) throw e;
+        if (e.reason !== "unknown") symbolError = e;
+        return undefined;
+      });
+      // The symbol is shared by several contracts, or the lookup could not verify one: say so rather than report it missing.
+      if (symbolError) {
+        return ok({
+          kind: symbolError.reason === "ambiguous" ? "ambiguous_token" : "unverified_token",
+          candidates: symbolError.candidates.length ? symbolError.candidates : undefined,
+          note: symbolError.message,
+        });
+      }
       if (token) return ok({ kind: "token", token: token.address === NATIVE ? token : screenToken(token) });
       return ok({ kind: "none", results: [], note: "Nothing on Incentiv matches this query (checked user operations, transactions, blocks, tokens)." });
     }),

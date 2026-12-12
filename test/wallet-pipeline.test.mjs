@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import fsp, { appendFile, chmod, copyFile, mkdir, open, readFile, stat, truncate, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { fixture, args, limits, password, unsigned } from "../scripts/wallet-pipeline-fixture.mjs";
+import { readBackupFile } from "../src/wallet/files.ts";
 import { Journal, digest } from "../src/wallet/journal.ts";
 import { backupWallet, restoreWallet, migrateWallet } from "../src/wallet/backup.ts";
 import { WalletStore } from "../src/wallet/store.ts";
@@ -1003,6 +1006,66 @@ test("reviewed same-nonce replacement retains reservations until its receipt and
   await f.store.session(async s => assert.deepEqual((await Journal.open(s)).used(), { native: "400" }));
   assert.equal((await f.service.send("transfer", args(id))).status, "superseded");
   assert.equal(f.submissions.length, 3);
+});
+
+test("a backup copied with ordinary permissions restores, and a non-file input is refused", async t => {
+  const f = await fixture(t), id = randomUUID(), recovery = Buffer.from("PUBLIC_RECOVERY_CANARY_2026");
+  await f.service.send("transfer", args(id));
+  f.setReceipt({ success: true, actualGasCost: 200n, transactionHash: `0x${"33".repeat(32)}` }); await f.service.operation(id);
+  const out = join(f.parent, "backup.json");
+  await backupWallet(MAINNET, f.store, out, password, recovery);
+  // A copy from a USB drive, download or sync folder arrives readable by others, not owner-only.
+  const copies = join(f.parent, "copies"); await mkdir(copies);
+  const copy = join(copies, "backup.json"); await copyFile(out, copy); await chmod(copy, 0o644);
+  const restored = new WalletStore(MAINNET, { ...f.deps, root: join(f.parent, "restored") });
+  await assert.rejects(restoreWallet(MAINNET, restored, copies, recovery), { code: "backup_authentication_failed" });
+  await assert.rejects(restoreWallet(MAINNET, restored, join(copies, "missing.json"), recovery), { code: "backup_authentication_failed" });
+  await assert.rejects(restoreWallet(MAINNET, restored, join(copy, "missing.json"), recovery), { code: "backup_authentication_failed" });
+  const oversized = join(copies, "oversized.json");
+  await writeFile(oversized, "");
+  await truncate(oversized, 24 * 1024 * 1024 + 1);
+  await assert.rejects(restoreWallet(MAINNET, restored, oversized, recovery), { code: "backup_authentication_failed", message: /at most 24 MiB/ });
+  assert.equal((await restoreWallet(MAINNET, restored, copy, recovery)).account, (await f.service.get()).account);
+});
+
+test("backup reading rejects a file that grows after the handle size check", async t => {
+  const f = await fixture(t), path = join(f.parent, "growing.json");
+  await writeFile(path, "{}");
+  const handle = await open(path, "r");
+  const prototype = Object.getPrototypeOf(handle);
+  const stat = prototype.stat;
+  const original = await handle.stat();
+  await handle.close();
+  t.mock.method(prototype, "stat", async function (...args) {
+    const info = await stat.apply(this, args);
+    if (info.ino === original.ino && info.dev === original.dev) await appendFile(path, " ");
+    return info;
+  });
+  await assert.rejects(readBackupFile(path, 2), {
+    code: "backup_authentication_failed",
+    message: /size changed while reading/,
+  });
+});
+
+test("backup reading refuses a FIFO that replaces the file after the first check", { skip: process.platform === "win32", timeout: 10_000 }, async t => {
+  const f = await fixture(t), regular = join(f.parent, "regular.json"), path = join(f.parent, "fifo.json");
+  await writeFile(regular, "{}");
+  execFileSync("mkfifo", [path]);
+  const before = await stat(regular), mocked = t.mock.method(fsp, "stat", async () => before);
+  syncBuiltinESMExports();
+  t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); });
+  // Without O_NONBLOCK the open would wait for a writer, so one arrives late to unblock it and fail the test.
+  let writer;
+  const unblock = setTimeout(() => { writer = open(path, "r+"); }, 2_000);
+  const started = Date.now();
+  try {
+    await assert.rejects(readBackupFile(path, 1024), { code: "backup_authentication_failed", message: /must be a regular file/ });
+    assert.ok(Date.now() - started < 1_500, "opening a FIFO must not block");
+  } finally {
+    clearTimeout(unblock);
+    await (await writer)?.close();
+  }
+  assert.equal(mocked.mock.callCount(), 1);
 });
 
 test("encrypted backup restores identity, spend history and request IDs, starts disabled and refuses overwrite", async t => {

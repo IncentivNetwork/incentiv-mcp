@@ -7,7 +7,7 @@ import { authenticateWallet, parseEnvelope, sealWallet, unlockWallet, WalletErro
 import { authorize, scrypt } from "./policy.js";
 import { digest, Journal, journalApprovesManifest, journalApprovesNetwork, journalSchema, ownsNonce, type JournalData } from "./journal.js";
 import { implementationReview, prepareImplementationUpgrade } from "./implementation.js";
-import { readPrivate, writeNew } from "./files.js";
+import { readBackupFile, readPrivate, writeNew } from "./files.js";
 import type { WalletStore, WalletSession } from "./store.js";
 
 const b64 = (size: number) => z.string().refine(s => Buffer.from(s, "base64").length === size && Buffer.from(s, "base64").toString("base64") === s);
@@ -58,7 +58,7 @@ export async function backupWallet(config: Config, store: WalletStore, out: stri
 }
 
 async function readBackup(config: Config, input: string, recovery: Buffer) {
-  const bytes = await readPrivate(input, 24 * 1024 * 1024);
+  const bytes = await readBackupFile(input, 24 * 1024 * 1024);
   try {
     let bundle: unknown;
     try { bundle = JSON.parse(bytes.toString("utf8")); } catch { throw new WalletError("backup_authentication_failed", "Invalid encrypted backup"); }

@@ -105,6 +105,8 @@ test("policy covers aggregate daily gas/input, exposure, expiry, gas caps and co
   assert.deepEqual(policyViolations(limits, input), []);
   assert.ok(policyViolations(limits, { ...input, used: { native: "999000" } }).includes("daily_limit"));
   assert.ok(policyViolations(limits, { ...input, balances: { native: "10000001" } }).includes("exposure_limit"));
+  // A token the policy does not list cannot be spent without approval, so dust in it does not block spending.
+  assert.deepEqual(policyViolations(limits, { ...input, balances: { ...input.balances, "0x00000000000000000000000000000000000000ee": "1" } }), []);
   assert.ok(policyViolations({ ...limits, expiresAt: 1 }, input).includes("policy_expired"));
   assert.ok(policyViolations(limits, { ...input, gasCost: 10001n }).includes("gas_limit"));
   assert.ok(policyViolations(limits, { ...input, gasCharge: 10001n }).includes("gas_payment_limit"));

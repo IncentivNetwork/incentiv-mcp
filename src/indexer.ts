@@ -16,6 +16,13 @@ function num(v: unknown): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
+function exchangeRate(value: unknown): number | undefined {
+  if (typeof value === "string" && !/^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) return undefined;
+  if (typeof value !== "string" && typeof value !== "number") return undefined;
+  const rate = num(value);
+  return rate !== undefined && rate >= 0 ? rate : undefined;
+}
+
 /** "ERC-20" to "ERC20". */
 function normType(v: unknown): string | undefined {
   return typeof v === "string" ? v.replace(/-/g, "") : undefined;
@@ -86,24 +93,45 @@ export class IndexerClient {
   }
 
   /** Follow cursor pagination up to `max` items. */
-  private async getPaged(path: string, params: Rec, max: number): Promise<Rec[]> {
+  private async getPaged(path: string, params: Rec, max: number, requireCompletePages = false, signal?: AbortSignal, onPage?: (items: Rec[]) => void): Promise<Rec[]> {
     const out: Rec[] = [];
     let cursor: Rec | undefined;
+    const filters = Object.fromEntries(Object.entries(params).filter(([, value]) => value !== undefined));
+    const maxBytes = requireCompletePages || signal ? 1024 * 1024 : undefined;
+    const visited = new Set<string>();
     for (let page = 0; page < 200 && out.length < max; page++) {
-      const body = await this.get(path, { ...params, ...(cursor ?? {}) });
-      const batch = Array.isArray(body.items) ? (body.items as Rec[]) : [];
-      out.push(...batch);
-      const next = body.next_page_params;
-      if (!next || batch.length === 0) break;
+      const params = { ...cursor, ...filters };
+      if (requireCompletePages) {
+        const key = JSON.stringify(Object.keys(params).sort().map(name => [name, String(params[name] ?? "")]));
+        if (visited.has(key)) throw new Error("Explorer repeated a pagination cursor");
+        visited.add(key);
+      }
+      const body = await this.get(path, params, { maxBytes, signal });
+      const batch = Array.isArray(body?.items) ? (body.items as Rec[]) : undefined;
+      const next = body?.next_page_params;
+      const invalid = () => new Error("Explorer returned an invalid list or pagination cursor");
+      if (requireCompletePages && !batch) throw invalid();
+      // Keep a valid page's items even when its cursor is bad, so a caller can use what arrived.
+      if (batch) {
+        const items = batch.slice(0, max - out.length);
+        out.push(...items);
+        onPage?.(items);
+      }
+      // The last page says so with a null cursor; a page without one is malformed, not complete.
+      if (requireCompletePages && (next === undefined || (next !== null && (
+        !batch!.length || typeof next !== "object" || Array.isArray(next) || !Object.keys(next).length
+      )))) throw invalid();
+      if (!next || !batch?.length) return out.slice(0, max);
       cursor = next as Rec;
     }
+    if (requireCompletePages && cursor && out.length < max) throw new Error("Explorer pagination did not finish");
     return out.slice(0, max);
   }
 
   // Tokens
-  async listAssets(params: { type?: string; q?: string; max?: number } = {}) {
+  async listAssets(params: { type?: string; q?: string; max?: number; requireCompletePages?: boolean; signal?: AbortSignal } = {}) {
     const max = params.max ?? 50;
-    const raw = await this.getPaged("/tokens", { type: toBsType(params.type), q: params.q }, max);
+    const raw = await this.getPaged("/tokens", { type: toBsType(params.type), q: params.q }, max, params.requireCompletePages, params.signal);
     return { total: undefined as number | undefined, items: raw.map(mapToken) };
   }
 
@@ -140,21 +168,33 @@ export class IndexerClient {
   }
 
   // Accounts
-  async accountAssets(address: string, max = 200) {
+  async accountAssets(address: string, max = 200, signal?: AbortSignal) {
     // ERC-20 holdings only.
-    const raw = await this.getPaged(`/addresses/${address}/tokens`, { type: "ERC-20" }, max);
-    return {
-      total: undefined as number | undefined,
-      items: raw.map((r) => {
-        const token = (r.token ?? {}) as Rec;
-        return {
-          assetId: token.address_hash,
-          symbol: token.symbol,
-          decimals: num(token.decimals),
-          balance: r.value, // display-only; caller re-reads on-chain
-        };
-      }),
-    };
+    const received: Rec[] = [];
+    let interrupted = false;
+    const raw = await this.getPaged(`/addresses/${address}/tokens`, { type: "ERC-20" }, max + 1, true, signal,
+      page => { received.push(...page); }).catch(error => {
+      if (received.length === 0) throw error;
+      interrupted = true;
+      return received;
+    });
+    const items = raw.slice(0, max).flatMap(r => {
+      const token = (r?.token ?? {}) as Rec;
+      if (typeof token.address_hash !== "string" || !isAddress(token.address_hash) || token.address_hash.toLowerCase() === zeroAddress) {
+        interrupted = true;
+        return [];
+      }
+      return [{
+        assetId: token.address_hash,
+        symbol: typeof token.symbol === "string" ? token.symbol : undefined,
+        name: typeof token.name === "string" ? token.name : undefined,
+        price: exchangeRate(token.exchange_rate),
+        decimals: num(token.decimals),
+        balance: r.value, // display-only; caller re-reads on-chain
+      }];
+    });
+    if (interrupted && items.length === 0) throw new Error("Explorer returned no usable holdings");
+    return { total: undefined as number | undefined, truncated: raw.length > max, interrupted, items };
   }
 
   async accountTransfers(address: string, max = 25) {
@@ -256,7 +296,7 @@ function mapToken(t: Rec) {
     name: t.name,
     decimals: num(t.decimals),
     type: normType(t.type),
-    price: num(t.exchange_rate),
+    price: exchangeRate(t.exchange_rate),
     totalHolders: num(t.holders_count),
     totalSupply: t.total_supply,
   };
