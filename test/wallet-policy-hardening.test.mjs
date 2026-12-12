@@ -722,3 +722,29 @@ for (const written of [0, 1]) {
     assert.match(output.mock.calls.flatMap(call => call.arguments).join(" "), /recorded in the wallet policy/i);
   });
 }
+
+test("configuration uses the parsed policy snapshot through reconciliation and reload", async t => {
+  const f = await fixture(t);
+  const input = { ...limits, independentRpcOrigins: [" https://rpc.example.org "] };
+  const state = f.chain.state;
+  f.chain.state = async (...args) => {
+    input.recipients = { mode: "any" };
+    return state(...args);
+  };
+  await f.service.configure(input, password, true, digest([]));
+  const saved = await f.store.createOrLoad();
+  assert.deepEqual(saved.policy.limits.independentRpcOrigins, ["https://rpc.example.org"]);
+  assert.deepEqual(saved.policy.limits.recipients, limits.recipients);
+});
+
+test("direct policy writes authenticate the normalized metadata that readers load", async t => {
+  const f = await fixture(t);
+  const before = await f.store.createOrLoad();
+  await f.store.session(s => s.savePolicy({
+    ...s.envelope.policy,
+    limits: { ...limits, independentRpcOrigins: [" https://rpc.example.org "] },
+  }));
+  const saved = await f.store.createOrLoad();
+  assert.equal(saved.account, before.account);
+  assert.deepEqual(saved.policy.limits.independentRpcOrigins, ["https://rpc.example.org"]);
+});

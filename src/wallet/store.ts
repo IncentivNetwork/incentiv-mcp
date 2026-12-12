@@ -76,6 +76,13 @@ function walletJson(envelope: WalletEnvelope): string {
   return json;
 }
 
+/** Exercise the same parse and authentication path as a reload before publishing the bytes. */
+function verifiedWalletJson(config: Config, envelope: WalletEnvelope, wrappingKey: Buffer) {
+  const json = walletJson(envelope);
+  authenticateWallet(config, parseEnvelope(JSON.parse(json)), wrappingKey);
+  return json;
+}
+
 /** A portable policy must still fit after restore into either storage mode and subsequent disable.
  * Both boolean flags are longest when false. The UUID and resealed cipher fields have fixed lengths.
  * Keep the actual write check separate so legacy wallets can still be disabled or restored. */
@@ -373,7 +380,7 @@ export class WalletStore {
             envelope = sealWallet(this.config, binding, ownerKey, wrappingKey, policy, restoring ? manifestApproval(restoring.envelope) : undefined);
           } finally { ownerKey.fill(0); }
           if (initialPolicy) assertPortablePolicy(envelope);
-          const json = walletJson(envelope);
+          const json = verifiedWalletJson(this.config, envelope, wrappingKey);
           await writeNew(bindingFile, canonicalJson(binding));
           await checkpoint("binding_written");
           if (binding.storage === "credential-store") {
@@ -520,7 +527,7 @@ export class WalletStore {
                 updated = sealWallet(this.config, binding, owner, key, policy, previous ? undefined : manifestApproval(session.envelope));
               } finally { owner.fill(0); }
               if (updated.account !== session.envelope.account || updated.owner !== session.envelope.owner || updated.walletId !== session.envelope.walletId) throw new WalletError("wallet_recovery_required", "Wallet update would change its owner or account");
-              const json = walletJson(updated);
+              const json = verifiedWalletJson(this.config, updated, key);
               if (transition) {
                 // Check the exact target before committing lineage or cancelling any pending reviews.
                 // An existing legacy implementation must still be upgradable to edit its limits.

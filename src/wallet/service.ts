@@ -1967,7 +1967,8 @@ export class WalletService {
   private async saveConfiguration(limits: Limits, passphrase: Buffer, acknowledgedRestored: boolean, reviewedDigest: Hex,
     mode: "enable" | "disable" | "clear-stops", reviewedConsentParents: readonly string[], reviewedActivation?: string) {
     const enabled = mode === "enable";
-    limitsSchema.parse(limits);
+    // Keep the validated snapshot across asynchronous review and persistence.
+    limits = limitsSchema.parse(limits);
     return this.store.session(async s => {
       // Authorization and journal reconciliation can both exit before the final activation checks.
       const stop = await reviewedDisableMarker(s);
