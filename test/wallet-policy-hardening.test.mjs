@@ -546,7 +546,7 @@ test("a blocked reissue of an older-client stop still refuses with wallet_locked
   const target = join(f.root, "wallet", "disabled");
   const { rename } = fs;
   const mock = t.mock.method(fs, "rename", async (from, to) => {
-    if (to === target) throw Object.assign(new Error("destination unavailable"), { code: "EBUSY" });
+    if (from === target || to === target) throw Object.assign(new Error("destination unavailable"), { code: "EBUSY" });
     return rename(from, to);
   });
   syncBuiltinESMExports();
@@ -593,11 +593,11 @@ test("losing a legacy marker during reissue cannot let the observing transfer si
   const stale = await f.service.review();
   await olderClientDisable(f.root);
   const target = join(f.root, "wallet", "disabled");
-  const { rename } = fs;
+  const { unlink } = fs;
   let lost = false;
-  const mock = t.mock.method(fs, "rename", async (from, to) => {
-    await rename(from, to);
-    if (to === target && !lost) {
+  const mock = t.mock.method(fs, "unlink", async path => {
+    await unlink(path);
+    if (path.includes(".commit-") && !lost) {
       lost = true;
       await rm(target);
     }
@@ -620,12 +620,11 @@ test("losing a legacy marker during reissue cannot let the observing transfer si
 test("a legacy review does not absorb a newer disable published immediately after reissue", async t => {
   const f = await fixture(t);
   await olderClientDisable(f.root);
-  const target = join(f.root, "wallet", "disabled");
-  const { rename } = fs;
+  const { unlink } = fs;
   let replaced = false;
-  const mock = t.mock.method(fs, "rename", async (from, to) => {
-    await rename(from, to);
-    if (to === target && !replaced) {
+  const mock = t.mock.method(fs, "unlink", async path => {
+    await unlink(path);
+    if (path.includes(".commit-") && !replaced) {
       replaced = true;
       await f.store.disable();
     }
@@ -637,5 +636,31 @@ test("a legacy review does not absorb a newer disable published immediately afte
   assert.equal(replaced, true);
   await assert.rejects(activate(f.service, review), { code: "approval_required" });
   assert.equal(await f.store.session(s => s.disabled()), true);
+  await activate(f.service, await f.service.review());
+});
+
+test("legacy reissue cannot overwrite both copies of a concurrent emergency stop", async t => {
+  const f = await fixture(t);
+  await f.store.disable();
+  const target = join(f.root, "wallet", "disabled");
+  await rm(target);
+  await olderClientDisable(f.root);
+  const { rename } = fs;
+  let newer;
+  const mock = t.mock.method(fs, "rename", async (from, to) => {
+    if ((from === target || to === target) && !newer) {
+      newer = "publishing";
+      await f.store.disable();
+      newer = await fs.readFile(target, "utf8");
+    }
+    await rename(from, to);
+  });
+  syncBuiltinESMExports();
+  let review;
+  try { review = await f.service.review(); }
+  finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  assert.ok(newer);
+  assert.equal(await fs.readFile(join(f.root, "wallet", "disabled.pending"), "utf8"), newer);
+  await assert.rejects(activate(f.service, review), { code: "approval_required" });
   await activate(f.service, await f.service.review());
 });

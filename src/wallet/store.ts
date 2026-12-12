@@ -117,31 +117,33 @@ async function readStops(paths: string[]) {
   const ids = contents.map(content => content === null ? null : markerIdentity(content));
   return {
     ids, identity: ids.some(id => id !== null) ? digest(ids) : undefined,
-    fixed: contents.some(content => content !== null && !UNIQUE_STOP.test(content.toString())),
+    fixed: contents.map(content => content !== null && !UNIQUE_STOP.test(content.toString())),
   };
 }
 
-// The caller holds the wallet lock. A stop with fixed text is reissued with a
-// fresh UUID before it is recorded, so a later stop never matches its receipt.
-async function observeStops(directory: string, assertOwned: () => Promise<void>) {
-  const paths = stopPaths(directory);
+// Fixed text can recur after a loss. Reissue only those files, after saving
+// a disabled policy so a crash while claiming the only marker is safe.
+async function observeStops(s: WalletSession) {
+  const paths = stopPaths(s.directory);
   const stops = await readStops(paths);
-  if (!stops.fixed) return stops.identity;
-  await assertOwned();
+  if (!stops.fixed.some(Boolean)) return stops.identity;
   const id = randomUUID();
   try {
-    // Replace only existing files. An older client clears `disabled` alone,
-    // so creating `disabled.pending` here would block its reactivation.
-    for (const [i, path] of paths.entries()) if (stops.ids[i] !== null) await publishStop(path, id);
+    await s.savePolicy({ ...s.envelope.policy, enabled: false });
+    for (const [i, path] of paths.entries()) {
+      const expected = stops.ids[i];
+      if (expected !== null && stops.fixed[i]) {
+        await claimStop(s.directory, path, expected, s.assertOwned, id);
+        stops.ids[i] = markerIdentity(Buffer.from(id));
+      }
+    }
   } catch {
-    // The stop still blocks this call. An identity no review can match reseals
-    // the policy now and forces a new review after the write succeeds.
+    // No activation can match an interrupted or superseded reissue.
     return digest({ unrecorded: randomUUID() });
   }
-  // Bind the observation to what we wrote. A subsequent loss must not erase
-  // this stop, and a concurrent replacement must not inherit this review.
-  const issued = markerIdentity(Buffer.from(id));
-  return digest(stops.ids.map(previous => previous === null ? null : issued));
+  // A subsequent loss must not erase this observation. Never adopt a new
+  // disable that arrived during reissue into the pending review.
+  return digest(stops.ids);
 }
 
 // If a marker cannot be read, invalidate outstanding reviews before reporting
@@ -176,34 +178,43 @@ export async function rememberStop(s: WalletSession, marker: string) {
   await replacePrivate(join(s.directory, "disabled.observed"), activationDigest(s.envelope, marker), { beforeRetry: s.assertOwned });
 }
 
-async function clearStops(directory: string, paths: string[], reviewed: string, assertOwned: () => Promise<void>) {
-  const changed = () => new WalletError("approval_required", "Wallet disabled again. Review permissions before re-enabling");
-  const { ids, identity } = await readStops(paths);
-  if (identity !== reviewed) throw changed();
-  for (const [i, path] of paths.entries()) {
-    if (ids[i] === null) continue;
-    await assertOwned();
-    // Claim before comparing. Never unlink a live path that a new disable can replace.
-    const claimed = join(directory, `.commit-${randomUUID()}.tmp`);
-    await renameWalletPath(path, claimed, assertOwned);
-    let reviewedFile = false, returned = false;
-    try {
-      try { reviewedFile = markerIdentity(await readPrivate(claimed)) === ids[i]; }
-      finally {
-        // Put a stop back unless the claim is exactly the reviewed file, including when it cannot be read.
-        if (!reviewedFile) await writeNew(path, randomUUID()).catch(async error => {
-          if (isExists(error)) return;
-          // Never delete a claimed stop that could not be replaced. Move it back
-          // unless a concurrent disable has already put a newer stop there.
+const stopChanged = () => new WalletError("approval_required", "Wallet disabled again. Review permissions before re-enabling");
+
+// Both clearing and upgrading a marker require a disabled policy. Claim the
+// file first, then compare its contents. Create a replacement exclusively so
+// a concurrent disable keeps ownership of the live path.
+async function claimStop(directory: string, path: string, expected: string, assertOwned: () => Promise<void>, replacement?: string) {
+  await assertOwned();
+  const claimed = join(directory, `.commit-${randomUUID()}.tmp`);
+  await renameWalletPath(path, claimed, assertOwned);
+  let matches = false, returned = false;
+  try {
+    try { matches = markerIdentity(await readPrivate(claimed)) === expected; }
+    finally {
+      const id = matches ? replacement : randomUUID();
+      if (id !== undefined) {
+        try { await writeNew(path, id); }
+        catch (error) {
+          if (isExists(error)) throw stopChanged();
+          // Preserve the claim if no live stop exists and restoring it fails.
           if (!await exists(path)) {
             returned = true;
             await renameWalletPath(claimed, path, assertOwned);
           }
           throw error;
-        });
+        }
       }
-      if (!reviewedFile) throw changed();
-    } finally { if (!returned) await removeOwned(claimed); }
+    }
+    if (!matches) throw stopChanged();
+  } finally { if (!returned) await removeOwned(claimed); }
+}
+
+async function clearStops(directory: string, paths: string[], reviewed: string, assertOwned: () => Promise<void>) {
+  const { ids, identity } = await readStops(paths);
+  if (identity !== reviewed) throw stopChanged();
+  for (const [i, path] of paths.entries()) {
+    const expected = ids[i];
+    if (expected !== null) await claimStop(directory, path, expected, assertOwned);
   }
 }
 
@@ -471,7 +482,7 @@ export class WalletStore {
                 authenticationConfig = this.config;
               } finally { owner.fill(0); }
             },
-            disableDigest: () => readStopEvidence(session, () => observeStops(target, lock.assertOwned)),
+            disableDigest: () => readStopEvidence(session, () => observeStops(session)),
             clearDisabled: async reviewed => {
               if (session.envelope.policy.enabled) throw new WalletError("wallet_locked", "Disable the policy before clearing its marker");
               await clearStops(target, stops, reviewed, lock.assertOwned);

@@ -194,8 +194,9 @@ and invalidate prior reviews before reporting the read error.
 
 Each disable writes a random identifier. Older clients and restore write fixed
 text, so a stop they write after a loss would look like one already recorded.
-A session that sees fixed text replaces each existing stop file with a fresh
-identifier before it records the stop. It adds no second file, so an older
+A session that sees fixed text saves a disabled policy before moving the file,
+checks that it still contains the observed text and creates a fresh identifier
+only if the original path is free. It leaves other stop files alone, so an older
 client can still clear a stop that an older client wrote. If the replacement
 fails, the session still refuses, and activation stays refused until the
 replacement succeeds and the wallet is reviewed again. An older client still
