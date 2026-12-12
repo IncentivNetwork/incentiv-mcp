@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { fileURLToPath } from "node:url";
 import { timingSafeEqual } from "node:crypto";
 import { formatUnits } from "viem";
 import { z } from "zod";
@@ -57,10 +58,12 @@ export async function confirmedSecret(label: string): Promise<Buffer> {
     return first;
   } catch (error) { first.fill(0); throw error; }
 }
+/** The example ships in the package next to dist/, so print where it is rather than a path relative to the package root. */
+const EXAMPLE_POLICY = fileURLToPath(new URL("../../docs/wallet-policy.example.json", import.meta.url));
 async function policyPrompt(configured = false) {
   console.error(configured
     ? "The file replaces all limits and permissions. To keep existing settings, copy the wallet.policy.limits object shown above and edit only the fields you want to change."
-    : "For an initial policy, copy docs/wallet-policy.example.json and adjust the limits.");
+    : `For an initial policy, copy ${EXAMPLE_POLICY} and adjust the limits.`);
   const path = await textPrompt("Policy JSON path (amounts in raw token units): ");
   try { return limitsSchema.parse(JSON.parse(await readFile(resolve(path), "utf8"))); }
   catch { throw new WalletError("policy_denied", "Invalid policy JSON; no policy changed"); }
