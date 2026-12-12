@@ -111,7 +111,7 @@ async function testTransfer(service: WalletService, path: string) {
       console.error("Initial policy (raw token units):\n" + JSON.stringify(request.policy, null, 2));
       if (await textPrompt("Type SETUP to establish this policy; the transfer requires a separate gas review below: ") !== "SETUP") throw new WalletError("policy_denied", "Action cancelled");
       administration = await confirmedSecret("Choose administration passphrase (at least 12 bytes): ");
-      await service.configure(request.policy, administration, false, digest(initial.records));
+      await service.configure(request.policy, administration, false, digest(initial.records), true, [], initial.activationDigest);
     }
     // Preparation never signs or rebroadcasts, even if a previous approval is still valid.
     const input = { request_id: request.request_id, token: request.token, to: request.to, amount: request.amount, gas_token: "native" };
@@ -174,16 +174,27 @@ async function disableWallet(profile: string): Promise<void> {
   let config: Config | undefined;
   try { config = loadConfig(); } catch { /* reported below, without echoing configuration contents */ }
   const store = localWalletStore(config ?? MAINNET, profile);
-  await store.disable();
-  console.error("Wallet disabled. Already-submitted signatures cannot be revoked.");
-  if (!config) { console.error("The network configuration did not load, so the disable is not yet recorded in the wallet policy. Keep the disabled marker; fix the configuration and run this command again."); return; }
+  // A busy marker destination need not prevent a verified policy write.
+  // Still report a failed publication: an in-flight signer may have missed it.
+  let publicationFailure: { error: unknown } | undefined;
+  try { await store.disable(); }
+  catch (error) { publicationFailure = { error }; }
+  if (!publicationFailure) console.error("Wallet disabled. Already-submitted signatures cannot be revoked.");
+  if (!config && publicationFailure) throw publicationFailure.error;
+  if (!config) { console.error("The network configuration did not load, so the disable is not yet recorded in the wallet policy. Keep both stop files. Fix the configuration and run this command again."); return; }
   let latched: boolean | undefined, code: string | undefined;
   try { latched = await new WalletService(new Ctx(config), store).latchDisable(); }
   catch (error) { code = error instanceof WalletError || error instanceof NetworkError ? error.code : undefined; }
+  if (publicationFailure) {
+    console.error(latched !== undefined
+      ? "Disable recorded in the wallet policy, but writing the stop files failed. An in-flight request may have missed the stop. Keep any stop files and retry wallet disable."
+      : "Could not confirm the disable. Keep any stop files and retry wallet disable immediately.");
+    throw publicationFailure.error;
+  }
   console.error(latched ? "Recorded in the wallet policy: re-enabling requires the administration passphrase."
     : latched === false ? "No wallet policy is configured, so nothing can be signed until setup."
-    : code === "wallet_recovery_required" ? "The wallet needs recovery, so the disable could not be recorded in its policy. Keep the disabled marker; nothing is signed until the wallet is recovered."
-    : `Could not record it in the wallet policy now (${code ?? "unexpected error"}). Keep the disabled marker: the next wallet check that sees it records the disable, or run this command again.`);
+    : code === "wallet_recovery_required" ? "The wallet needs recovery, so the disable could not be recorded in its policy. Keep both stop files during recovery."
+    : `Could not record it in the wallet policy now (${code ?? "unexpected error"}). Keep both stop files. Run this command again when the wallet is available.`);
 }
 
 export async function runWalletCli(args: string[], profile = "default"): Promise<void> {
@@ -315,7 +326,7 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
   try {
     if (configure) {
       const acknowledged = await textPrompt("Type SINGLE ACTIVE INSTANCE to confirm every source/restored copy is disabled or destroyed: ") === "SINGLE ACTIVE INSTANCE";
-      await service.configure(limits!, administration, acknowledged, digest(review.records), true, outstanding);
+      await service.configure(limits!, administration, acknowledged, digest(review.records), true, outstanding, "activationDigest" in review && typeof review.activationDigest === "string" ? review.activationDigest : undefined);
       console.error(WALLET_CANDIDATE_SIGNING_ENABLED ? "Policy saved. Permitted MCP transfers and swaps execute automatically within these limits." : "Policy saved. Candidate signing is disabled in this build.");
     } else if (approve) { await service.approve(id!, administration, digest(review.records[0])); console.error("Exact operation approved for at most five minutes. Retry the same request ID."); }
     else if (resolveOperation) console.error(JSON.stringify(replacing ? await service.replace(id!, administration, digest(review.records[0])) : await service.resolve(id!, administration), null, 2));

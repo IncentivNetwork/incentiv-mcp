@@ -195,7 +195,9 @@ async function buildSwapPlan(ctx: Ctx, args: SwapArgs, routeSymbol: (token: Toke
   if (amountOut === 0n) {
     return { error: `No liquidity for ${route.description} at the ${feeTier / 10_000}% fee tier. The quote is zero, so this swap cannot execute. Try another route, fee tier, or amount.` };
   }
-  const minOut = route.kind === "wrap" || route.kind === "unwrap" ? amountOut : (amountOut * (10_000n - slippageBps)) / 10_000n;
+  // Round the required output up to a whole base unit so slippage never exceeds the requested cap.
+  const minOut = route.kind === "wrap" || route.kind === "unwrap" ? amountOut
+    : (amountOut * (10_000n - slippageBps) + 9_999n) / 10_000n;
   const gasToken = args.gas_token ? await ctx.resolveToken(args.gas_token) : undefined;
   const calls = buildSwapCalls(ctx, tokenIn, tokenOut, route, amountIn, minOut, account, true);
   return { account, tokenIn, tokenOut, amountIn, amountOut, minOut, route, slippageBps, gasToken, calls };
@@ -509,7 +511,9 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           continue;
         }
         const human = Number(formatUnits(bal, info.decimals));
-        const price = holding?.price && holding.price > 0 ? holding.price : info.price;
+        // A current holding supersedes the catalog, including a zero or missing exchange rate.
+        const catalog = holding ? undefined : ctx.catalogPrice(address);
+        const price = holding?.price ?? catalog?.price;
         const usd = price === undefined ? undefined : human * price;
         const valueUsd = usd !== undefined && Number.isFinite(usd) ? usd : undefined;
         if (valueUsd !== undefined) {
@@ -525,6 +529,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           balance: formatUnits(bal, info.decimals),
           raw: bal.toString(),
           price_usd: price,
+          catalog_price_fetched_at_ms: catalog?.fetchedAt,
           value_usd: valueUsd === undefined ? undefined : Number(valueUsd.toFixed(2)),
         }, ["token", "name"]));
       }
@@ -736,6 +741,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const account = args.address ? ctx.resolveAccount(args.address) : undefined;
       const maxAdditionalTokens = 24;
       const configuredTokens = Object.values(cfg.manifest.canonicalTokens).map(pin => pin.address);
+      const walletTokens = new Set([...configuredTokens, cfg.manifest.contracts.wcent.address].map(a => a.toLowerCase()));
       const sample = { callGasLimit: 350_000n, verificationGasLimit: 400_000n, preVerificationGas: 60_000n };
       const controller = new AbortController();
       const deadline = AbortSignal.timeout(45_000);
@@ -783,6 +789,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         return {
           token: cfg.identity.nativeSymbol,
           method: "native (no paymaster)",
+          wallet_supported: true,
           estimated_cost: `${formatUnits(cost, 18)} ${cfg.identity.nativeSymbol} (max)`,
           balance: balance !== undefined ? formatUnits(balance, 18) : undefined,
           balance_available: account ? balance !== undefined : undefined,
@@ -850,6 +857,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
             token: displaySymbol(token, report, "token"),
             address: token.address,
             method: "Unified Token Paymaster",
+            wallet_supported: walletTokens.has(token.address.toLowerCase()),
             estimated_cost: `${formatUnits(amount, token.decimals)} ${displaySymbol(token, report, "estimated_cost")}`,
             balance: balance !== undefined ? formatUnits(balance, token.decimals) : undefined,
             balance_available: account ? balance !== undefined : undefined,
@@ -868,7 +876,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         native_pricing_available: native !== undefined,
         token_pricing_available: pricing !== undefined,
         temporarily_unavailable: temporarilyUnavailable,
-        note: "Estimates assume a typical single-transfer user operation. Explorer discovery samples one page. A missing token may be outside the sample. Pass gas_token to send_transfer, send_swap or link_agent to use one.",
+        note: "Estimates assume a typical single-transfer user operation. Explorer discovery samples one page. A missing token may be outside the sample. Only wallet_supported options are recognized by send_transfer, send_swap and link_agent. Policy and balance checks still apply. Other priced tokens can be used with unsigned builders.",
         options,
       });
     }),
@@ -1282,7 +1290,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     {
       title: "Build a plain transaction (unsigned)",
       description:
-        "Construct an UNSIGNED EIP-1559 transaction for a plain EOA (nonce, gas, fees, chainId all filled). Returns it for the caller to sign with their own key and submit via broadcast_transaction. Native CENT gas only; no paymaster or batching. Use build_transfer/build_swap for smart-account (paymaster/batched) operations.",
+        "Construct an UNSIGNED EIP-1559 transaction for a plain EOA (nonce, gas, fees, chainId all filled). The nonce comes after transactions pending at the RPC, so it queues behind a stuck transaction and does not replace it. Returns it for the caller to sign with their own key and submit via broadcast_transaction. Native CENT gas only; no paymaster or batching. Use build_transfer/build_swap for smart-account (paymaster/batched) operations.",
       inputSchema: {
         from: z.string().describe("Sender EOA address (0x...)"),
         to: z.string().describe("Target address (0x...)"),

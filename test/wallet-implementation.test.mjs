@@ -149,7 +149,7 @@ test("implementation approval retains every nonce-owning state and reservation b
     }
     if (status === "submission_unknown") {
       const review = await service.review();
-      await service.configure(limits, password, false, digest(review.records));
+      await service.configure(limits, password, false, digest(review.records), true, [], review.activationDigest);
       const state = f.chain.state;
       f.chain.state = async () => ({ ...await state(), fees: { baseFeePerGas: 2n, maxFeePerGas: 2n, maxPriorityFeePerGas: 1n } });
       await assert.rejects(service.send("transfer", args(id)), { code: "validation_failed" });
