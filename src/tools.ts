@@ -1284,7 +1284,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     {
       title: "Build a plain transaction (unsigned)",
       description:
-        "Construct an UNSIGNED EIP-1559 transaction for a plain EOA (nonce, gas, fees, chainId all filled). Returns it for the caller to sign with their own key and submit via broadcast_transaction. Native CENT gas only; no paymaster or batching. Use build_transfer/build_swap for smart-account (paymaster/batched) operations.",
+        "Construct an UNSIGNED EIP-1559 transaction for a plain EOA (nonce, gas, fees, chainId all filled). The nonce comes after transactions pending at the RPC, so it queues behind a stuck transaction and does not replace it. Returns it for the caller to sign with their own key and submit via broadcast_transaction. Native CENT gas only; no paymaster or batching. Use build_transfer/build_swap for smart-account (paymaster/batched) operations.",
       inputSchema: {
         from: z.string().describe("Sender EOA address (0x...)"),
         to: z.string().describe("Target address (0x...)"),
