@@ -170,9 +170,11 @@ records before allocating a nonce. Emergency disable creates its marker without
 waiting for this lock. Sign and relay paths recheck it. The `disable` command
 then saves the authenticated policy as disabled when it can open a verified
 wallet session. Keep the marker if the command reports that it could not save
-the policy. A later status check, x402 check or signing attempt that sees the
-marker in a verified session tries again. After the policy is saved as disabled,
-re-enabling requires the administration passphrase.
+the policy. A later status check, policy review, activation check, x402 check or
+signing attempt that sees the marker in a verified session tries again. After
+the policy is saved as disabled, re-enabling requires the administration
+passphrase. Each successful disable write invalidates earlier activation
+reviews, including a pending first setup. Review again before enabling.
 
 ## Error codes
 

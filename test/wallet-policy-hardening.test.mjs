@@ -133,6 +133,8 @@ test("a disable that cannot take the policy lock survives concurrent activation"
     };
     await assert.rejects(activate(review), { code: "approval_required" });
     f.chain.state = state;
+    assert.equal(await f.store.session(s => s.disabled()), true);
+    if (!repeated) await rm(join(f.root, "wallet", "disabled"));
     await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
     assert.equal(f.submissions.length, 0);
     await activate(await f.service.review());
@@ -179,6 +181,30 @@ test("repeating a latched disable invalidates an already-disabled review even af
   await assert.rejects(f.service.configure(limits, password, false, digest(stale.records)), { code: "approval_required" });
   await assert.rejects(activate(stale), { code: "approval_required" });
   await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
+  await activate(await f.service.review());
+  assert.equal((await f.service.review()).wallet.policy.enabled, true);
+});
+
+test("review records a marker left by a disable that could not take the lock", async t => {
+  const f = await fixture(t);
+  await f.store.disable();
+  const review = await f.service.review();
+  await rm(join(f.root, "wallet", "disabled"));
+  await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
+  assert.equal(review.wallet.policy.enabled, false);
+  assert.equal(f.submissions.length, 0);
+});
+
+test("a disable before first configuration invalidates the initial policy review", async t => {
+  const f = await fixture(t, { existing: true });
+  await f.store.createOrLoad();
+  const stale = await f.service.review();
+  await f.store.disable();
+  assert.equal(await f.service.latchDisable(), false);
+  await rm(join(f.root, "wallet", "disabled"));
+  const activate = review => f.service.configure(limits, password, false, digest(review.records), true, [], review.activationDigest);
+  await assert.rejects(activate(stale), { code: "approval_required" });
+  assert.equal((await f.service.review()).wallet.policy.configured, false);
   await activate(await f.service.review());
   assert.equal((await f.service.review()).wallet.policy.enabled, true);
 });

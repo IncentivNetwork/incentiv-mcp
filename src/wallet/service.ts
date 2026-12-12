@@ -97,10 +97,9 @@ export class WalletService {
   async latchDisable(): Promise<boolean> {
     return this.store.session(async s => {
       const policy = s.envelope.policy;
-      if (!policy.configured) return false;
-      // A repeated disable must invalidate older reviews even if its marker disappears.
+      // Reseal even an unconfigured wallet to invalidate any pending first activation.
       await s.savePolicy({ ...policy, enabled: false });
-      return true;
+      return policy.configured;
     });
   }
   /** The owner's EIP-191 signature over `hash` as raw bytes, which is what the account checks. */
@@ -1930,6 +1929,7 @@ export class WalletService {
   }
   async review(id?: string, { forApproval = false } = {}) {
     return this.store.session(async s => {
+      const marker = await reviewedDisableMarker(s);
       const journal = await Journal.open(s, !s.envelope.policy.configured); await this.reconcile(journal);
       const records = journal.data.records.filter(r => id ? r.requestId === id : !terminal(r.status));
       if (forApproval) {
@@ -1939,7 +1939,7 @@ export class WalletService {
         assertApprovalReview(record, digest(s.envelope.policy));
         if (!record.operation || !record.userOpHash) throw new WalletError("approval_required", "Review the current locally validated operation first");
       }
-      return { wallet: publicWallet(s.envelope), records, activationDigest: activationDigest(s.envelope, await s.disableDigest()) };
+      return { wallet: publicWallet(s.envelope), records, activationDigest: activationDigest(s.envelope, marker) };
     });
   }
   async configure(limits: Limits, passphrase: Buffer, acknowledgedRestored: boolean, reviewedDigest: Hex, enabled = true, reviewedConsentParents: readonly string[] = [], reviewedActivation?: string) {
@@ -1955,7 +1955,7 @@ export class WalletService {
       if (enabled && old.configured && old.restored && !acknowledgedRestored) throw new WalletError("policy_denied", "Confirm the source wallet is disabled or destroyed before re-enabling this restored wallet");
       const checkDisable = async () => {
         if (!enabled && reviewedActivation === undefined) return;
-        const marker = await s.disableDigest();
+        const marker = await reviewedDisableMarker(s);
         // Unreviewed edits may only update an already active policy.
         if (reviewedActivation === undefined ? !old.enabled || marker !== undefined : activationDigest(s.envelope, marker) !== reviewedActivation) {
           throw new WalletError("approval_required", "Wallet disable status changed. Review permissions before re-enabling");
@@ -1967,8 +1967,6 @@ export class WalletService {
       await journal.save();
       const reviewedDisable = await checkDisable();
       if (enabled && reviewedDisable) {
-        // A crash after claiming a marker must leave signing disabled.
-        if (old.enabled) await s.savePolicy({ ...old, enabled: false });
         await s.clearDisabled(reviewedDisable);
       }
       await s.savePolicy({ schemaVersion: 1, configured: true, enabled, limits, administration: old.configured ? old.administration : await newAdministration(passphrase), ...(enabled ? { restored: false } : old.configured && old.restored !== undefined ? { restored: old.restored } : {}) });
@@ -2557,6 +2555,15 @@ function covers(balances: Spend, journal: Journal, spend: Spend, except?: Operat
 const siteListed = (limits: Limits) => limits.x402?.origins.mode === "allowlist";
 const originListed = (limits: Limits, origin: string) =>
   limits.x402?.origins.mode === "allowlist" && limits.x402.origins.origins.includes(origin);
+
+// A lock-free disable may have timed out waiting for this very session. Persist
+// the stop before returning a review or rejecting a concurrent activation.
+async function reviewedDisableMarker(s: WalletSession) {
+  const marker = await s.disableDigest();
+  const policy = s.envelope.policy;
+  if (marker !== undefined && policy.enabled) await s.savePolicy({ ...policy, enabled: false });
+  return marker;
+}
 
 /**
  * Whether the emergency-disable marker is present. An enabled policy that sees it is saved disabled, so only
