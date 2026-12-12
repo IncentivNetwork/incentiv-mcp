@@ -24,7 +24,7 @@ other copy of that same account before enabling it.
 ## Custody and permissions
 
 The default wrapping-key backend is the native OS credential store through the
-exact dependency `@napi-rs/keyring@2.1.0`: Windows Credential Manager, macOS
+exact dependency `@napi-rs/keyring@2.1.2`: Windows Credential Manager, macOS
 Keychain, or Linux Secret Service. Linux explicitly requests Secret Service;
 there is no implicit fallback to the transient kernel keyring or a file.
 An unavailable or locked service returns `wallet_locked`.
