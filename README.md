@@ -56,7 +56,8 @@ Notable behaviors:
 - Token arguments accept a symbol (`USDC`), an address, or `CENT` for native. Canonical symbols and WCENT resolve to pinned addresses. Other symbols require a unique explorer match whose on-chain symbol agrees. Ambiguous symbols return candidate addresses, and unavailable or incomplete searches require a confirmed address.
 - `build_transfer` and `build_swap` run Incentiv's on-chain **TransferGate** check on each call. They warn if a transfer would be escrowed (`PENDING`) or rejected, and return the gas quote before anything is signed.
 - Swaps route through WCENT automatically, handle native CENT on either side (wrap and unwrap), and enforce `slippage_bps` (default 1%).
-- `gas_token` pays gas through the Unified Token Paymaster. `get_gas_payment_options` estimates a typical transfer and returns the options it can price within 45 seconds. It checks USDC and WCENT independently of the explorer, and samples additional ERC-20 tokens from one explorer page. When `discovery_truncated` is true, the sample may omit eligible tokens. The `discovery_available`, `native_pricing_available`, and `token_pricing_available` flags show which sources responded. `temporarily_unavailable` lists individual tokens that could not be priced. If an account balance read fails, the estimate can still be returned with `balance_available: false` and no `sufficient` result. Other tokens require paymaster approval and a usable pool quote. Use the actual operation's quote for budgeting. Plain EVM transactions pay gas in the source chain's native token.
+- `gas_token` pays gas through the Unified Token Paymaster. `get_gas_payment_options` estimates a typical transfer and returns the options it can price within 45 seconds. It checks USDC and WCENT independently of the explorer, and samples additional ERC-20 tokens from one explorer page. When `discovery_truncated` is true, the sample may omit eligible tokens. The `discovery_available`, `native_pricing_available`, and `token_pricing_available` flags show which sources responded. `temporarily_unavailable` lists individual tokens that could not be priced. If an account balance read fails, the estimate can still be returned with `balance_available: false` and no `sufficient` result.
+- For `send_transfer`, `send_swap` and `link_agent`, choose an option with `wallet_supported: true`. Policy and balance checks still apply. Unsigned builders can also use other priced tokens with paymaster approval and a usable pool quote. Use the actual operation's quote for budgeting. Plain EVM transactions pay gas in the source chain's native token.
 - Gas is estimated without a key. The server signs the estimation call with a throwaway ephemeral key that is never returned. The real owner signature is produced only on the client.
 - `get_bridge_routes` lists configured routes offline. Set `include_gas: true` for live interchain fee quotes.
 
@@ -74,7 +75,7 @@ Existing wallets must approve the new capability manifest and review their polic
 
 The wallet can pay websites and APIs that charge per request with [x402](https://x402.org), in USDC from its smart account, using the `incentiv-userop` scheme of [`@incentiv/x402`](https://github.com/IncentivNetwork/incentiv-x402-public). It is off by default. In `incentiv-mcp setup`, choose to review permissions and set a maximum price and the sites and sellers the wallet may pay.
 
-Use `discover_x402_resources` to search the facilitator's catalog and `get_x402_payment_requirements` to see a resource's live price without paying. An unpaid POST can still act on the resource. Use `pay_x402_resource` with `max_amount` and a fresh `request_id` for a new purchase. The wallet checks the price against your cap and policy before signing. Gas is paid on top, either in USDC through the paymaster (about 0.03 USDC) or in CENT with `gas_token: "native"`. If delivery is uncertain, check the original request with `get_agent_operation` before buying again. A payment the seller may hold stays reserved until its nonce is resolved. See the [x402 guide](docs/x402.md#after-the-payment-is-sent) for retry and cancellation.
+Use `discover_x402_resources` to search the facilitator's catalog. When `dynamic_price: true`, the seller prices each request separately and `listed_price` is only the last quote paid. Check the live price for your exact request with `get_x402_payment_requirements` before choosing `max_amount`. An unpaid POST can still act on the resource. Use `pay_x402_resource` with `max_amount` and a fresh `request_id` for a new purchase. The wallet checks the price against your cap and policy before signing. Gas is paid on top, either in USDC through the paymaster (about 0.03 USDC) or in CENT with `gas_token: "native"`. If delivery is uncertain, check the original request with `get_agent_operation` before buying again. A payment the seller may hold stays reserved until its nonce is resolved. See the [x402 guide](docs/x402.md#after-the-payment-is-sent) for retry and cancellation.
 
 ## Optional text screening with Agent Wormhole
 
@@ -118,13 +119,31 @@ Individual overrides such as `INCENTIV_CHAIN_ID`, `INCENTIV_ENTRY_POINT` or `INC
 
 ## Data sources
 
-The server reads from three first-party sources:
+The default network uses these services for chain data and x402 discovery.
 
 - **RPC** (`rpc.incentiv.io`): live state, native balances, `code`, nonces, contract reads (paymaster config, quotes, TransferGate, `BulkBalanceReader`) and gas estimation.
 - **Bundler** (`bundler.incentiv.io`): ERC-4337 user-operation submission and gas estimation.
-- **Explorer** (`explorer.incentiv.io/api/v2`, Blockscout v2 with its Account-Abstraction service): token list, transfers, transactions, blocks and user operations.
+- **Explorer** (`explorer.incentiv.io/api/v2`, Blockscout v2 with its Account-Abstraction service): token discovery, labels, USD prices, transfers, transactions, blocks and user operations.
+- **x402 facilitator** (`x402.incentiv.io`): catalog listings and search. The wallet sends quote requests and signed payments directly to the seller.
 
-Token balances are always re-read on-chain. The explorer discovers which tokens an account holds, serves history, and supplies token labels and the USD prices used for valuations. The balances in `get_portfolio` come from an on-chain `BulkBalanceReader` call, so a lagging indexer cannot produce a wrong balance. `get_portfolio` always reads canonical tokens on chain. Account token discovery has a 10-second deadline. If the explorer fails before returning any usable holdings, the tool returns `discovery_available: false`. If a later page fails, the tool keeps the holdings it already found. `discovery_truncated: true` means the list was cut off or incomplete. When that listing fails or is truncated, the tool also checks the explorer's token catalog, waiting up to 5 seconds for it. The whole call is limited to 45 seconds. Failed and truncated discovery both include a warning that other holdings may be missing. If a token contract cannot report its balance, canonical tokens included, or token balances cannot all be read in time, the other balances are still returned and the unread tokens are listed in `unreadable_tokens`; their balances are unknown, not zero. `valuation_warning` says when a USD value or the subtotal was left out because it exceeds the supported numeric range.
+### Reading a portfolio
+
+`get_portfolio` reads the native balance, token balances and token decimals at the same block and checks that block's hash again before returning. It always checks canonical tokens and WCENT, even when the explorer is unavailable. A lagging explorer can omit holdings. The balances themselves come from the chain.
+
+Account discovery has 10 seconds. If it fails or returns an incomplete list, the tool keeps the holdings it found and waits up to 5 seconds for the explorer's token catalog to find additional tokens. The whole call has a 45-second deadline.
+
+| Result | How to interpret it |
+|---|---|
+| `discovery_available: false` | Account discovery failed. Other holdings may be missing. |
+| `discovery_truncated: true` | Discovery returned a partial list. Other holdings may be missing. |
+| `unreadable_tokens` | The listed balances are unknown. Never count them as zero. |
+| `raw` without `balance` | Token decimals were unavailable. The amount is in base units. |
+| `total_value_usd_excl_native` | A subtotal for priced tokens only. It excludes native CENT and is absent when no holdings could be valued. |
+| `valuation_warning` | A USD value or the subtotal exceeded the supported numeric range and was omitted. |
+
+### Reading the local wallet
+
+For a configured wallet, `get_agent_wallet` reports `reason: "policy_expired"` when signing is enabled but the deadline has passed. If signing is disabled, `wallet_disabled` takes priority even when the policy has expired. Check `next_action` for [renewal instructions](docs/wallet-usage.md#expired-policy). Saving a renewed policy enables signing.
 
 `get_agent_wallet` fails if it cannot read the native balance or a policy-listed token. If a read of any other pinned token fails, that token is missing from `balances` and `spendable_before_new_gas`, and its address is listed in `unavailable_balance_assets`. Treat that balance as unknown, not zero.
 

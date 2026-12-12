@@ -97,9 +97,29 @@ Replace the capitalized placeholders with your own choices. These prompts author
 
 > Send AMOUNT USDC to RECIPIENT and pay gas in USDC. Use a new request ID and check its status.
 
-Token-paid gas needs a nonzero gas allowance and sufficient daily budget in that token. Ask for `get_gas_payment_options` for a typical transfer estimate, then check the live operation quote. For `gas_token_unavailable`, choose a different gas token for a fresh operation. To replace a signed operation that still holds a nonce, follow [same-nonce recovery](wallet-storage.md#policy-and-recovery-commands) with the original request ID. Swaps need approved RPC trust, and both assets in your policy to run without exact-operation approval. Your AI app may ask for its own confirmation in addition to the wallet policy.
+Token-paid gas needs a nonzero gas allowance and sufficient daily budget in that token. Ask for `get_gas_payment_options` for a typical transfer estimate. For wallet transfers, swaps and agent links, choose an option with `wallet_supported: true`. Check your policy, balance and the live operation quote before proceeding. For `gas_token_unavailable`, choose a different gas token for a fresh operation. To replace a signed operation that still holds a nonce, follow [same-nonce recovery](wallet-storage.md#policy-and-recovery-commands) with the original request ID. Swaps need approved RPC trust, and both assets in your policy to run without exact-operation approval. Your AI app may ask for its own confirmation in addition to the wallet policy.
 
-**Pending operation**
+#### Expired policy
+
+Check `reason` and `next_action` in `get_agent_wallet`. An enabled wallet with an expired policy reports `policy_expired`. If signing is also disabled, `wallet_disabled` takes priority and `next_action` still explains how to renew.
+
+If a transfer or swap returns `policy_expired`, the wallet stops approval, signing and submission of the original operation. `wallet approve` cannot override expiry. For x402 payments, policy expiry is reported as `policy_denied`.
+
+If the operation was signed or you are unsure, check `get_agent_operation` with the original ID first. An operation already sent can still settle. Never start a new request to retry an uncertain send.
+
+**Saving the renewed policy enables signing, even if you previously disabled the wallet.** If you need to keep signing disabled, stop before approving the change. For a named profile, put `--wallet-profile NAME` immediately after `incentiv-mcp` in either command below. Verify the wallet address and pending operations before approving.
+
+To **change only the deadline**, or if a pending operation blocks the backup required by setup, run [`incentiv-mcp wallet policy configure`](wallet-storage.md#policy-and-recovery-commands) in your local terminal.
+
+1. Copy only the `wallet.policy.limits` object from the printed review into a local JSON file. The file replaces all limits and permissions. Omitting `x402` or `agentRegistry` removes that permission.
+2. Set `expiresAt` to a future Unix timestamp in **milliseconds**, or remove that field to keep the other settings without a deadline.
+3. Enter the file path at the prompt. Compare the proposed limits with the original before approving.
+
+To **rebuild permissions without a deadline**, run `incentiv-mcp setup`. For an expired policy, press Enter at both prompts to accept the defaults of **2** (review permissions) and **no** to “Keep the current permissions?” Answering **yes** stops setup with `policy_expired` before it asks for a password or backup. Review all permissions and limits in the summary, including the expiry.
+
+After renewal, retry an unsigned transfer or swap with the same request ID and arguments. Review any new approval request. A signed but unsent operation can be retried only if it needed no exception approval and the renewed policy permits it. Otherwise, review [same-nonce cancellation](wallet-storage.md#policy-and-recovery-commands), which is also available before renewal.
+
+#### Pending operation
 
 > Check Incentiv request REQUEST_ID. If it is still pending, keep the same request ID and arguments.
 
