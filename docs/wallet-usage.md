@@ -105,10 +105,15 @@ If a transfer or swap returns `policy_expired`, the wallet stops approval, signi
 
 If the operation was signed or you are unsure, check `get_agent_operation` with the original ID first. An operation already sent can still settle. Never start a new request to retry an uncertain send.
 
-Renew the policy in your local terminal. Review the limits before enabling signing again.
+**Saving the renewed policy enables signing, even if you previously disabled the wallet.** If you need to keep signing disabled, stop before approving the change. For a named profile, put `--wallet-profile NAME` immediately after `incentiv-mcp` in either command below. Verify the wallet address and pending operations before approving.
 
-- **To set a new deadline**, run [`incentiv-mcp wallet policy configure`](wallet-storage.md#policy-and-recovery-commands) with a policy JSON file containing a future `expiresAt` in milliseconds since the Unix epoch. The file replaces the whole policy. Start from the current `limits` the command prints, not the example file, and change only `expiresAt`. A file without the `x402` or `agentRegistry` entry removes that permission. Use this command also if a pending operation holds a nonce and blocks the backup required by setup.
-- **To configure permissions without a deadline**, run `incentiv-mcp setup`, choose **2** to review permissions and answer **no** to “Keep the current permissions?” Keeping them preserves the expired deadline. Check the expiry in the summary.
+To **change only the deadline**, or if a pending operation blocks the backup required by setup, run [`incentiv-mcp wallet policy configure`](wallet-storage.md#policy-and-recovery-commands) in your local terminal.
+
+1. Copy only the `wallet.policy.limits` object from the printed review into a local JSON file. The file replaces all limits and permissions. Omitting `x402` or `agentRegistry` removes that permission.
+2. Set `expiresAt` to a future Unix timestamp in **milliseconds**, or remove that field to keep the other settings without a deadline.
+3. Enter the file path at the prompt. Compare the proposed limits with the original before approving.
+
+To **rebuild permissions without a deadline**, run `incentiv-mcp setup`, choose **2** to review permissions and answer **no** to “Keep the current permissions?” Keeping them preserves the expired deadline. Review all permissions and limits in the summary, including the expiry.
 
 After renewal, retry an unsigned transfer or swap with the same request ID and arguments. Review any new approval request. A signed but unsent operation can be retried only if it needed no exception approval and the renewed policy permits it. Otherwise, review [same-nonce cancellation](wallet-storage.md#policy-and-recovery-commands), which is also available before renewal.
 

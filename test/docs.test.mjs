@@ -6,6 +6,7 @@ import { Ctx } from "../src/context.ts";
 import { makeServer } from "../src/server.ts";
 import { renderHtml, renderMarkdown } from "../src/docs.ts";
 import { onboardingScript } from "../src/onboarding-docs.ts";
+import { facilitatorUrl } from "../src/x402/discovery.ts";
 
 test("documentation leads with local install and keeps the tool catalog accurate", async () => {
   for (const bridge of [true, false]) {
@@ -31,7 +32,7 @@ test("documentation leads with local install and keeps the tool catalog accurate
         assert.match(guide, /balances and token decimals at the same block/);
         assert.match(guide, /raw as an amount in base units/);
         assert.match(guide, /USD subtotal excludes the native coin/);
-        assert.match(guide, /x402\.incentiv\.io/);
+        assert.ok(guide.includes(new URL(facilitatorUrl({})).host), "show the default discovery facilitator");
       }
       assert.match(md, /dynamic_price: true/);
       assert.ok(md.indexOf("## Install") < md.indexOf("## Tools"));
