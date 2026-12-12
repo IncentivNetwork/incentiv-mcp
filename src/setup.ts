@@ -6,7 +6,7 @@ import { loadConfig } from "./config.js";
 import { Ctx } from "./context.js";
 import { verifyNetwork } from "./network.js";
 import { walletProfile } from "./wallet-profile.js";
-import { WalletService, WALLET_CANDIDATE_SIGNING_ENABLED } from "./wallet/service.js";
+import { spendPolicyExpired, WalletService, WALLET_CANDIDATE_SIGNING_ENABLED } from "./wallet/service.js";
 import { localWalletStore } from "./wallet/store.js";
 import { nativeCredentials } from "./wallet/credentials.js";
 import { exists } from "./wallet/files.js";
@@ -51,9 +51,12 @@ export async function setupWallet(service: WalletService, root: string, io: Setu
     tell(`Existing wallet: ${review.wallet.account}. Setup will keep this account and its history.`);
     if (review.wallet.policy.configured) {
       const disabled = !review.wallet.policy.enabled || await service.store.session(s => s.disabled());
-      tell(disabled ? "Signing is disabled. Choose 2 to finish setup." : "The existing wallet policy is active.");
-      const action = await answer(ask, tell, `1: reconnect app only; 2: review permissions, back up and enable [${disabled ? "2" : "1"}]: `, value => {
-        const choice = value || (disabled ? "2" : "1");
+      const expired = spendPolicyExpired(review.wallet.policy.limits);
+      const defaultAction = disabled || expired ? "2" : "1";
+      if (expired) tell("The wallet policy has expired. Choose 2 and rebuild permissions without a deadline, or use wallet policy configure to change only the deadline. Saving the renewed policy enables signing.");
+      else tell(disabled ? "Signing is disabled. Choose 2 to finish setup." : "The existing wallet policy is active.");
+      const action = await answer(ask, tell, `1: reconnect app only; 2: review permissions, back up and enable [${defaultAction}]: `, value => {
+        const choice = value || defaultAction;
         if (choice === "1") return "connect";
         if (choice === "2") return "policy";
         throw new Error();
@@ -62,7 +65,10 @@ export async function setupWallet(service: WalletService, root: string, io: Setu
     }
   }
   let limits, tokens;
-  if (review?.wallet.policy.configured && await yesNo(ask, tell, "Keep the current permissions?", true)) {
+  if (review?.wallet.policy.configured && await yesNo(ask, tell, "Keep the current permissions?", !spendPolicyExpired(review.wallet.policy.limits))) {
+    if (spendPolicyExpired(review.wallet.policy.limits)) {
+      throw new WalletError("policy_expired", "Keeping these permissions would keep the expired deadline. Use wallet policy configure to update it, or rerun setup and rebuild permissions.");
+    }
     limits = withoutUnlink(config, review.wallet.policy.limits!);
     if (limits !== review.wallet.policy.limits) tell("Connections are now permanent, so the unlink permission an earlier version saved is left out below. It stays stored, and is never used, until you type ENABLE at the end of setup to save these permissions.");
     if (config.manifest.agentRegistry && !limits.agentRegistry) {

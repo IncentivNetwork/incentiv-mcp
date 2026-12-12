@@ -1905,9 +1905,16 @@ export class WalletService {
       const gasDeposit = await this.chain.gasDeposit(s.envelope);
       // The CLI writes the marker without the wallet lock, including while these reads are in flight.
       const disabled = latched || !policy.enabled || await latchDisabled(s);
+      const expired = policy.configured && spendPolicyExpired(policy.limits);
+      const reason = !policy.configured ? "policy_not_configured" : disabled ? "wallet_disabled"
+        : expired ? "policy_expired" : "operation_required_for_gas_estimate";
+      const nextAction = !policy.configured ? "Run incentiv-mcp setup in your own terminal"
+        : expired ? "Renew the expired policy in your terminal with incentiv-mcp wallet policy configure or rebuild permissions with incentiv-mcp setup. Saving the renewed policy enables signing."
+        : disabled ? "Run incentiv-mcp setup to review permissions, back up and re-enable"
+        : "Provide a transfer or swap intent to check exact transfer-plus-gas readiness";
       // release_approved is retained as a legacy alias for the local signing gate.
       // It never attests to public release review or npm publication.
-      return { ...publicWallet(s.envelope), reason: !policy.configured ? "policy_not_configured" : disabled ? "wallet_disabled" : "operation_required_for_gas_estimate", deployed: state.deployed, balances, ...(unavailableBalanceAssets.length ? { unavailable_balance_assets: unavailableBalanceAssets } : {}), entrypoint_gas_deposit_wei: gasDeposit, pending_reservations: reserved, spendable_before_new_gas: spendable, gas_options: policy.configured ? Object.keys(policy.limits.tokens) : [], estimated_max_gas_payment: null, pending_operations: journal.data.records.filter(r => !terminal(r.status)).map(statusResult(s, journal)), candidate_signing_enabled: this.signingEnabled, release_approved: this.signingEnabled, next_action: !policy.configured ? "Run incentiv-mcp setup in your own terminal" : disabled ? "Run incentiv-mcp setup to review permissions, back up and re-enable" : "Provide a transfer or swap intent to check exact transfer-plus-gas readiness" };
+      return { ...publicWallet(s.envelope), reason, deployed: state.deployed, balances, ...(unavailableBalanceAssets.length ? { unavailable_balance_assets: unavailableBalanceAssets } : {}), entrypoint_gas_deposit_wei: gasDeposit, pending_reservations: reserved, spendable_before_new_gas: spendable, gas_options: policy.configured ? Object.keys(policy.limits.tokens) : [], estimated_max_gas_payment: null, pending_operations: journal.data.records.filter(r => !terminal(r.status)).map(statusResult(s, journal)), candidate_signing_enabled: this.signingEnabled, release_approved: this.signingEnabled, next_action: nextAction };
     });
   }
   async operation(id: string) {
@@ -1952,7 +1959,9 @@ export class WalletService {
         throw new WalletError("approval_required", "Outstanding consent changed. Review the wallet policy and affected parents again");
       }
       if (enabled && old.configured && old.restored && !acknowledgedRestored) throw new WalletError("policy_denied", "Confirm the source wallet is disabled or destroyed before re-enabling this restored wallet");
+      if (enabled) assertSpendPolicyLive(limits);
       await this.chain.state(s.envelope); // Reconcile the live nonce before re-enable.
+      if (enabled) assertSpendPolicyLive(limits);
       await journal.save();
       await s.savePolicy({ schemaVersion: 1, configured: true, enabled, limits, administration: old.configured ? old.administration : await newAdministration(passphrase), ...(enabled ? { restored: false } : old.configured && old.restored !== undefined ? { restored: old.restored } : {}) });
       if (enabled) await s.clearDisabled();
@@ -2771,7 +2780,7 @@ function neverSent(error: unknown) {
 class SpendPolicyExpiredError extends WalletError {}
 
 /** Whether the local policy has expired, which stops original wallet spends until the user renews it. */
-const spendPolicyExpired = (limits: Limits | undefined, now = Date.now()) => limits?.expiresAt !== undefined && now >= limits.expiresAt;
+export const spendPolicyExpired = (limits: Limits | undefined, now = Date.now()) => limits?.expiresAt !== undefined && now >= limits.expiresAt;
 
 /** Expiry stops original wallet spends. Terminal same-nonce cancellation remains available. */
 function assertSpendPolicyLive(limits: Limits, record?: OperationRecord, now = Date.now()) {

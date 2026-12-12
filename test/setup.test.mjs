@@ -327,6 +327,25 @@ if (!home.startsWith(path.join(root, "incentiv-codex-"))) {
   }
 });
 
+test("an expired policy directs setup and wallet status to renewal and cannot be reactivated unchanged", async t => {
+  const f = await fixture(t);
+  const expired = { ...limits, expiresAt: 1 };
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: expired }));
+  const status = await f.service.get();
+  assert.equal(status.reason, "policy_expired");
+  assert.match(status.next_action, /wallet policy configure/);
+  const keep = interaction(["", "y"], "unused");
+  await assert.rejects(setupWallet(f.service, f.root, keep.io), { code: "policy_expired" });
+  assert.match(keep.questions[0], /\[2\]/);
+  assert.match(keep.output.join(" "), /has expired/);
+  assert.equal(keep.secrets.length, 0);
+  await assert.rejects(f.service.configure(expired, password, false, digest([])), { code: "policy_expired" });
+  const renew = interaction(["", "", ...freshAnswers()], join(f.parent, "renew.json"));
+  assert.equal((await setupWallet(f.service, f.root, renew.io)).activated, true);
+  assert.equal((await f.service.review()).wallet.policy.limits.expiresAt, undefined);
+  assert.equal((await f.service.get()).reason, "operation_required_for_gas_estimate");
+});
+
 test("fresh setup verifies a backup before activation, does not send, and repeat setup preserves the account", async t => {
   const f = await fixture(t, { existing: true }), out = join(f.parent, "setup-backup.json");
   const interaction1 = interaction(freshAnswers(), out);
