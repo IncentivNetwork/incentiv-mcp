@@ -459,10 +459,42 @@ test("search and get_asset cannot return an expired catalog price through cached
   const search = async () => data(await client.callTool({ name: "search", arguments: { query: usdc } })).token;
   assert.equal((await asset()).price, 2);
   assert.equal((await search()).price, 2);
+  ctx.indexer.listAssets = async () => { throw new Error("offline"); };
   now += 300_000;
   assert.equal((await asset()).price, undefined);
   assert.equal((await search()).price, undefined);
   assert.equal(ctx.cachedTokens().find(token => token.address.toLowerCase() === usdc.toLowerCase()).price, undefined);
+});
+
+test("search refreshes an expired catalog price when the explorer is reachable", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  let now = Date.now(), loads = 0, price = 2;
+  t.mock.method(Date, "now", () => now);
+  ctx.indexer.listAssets = async () => {
+    loads++;
+    return { items: [{ contract: usdc, symbol: "USDC", name: "USD Coin", type: "ERC20", decimals: 18, price }] };
+  };
+  const search = async () => data(await client.callTool({ name: "search", arguments: { query: usdc } })).token;
+  assert.equal((await search()).price, 2);
+  price = 3;
+  now += 300_000;
+  await search();
+  assert.equal((await search()).price, 3);
+  assert.equal(loads, 2);
+});
+
+test("a clock that moves backwards refreshes the catalog instead of hiding prices", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  let now = Date.now(), loads = 0;
+  t.mock.method(Date, "now", () => now);
+  const listAssets = ctx.indexer.listAssets;
+  ctx.indexer.listAssets = async (...args) => { loads++; return listAssets(...args); };
+  const search = async () => data(await client.callTool({ name: "search", arguments: { query: usdc } })).token;
+  assert.equal((await search()).price, 2);
+  now -= 60_000;
+  await search();
+  assert.equal((await search()).price, 2);
+  assert.equal(loads, 2);
 });
 
 test("get_portfolio preserves finite valuations when explorer prices overflow", async t => {

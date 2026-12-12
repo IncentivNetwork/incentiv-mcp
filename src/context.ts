@@ -82,8 +82,10 @@ export class Ctx {
 
   /** Load the token list into the cache, refreshed every five minutes. */
   private async loadTokenList(): Promise<void> {
-    if (Date.now() - this.tokenListLoaded < CATALOG_TTL_MS) return;
-    if (Date.now() - this.tokenListFailedAt < 20_000) return; // backoff after a failure
+    // A clock that moves backwards ends the wait, as catalogPrice treats a future load as expired.
+    const since = (at: number) => Date.now() - at;
+    if (since(this.tokenListLoaded) >= 0 && since(this.tokenListLoaded) < CATALOG_TTL_MS) return;
+    if (since(this.tokenListFailedAt) >= 0 && since(this.tokenListFailedAt) < 20_000) return; // backoff after a failure
     if (this.tokenListInflight) return this.tokenListInflight; // dedupe concurrent callers
 
     this.tokenListInflight = (async () => {
@@ -164,7 +166,11 @@ export class Ctx {
       return this.nativeToken();
     }
     if (isAddress(trimmed)) {
-      if (loadExplorer && !this.tokenCache.has(trimmed.toLowerCase())) await this.loadTokenList();
+      if (loadExplorer) {
+        // Cached labels outlive catalog prices. Refresh an expired catalog without delaying a cached lookup.
+        if (!this.tokenCache.has(trimmed.toLowerCase())) await this.loadTokenList();
+        else void this.loadTokenList();
+      }
       return this.readAddressToken(getAddress(trimmed), client).withLabels();
     }
     const symbol = trimmed.toUpperCase();
