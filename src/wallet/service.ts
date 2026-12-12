@@ -1949,18 +1949,32 @@ export class WalletService {
     });
   }
   async configure(limits: Limits, passphrase: Buffer, acknowledgedRestored: boolean, reviewedDigest: Hex, enabled = true, reviewedConsentParents: readonly string[] = [], reviewedActivation?: string) {
+    return this.saveConfiguration(limits, passphrase, acknowledgedRestored, reviewedDigest, enabled ? "enable" : "disable", reviewedConsentParents, reviewedActivation);
+  }
+
+  /** Interactive recovery for an isolated test buyer. Never open a signing window. */
+  async clearReviewedStops(limits: Limits, passphrase: Buffer, reviewedDigest: Hex, reviewedActivation: string) {
+    await this.saveConfiguration(limits, passphrase, false, reviewedDigest, "clear-stops", [], reviewedActivation);
+  }
+
+  private async saveConfiguration(limits: Limits, passphrase: Buffer, acknowledgedRestored: boolean, reviewedDigest: Hex,
+    mode: "enable" | "disable" | "clear-stops", reviewedConsentParents: readonly string[], reviewedActivation?: string) {
+    const enabled = mode === "enable";
     limitsSchema.parse(limits);
     return this.store.session(async s => {
       // Authorization and journal reconciliation can both exit before the final activation checks.
-      await reviewedDisableMarker(s);
+      const stop = await reviewedDisableMarker(s);
       const old = s.envelope.policy;
+      if (mode === "clear-stops" && (!old.configured || !stop || !reviewedActivation)) {
+        throw new WalletError("approval_required", "Review a configured wallet with an emergency stop before clearing it");
+      }
       if (old.configured) await authorize(old, passphrase);
       const journal = await Journal.open(s, !old.configured); await this.reconcile(journal);
       if (digest(journal.data.records.filter(r => !terminal(r.status))) !== reviewedDigest) throw new WalletError("approval_required", "Pending operations changed; review them again");
       if (this.consentParentsOutsidePolicy(journal, limits).some(parent => !reviewedConsentParents.includes(parent))) {
         throw new WalletError("approval_required", "Outstanding consent changed. Review the wallet policy and affected parents again");
       }
-      if (enabled && old.configured && old.restored && !acknowledgedRestored) throw new WalletError("policy_denied", "Confirm the source wallet is disabled or destroyed before re-enabling this restored wallet");
+      if (mode !== "disable" && old.configured && old.restored && !acknowledgedRestored) throw new WalletError("policy_denied", "Confirm the source wallet is disabled or destroyed before re-enabling this restored wallet");
       const checkDisable = async () => {
         if (!enabled && reviewedActivation === undefined) return;
         const marker = await reviewedDisableMarker(s);
@@ -1980,6 +1994,13 @@ export class WalletService {
         await s.clearDisabled(reviewedDisable);
       }
       await s.savePolicy({ schemaVersion: 1, configured: true, enabled, limits, administration: old.configured ? old.administration : await newAdministration(passphrase), ...(enabled ? { restored: false } : old.configured && old.restored !== undefined ? { restored: old.restored } : {}) });
+      if (mode === "clear-stops") {
+        if (!reviewedDisable) throw new WalletError("approval_required", "Wallet stop changed. Review it again");
+        // The disabled policy is durable before either file is claimed.
+        await s.clearDisabled(reviewedDisable);
+        if (await latchDisabled(s)) throw new WalletError("wallet_locked", "Wallet disabled again during recovery. Review it again");
+        return;
+      }
       // Carry the original marker through setup's own disabled policy write.
       if (!enabled && reviewedActivation !== undefined) {
         if (reviewedDisable) await rememberStop(s, reviewedDisable);

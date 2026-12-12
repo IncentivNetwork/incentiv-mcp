@@ -587,3 +587,55 @@ test("activation moves a claimed stop back when it cannot write a replacement", 
   await activate(f.service, await f.service.review());
   assert.equal((await f.service.send("transfer", args(randomUUID()))).status, "submitted");
 });
+
+test("losing a legacy marker during reissue cannot let the observing transfer sign", async t => {
+  const f = await fixture(t);
+  const stale = await f.service.review();
+  await olderClientDisable(f.root);
+  const target = join(f.root, "wallet", "disabled");
+  const { rename } = fs;
+  let lost = false;
+  const mock = t.mock.method(fs, "rename", async (from, to) => {
+    await rename(from, to);
+    if (to === target && !lost) {
+      lost = true;
+      await rm(target);
+    }
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_locked" });
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(lost, true);
+  assert.equal(f.submissions.length, 0);
+  const reopened = await fixture(t, { root: f.root, existing: true });
+  assert.equal((await reopened.service.review()).wallet.policy.enabled, false);
+  await assert.rejects(activate(reopened.service, stale), { code: "approval_required" });
+  await activate(reopened.service, await reopened.service.review());
+});
+
+test("a legacy review does not absorb a newer disable published immediately after reissue", async t => {
+  const f = await fixture(t);
+  await olderClientDisable(f.root);
+  const target = join(f.root, "wallet", "disabled");
+  const { rename } = fs;
+  let replaced = false;
+  const mock = t.mock.method(fs, "rename", async (from, to) => {
+    await rename(from, to);
+    if (to === target && !replaced) {
+      replaced = true;
+      await f.store.disable();
+    }
+  });
+  syncBuiltinESMExports();
+  let review;
+  try { review = await f.service.review(); }
+  finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(replaced, true);
+  await assert.rejects(activate(f.service, review), { code: "approval_required" });
+  assert.equal(await f.store.session(s => s.disabled()), true);
+  await activate(f.service, await f.service.review());
+});

@@ -68,21 +68,57 @@ test("clearing buyer stops refuses a stop newer than the review and leaves the b
   assert.equal(await store.session(async s => s.envelope.policy.enabled), false);
 });
 
-test("a latch failure after clearing buyer stops says the buyer is enabled under a policy that cannot pay", async t => {
-  const { service, store } = await fixture(t);
-  await store.disable();
+test("recovery without a stop cannot replace the buyer policy", async t => {
+  const { service } = await fixture(t);
   const review = await service.review();
-  service.latchDisable = async () => { throw new Error("session unavailable"); };
-  await assert.rejects(clearBuyerStops(service, { recordsDigest: digest(review.records), activationDigest: review.activationDigest }, password, limits),
-    /session unavailable.*enabled under a policy that cannot pay/);
-});
-
-test("a latch failure does not hide why clearing buyer stops was refused", async t => {
-  const { service, store } = await fixture(t);
-  await store.disable();
-  const review = await service.review();
-  await store.disable();
-  service.latchDisable = async () => { throw new Error("session unavailable"); };
   await assert.rejects(clearBuyerStops(service, { recordsDigest: digest(review.records), activationDigest: review.activationDigest }, password, limits),
     { code: "approval_required" });
+  assert.equal((await service.review()).activationDigest, review.activationDigest);
+});
+
+test("a failed disabled policy save leaves buyer stops intact", async t => {
+  const { service, store } = await fixture(t);
+  await store.disable();
+  const review = await service.review();
+  const session = store.session.bind(store);
+  const before = await session(s => s.disableDigest());
+  store.session = work => session(s => {
+    s.savePolicy = async () => { throw new Error("disk full"); };
+    return work(s);
+  });
+  await assert.rejects(clearBuyerStops(service, { recordsDigest: digest(review.records), activationDigest: review.activationDigest }, password, limits),
+    { code: "wallet_recovery_required" });
+  assert.equal(await session(s => s.disableDigest()), before);
+  assert.equal(await session(async s => s.envelope.policy.enabled), false);
+});
+
+test("clearing a buyer stop never persists an enabled policy, even between sessions", async t => {
+  const { service, store } = await fixture(t);
+  await store.disable();
+  const review = await service.review();
+  const session = store.session.bind(store);
+  const writes = [];
+  store.session = work => session(s => {
+    const save = s.savePolicy;
+    s.savePolicy = async policy => {
+      await save(policy);
+      writes.push(policy.enabled);
+    };
+    return work(s);
+  });
+  await clearBuyerStops(service, { recordsDigest: digest(review.records), activationDigest: review.activationDigest }, password, limits);
+  assert.ok(writes.length > 0);
+  assert.equal(writes.includes(true), false);
+});
+
+test("buyer recovery requires the administration password and unchanged reviewed records", async t => {
+  const { service, store } = await fixture(t);
+  await store.disable();
+  const { records, activationDigest } = await service.review();
+  const before = await store.session(s => s.disableDigest());
+  await assert.rejects(clearBuyerStops(service, { recordsDigest: digest(records), activationDigest }, Buffer.from("wrong password"), limits),
+    { code: "policy_denied" });
+  await assert.rejects(clearBuyerStops(service, { recordsDigest: digest(["changed"]), activationDigest }, password, limits),
+    { code: "approval_required" });
+  assert.equal(await store.session(s => s.disableDigest()), before);
 });

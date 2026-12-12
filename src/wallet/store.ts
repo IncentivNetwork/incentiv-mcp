@@ -138,7 +138,10 @@ async function observeStops(directory: string, assertOwned: () => Promise<void>)
     // the policy now and forces a new review after the write succeeds.
     return digest({ unrecorded: randomUUID() });
   }
-  return (await readStops(paths)).identity;
+  // Bind the observation to what we wrote. A subsequent loss must not erase
+  // this stop, and a concurrent replacement must not inherit this review.
+  const issued = markerIdentity(Buffer.from(id));
+  return digest(stops.ids.map(previous => previous === null ? null : issued));
 }
 
 // If a marker cannot be read, invalidate outstanding reviews before reporting

@@ -239,7 +239,7 @@ async function reenable(run) {
   if (!process.stdin.isTTY) throw new Error("Run reenable yourself in an interactive terminal");
   await mkdir(directory, { mode: 0o700, recursive: true });
   await acquireLock();
-  try { await reenableBuyer(run); }
+  try { await freshBuild(); await reenableBuyer(run); }
   finally { await unlink(lock); }
 }
 
