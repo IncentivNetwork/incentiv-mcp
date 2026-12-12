@@ -237,3 +237,36 @@ test("legacy creation orphans cannot be deleted without authenticated proof", as
   await assert.rejects(f.store.reviewOrphan(), { code: "wallet_recovery_required" });
   assert.ok(f.values.size > 0);
 });
+
+test("a restore interrupted at the keystore write resumes with reviewed limits, stop and original history", async t => {
+  const source = await fixture(t), id = randomUUID(), out = join(source.parent, "reviewed.json");
+  await source.service.send("transfer", args(id));
+  source.setReceipt({ success: true, actualGasCost: 200n, transactionHash: `0x${"33".repeat(32)}` });
+  await source.service.operation(id);
+  const reviewed = { ...limits, maxSlippageBps: 20 };
+  await backupWallet(MAINNET, source.store, out, password, password, reviewed);
+  const destination = await creation(t, "keystore_written");
+  await assert.rejects(restoreWallet(MAINNET, destination.interrupted, out, password), { code: "wallet_recovery_required" });
+  const wallet = await destination.store.createOrLoad();
+  assert.equal(wallet.account, (await source.store.createOrLoad()).account);
+  assert.deepEqual(wallet.policy.limits, reviewed);
+  assert.equal(wallet.policy.enabled, false);
+  await destination.store.session(async session => {
+    assert.equal(await session.disabled(), true);
+    const journal = await Journal.open(session);
+    assert.equal(journal.data.records[0].requestId, id);
+    assert.deepEqual(journal.used(), { native: "1200" });
+  });
+});
+
+test("resume refuses to promote an incomplete staged restore with missing history", async t => {
+  const source = await fixture(t), out = join(source.parent, "backup.json");
+  await backupWallet(MAINNET, source.store, out, password, password);
+  const destination = await creation(t, "operations_created", true);
+  await assert.rejects(restoreWallet(MAINNET, destination.interrupted, out, password), { code: "wallet_recovery_required" });
+  const staged = join(destination.root, `wallet.tmp-${(await source.store.createOrLoad()).wallet_id}`);
+  await rm(join(staged, "operations", "journal.json"));
+  await assert.rejects(destination.store.createOrLoad(), { code: "wallet_recovery_required" });
+  assert.equal(await exists(join(staged, "wallet.json")), true);
+  assert.equal(await exists(join(destination.root, "wallet")), false);
+});

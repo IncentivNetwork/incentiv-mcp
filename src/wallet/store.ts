@@ -365,11 +365,13 @@ export class WalletStore {
         binding = { schemaVersion: 1, walletId: restoring?.envelope.walletId ?? randomUUID(), creationToken: lock.token, storage: this.deps.allowFileKey ? "file" : "credential-store" };
         if (initialPolicy) binding.recovery = { protocol: 1, administration: initialPolicy.administration };
         const wrappingKey = randomBytes(32);
-        let ownerKey: Buffer | undefined;
         try {
-          ownerKey = restoring ? unlockWallet(this.config, restoring.envelope, restoring.wrappingKey) : generateOwnerKey();
+          const ownerKey = restoring ? unlockWallet(this.config, restoring.envelope, restoring.wrappingKey) : generateOwnerKey();
           const policy: Policy | undefined = restoring?.envelope.policy.configured ? { ...restoring.envelope.policy, enabled: false, restored: true } : initialPolicy;
-          const envelope = sealWallet(this.config, binding, ownerKey, wrappingKey, policy, restoring ? manifestApproval(restoring.envelope) : undefined);
+          let envelope: WalletEnvelope;
+          try {
+            envelope = sealWallet(this.config, binding, ownerKey, wrappingKey, policy, restoring ? manifestApproval(restoring.envelope) : undefined);
+          } finally { ownerKey.fill(0); }
           if (initialPolicy) assertPortablePolicy(envelope);
           const json = walletJson(envelope);
           await writeNew(bindingFile, canonicalJson(binding));
@@ -390,15 +392,18 @@ export class WalletStore {
             await writeNew(join(staging, "master.key"), wrappingKey);
             await checkpoint("file_key_written");
           }
-          await writeNew(join(staging, "wallet.json"), json);
-          await checkpoint("keystore_written");
-          await privateDirectory(join(staging, "operations")); await syncDirectory(staging);
+          // A staged keystore can be resumed without the backup. Persist its stop
+          // and authenticated history first so a restart never loses that history.
           if (restoring) {
+            await privateDirectory(join(staging, "operations")); await syncDirectory(staging);
             await writeNew(join(staging, "disabled"), "Restored wallet: single-active-instance acknowledgement required\n");
             await restoring.initialize(staging, wrappingKey, envelope);
           }
+          await writeNew(join(staging, "wallet.json"), json);
+          await checkpoint("keystore_written");
+          if (!restoring) { await privateDirectory(join(staging, "operations")); await syncDirectory(staging); }
           await checkpoint("operations_created");
-        } finally { wrappingKey.fill(0); ownerKey?.fill(0); }
+        } finally { wrappingKey.fill(0); }
       }
       if (binding.storage === "file" && !this.deps.allowFileKey) throw new WalletError("file_key_not_allowed", "File-key storage requires INCENTIV_ALLOW_FILE_KEY=1 on every load");
       if (!binding.recovery && await exists(join(root, "wallet.commit.json"))) throw new WalletError("wallet_recovery_required", "Unexpected creation commit evidence");
@@ -463,6 +468,10 @@ export class WalletStore {
           }
         }
         if (!committed) {
+          // Older releases could leave a restored keystore without its journal.
+          if (!restoring && envelope.policy.configured && !binding.recovery) {
+            await Journal.open({ directory, envelope, wrappingKey: key } as WalletSession);
+          }
           await privateDirectory(join(directory, "operations")); await syncDirectory(directory);
           const assertUncommitted = async () => {
             await lock.assertOwned();

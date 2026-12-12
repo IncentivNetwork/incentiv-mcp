@@ -449,6 +449,9 @@ file. Restore reads the backup as any regular file of at most 24 MiB, whatever
 its owner or permissions, since a copy from another computer rarely keeps them;
 its encryption protects it. Restore refuses any existing wallet evidence, rechecks the network, uses
 new local wrapping custody and the atomic creation protocol, and starts disabled.
+Restore writes the stop marker and authenticated history before the staged keystore.
+If an interrupted restore left a keystore without valid history, the wallet keeps
+the staged files for recovery. Use the original backup in an empty profile.
 Unsigned approvals are cancelled while preserving request IDs. Re-enable requires
 acknowledging that source copies are disabled or destroyed and reconciling history
 and the on-chain nonce. Cross-machine duplicate use cannot be prevented.
