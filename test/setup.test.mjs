@@ -543,6 +543,18 @@ test("saving disabled policy preserves restored-copy acknowledgement and existin
 });
 
 
+test("wallet status directs expired policies to renewal and preserves emergency stop priority", async t => {
+  const f = await fixture(t);
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt: 1 } }));
+  const expired = await f.service.get();
+  assert.equal(expired.reason, "policy_expired");
+  assert.match(expired.next_action, /wallet policy configure/);
+  await f.store.disable();
+  const disabled = await f.service.get();
+  assert.equal(disabled.reason, "wallet_disabled");
+  assert.match(disabled.next_action, /Renew/);
+});
+
 test("registry setup deduplicates parent addresses after case normalization", async () => {
   const parent = "0x16e43840d8D79896A389a3De85aB0B0210C05685";
   const replies = ["", recipient, "y", "y", "1", "100", "1000", "20", "10", "100", "1000", "20", "20", "n", "y", `${parent.toLowerCase()},${parent}`, "n"];
