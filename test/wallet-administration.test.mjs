@@ -321,3 +321,24 @@ test("a configured legacy wallet that fits but is not portable can still approve
   // The approved wallet now opens, and backup still asks for a smaller policy rather than writing an unrestorable copy.
   await assert.rejects(backupWallet(config, store, join(f.parent, "large.json"), password, password), { code: "validation_failed", message: /64 KiB/ });
 });
+
+test("backup verification detects a different backup and preserves a replacement at the output path", async t => {
+  const f = await fixture(t), out = join(f.parent, "out.json"), earlier = join(f.parent, "earlier.json");
+  await backupWallet(MAINNET, f.store, earlier, password, password);
+  const { stat } = fs;
+  for (const replacement of [await readFile(earlier), Buffer.from("unrelated file")]) {
+    const mock = t.mock.method(fs, "stat", async (path, ...rest) => {
+      if (path === out) {
+        await fs.rename(out, out + ".moved");
+        await fs.writeFile(out, replacement);
+      }
+      return stat(path, ...rest);
+    });
+    syncBuiltinESMExports();
+    try { await assert.rejects(backupWallet(MAINNET, f.store, out, password, password), { code: "backup_authentication_failed" }); }
+    finally { mock.mock.restore(); syncBuiltinESMExports(); }
+    assert.deepEqual(await readFile(out), replacement);
+    await rm(out);
+    await rm(out + ".moved");
+  }
+});

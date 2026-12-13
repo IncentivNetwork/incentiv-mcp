@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { stat, unlink } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { canonicalJson, type Config } from "../config.js";
@@ -70,19 +70,23 @@ export async function backupWallet(config: Config, store: WalletStore, out: stri
       cipher.setAAD(Buffer.from(canonicalJson(header)));
       const bundle = { header, ciphertext: Buffer.concat([cipher.update(plaintext), cipher.final()]).toString("base64"), tag: cipher.getAuthTag().toString("base64") };
       const verified = await decrypt(config, bundle, recovery); verified.wrappingKey.fill(0);
-      await s.assertOwned(); await writeNew(out, canonicalJson(bundle), { discardOnError: true });
-      // Verify the committed bytes, not merely the in-memory bundle. Read them as restore will: removable and network
-      // media may not keep owner-only permissions, and encryption, not the mode, protects a backup. Never leave
-      // an unverified backup behind.
-      try { (await readBackup(config, out, recovery)).wrappingKey.fill(0); }
-      catch (error) { await unlink(out).catch(() => {}); throw error; }
+      const serialized = canonicalJson(bundle);
+      await s.assertOwned();
+      await writeNew(out, serialized, {
+        discardOnError: true,
+        // An older backup can decrypt with the same password. Require the exact bytes we wrote.
+        verify: async () => { (await readBackup(config, out, recovery, serialized)).wrappingKey.fill(0); },
+      });
     } finally { key.fill(0); plaintext.fill(0); }
   });
 }
 
-async function readBackup(config: Config, input: string, recovery: Buffer) {
+async function readBackup(config: Config, input: string, recovery: Buffer, expected?: string) {
   const bytes = await readBackupFile(input, 24 * 1024 * 1024);
   try {
+    if (expected !== undefined && !bytes.equals(Buffer.from(expected))) {
+      throw new WalletError("backup_authentication_failed", "Backup contents changed during verification");
+    }
     let bundle: unknown;
     try { bundle = JSON.parse(bytes.toString("utf8")); } catch { throw new WalletError("backup_authentication_failed", "Invalid encrypted backup"); }
     return await decrypt(config, bundle, recovery);

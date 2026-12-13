@@ -1,4 +1,4 @@
-import { constants } from "node:fs";
+import { constants, type BigIntStats } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rename, stat, unlink } from "node:fs/promises";
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -141,16 +141,25 @@ export async function syncDirectory(path: string): Promise<void> {
   } finally { await handle.close(); }
 }
 
-export async function writeNew(path: string, bytes: Buffer | string, { discardOnError = false } = {}): Promise<void> {
+export async function writeNew(path: string, bytes: Buffer | string, { discardOnError = false, verify }: { discardOnError?: boolean; verify?: () => Promise<void> } = {}): Promise<void> {
   const handle = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW), 0o600);
+  let created: BigIntStats | undefined;
   try {
     try {
+      if (discardOnError) created = await handle.stat({ bigint: true });
       if (process.platform === "win32") await windows("protect", [path]);
       await handle.writeFile(bytes); await handle.sync();
     } finally { await handle.close(); }
     await syncDirectory(dirname(path));
+    await verify?.();
   } catch (error) {
-    if (discardOnError) await unlink(path).catch(() => {});
+    // A sync client may have replaced the destination while verification was in progress.
+    if (created) {
+      const current = await lstat(path, { bigint: true }).catch(() => undefined);
+      if (current?.isFile() && current.dev === created.dev && current.ino === created.ino) {
+        await unlink(path).catch(() => {});
+      }
+    }
     throw error;
   }
 }
