@@ -2670,3 +2670,45 @@ test("transfer and bridge builders refuse zero recipients before network reads",
   }
   assert.deepEqual(reads, []);
 });
+
+test("failed code reads cannot classify an address as an EOA or undeployed", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  ctx.client.getCode = async () => { throw new Error("RPC offline"); };
+  for (const [name, args] of [["get_account", { address: account }], ["search", { query: account }]]) {
+    assert.equal((await client.callTool({ name, arguments: args })).isError, true);
+  }
+  ctx.client.getCode = async () => undefined;
+  assert.equal(data(await client.callTool({ name: "get_account", arguments: { address: account } })).deployed, false);
+});
+
+test("search distinguishes missing records from outages and still finds a later match", async t => {
+  const ctx = new Ctx(MAINNET), client = await connect(t, ctx);
+  const query = "0x" + "ab".repeat(32);
+  let response = () => new Response(null, { status: 404 });
+  t.mock.method(globalThis, "fetch", async url => response(url.pathname));
+  const search = (q = query, type) => client.callTool({ name: "search", arguments: { query: q, type } });
+  assert.equal(data(await search()).kind, "none");
+  assert.equal(data(await search("42")).kind, "none");
+  for (const reply of [() => new Response(null, { status: 503 }), () => Response.json({}), () => { throw new Error("offline"); }]) {
+    response = reply;
+    assert.equal((await search()).isError, true);
+    assert.equal((await search("42")).isError, true);
+  }
+  response = path => path.includes("/transactions/") ? Response.json({ hash: query }) : new Response(null, { status: 503 });
+  assert.equal(data(await search()).kind, "transaction");
+  assert.equal((await search(query, "userOperation")).isError, true);
+  assert.equal((await search(account, "transaction")).isError, true);
+  response = () => Response.json({ hash: query, height: 42 });
+  assert.equal(data(await search("042", "block")).kind, "block");
+  assert.equal((await search("43", "block")).isError, true);
+  response = () => Response.json({ hash: "0x" + "cd".repeat(32) });
+  assert.equal((await search()).isError, true);
+});
+
+test("invalid account history pages cannot appear as empty histories", async t => {
+  const client = await connect(t, new Ctx(MAINNET));
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error: "unavailable" }));
+  for (const name of ["get_account_activity", "get_transactions", "get_transfers"]) {
+    assert.equal((await client.callTool({ name, arguments: { address: account } })).isError, true);
+  }
+});

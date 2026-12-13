@@ -1,6 +1,8 @@
 import { isAddress, zeroAddress, type Address } from "viem";
 import type { Config } from "./config.js";
 
+export class ExplorerNotFound extends Error {}
+
 type Rec = Record<string, unknown>;
 
 /** Blockscout returns addresses as objects. */
@@ -97,6 +99,10 @@ export class IndexerClient {
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     const res = await fetch(url, { redirect: "error", headers: { accept: "application/json" }, signal: requestSignal });
     if (!res.ok) {
+      if (res.status === 404) {
+        void res.body?.cancel().catch(() => {});
+        throw new ExplorerNotFound(`Explorer API ${path} returned HTTP 404`);
+      }
       if (maxBytes !== undefined) {
         void res.body?.cancel().catch(() => {});
         throw new Error(`Explorer API ${path} returned HTTP ${res.status}`);
@@ -215,19 +221,19 @@ export class IndexerClient {
   }
 
   async accountTransfers(address: string, max = 25) {
-    const raw = await this.getPaged(`/addresses/${address}/token-transfers`, {}, max);
+    const raw = await this.getPaged(`/addresses/${address}/token-transfers`, {}, max, true, undefined, undefined, MAX_EXPLORER_BYTES);
     return { total: undefined as number | undefined, items: raw.map(mapTransfer) };
   }
 
   /** User operations sent by this account. */
   async accountUserOpActivity(address: string, _direction?: string, max = 10) {
-    const raw = await this.getPaged("/proxy/account-abstraction/operations", { sender: address }, max);
+    const raw = await this.getPaged("/proxy/account-abstraction/operations", { sender: address }, max, true, undefined, undefined, MAX_EXPLORER_BYTES);
     return { total: undefined as number | undefined, items: raw.map(mapOpSummary) };
   }
 
   /** Plain transactions, where EOA activity appears. */
   async accountTransactions(address: string, _direction?: string, max = 10) {
-    const raw = await this.getPaged(`/addresses/${address}/transactions`, {}, max);
+    const raw = await this.getPaged(`/addresses/${address}/transactions`, {}, max, true, undefined, undefined, MAX_EXPLORER_BYTES);
     return { total: undefined as number | undefined, items: raw.map(mapTx) };
   }
 
