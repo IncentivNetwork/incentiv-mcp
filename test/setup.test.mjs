@@ -68,14 +68,14 @@ test("generated permissions match real transfer, paymaster, wrap and swap select
 });
 
 test("guided policy requires RPC trust, corrects invalid input and includes gas in user-entered daily budgets", async () => {
-  const replies = ["", "bad-address", recipient, "y", "y", "1", "0.5", "100", "1000", "20", "10.1234567", "10", "11", "100", "1", "20", "n", "n", "n"];
+  const replies = ["", "bad-address", "0x" + "0".repeat(40), recipient, "y", "y", "1", "0.5", "100", "1000", "20", "10.1234567", "10", "11", "100", "1", "20", "n", "n", "n"];
   const messages = [];
   const { limits: policy } = await promptPolicy(MAINNET, async ref => ref === "CENT" ? native : usdc, async () => { assert.ok(replies.length); return replies.shift(); }, message => messages.push(message));
   assert.equal(policy.tokens[usdc.address].daily, "11000000");
   assert.equal(policy.tokens[usdc.address].perTransaction, "10000000");
   assert.equal(policy.tokens[usdc.address].gasPayment, "1000000");
   assert.deepEqual(policy.trustedRpcOrigins, ["https://rpc.incentiv.io"]);
-  assert.equal(policy.recipients.mode, "allowlist");
+  assert.deepEqual(policy.recipients, { mode: "allowlist", addresses: [recipient] });
   assert.ok(messages.some(message => message.includes("Daily budget must cover")));
   const rejected = ["", "", "y", "n"];
   await assert.rejects(promptPolicy(MAINNET, async ref => ref === "CENT" ? native : usdc, async () => rejected.shift(), () => {}), { code: "policy_denied" });
@@ -577,7 +577,7 @@ test("registry setup deduplicates parent addresses after case normalization", as
 
 test("guided policy offers x402 only with USDC, and records its cap, sites and sellers", async () => {
   const seller = "0x16e43840d8D79896A389a3De85aB0B0210C05685";
-  const replies = ["", recipient, "y", "y", "1", "100", "1000", "20", "10", "100", "1000", "20", "20", "n", "n", "y", "0", "20", "0.05", "http://api.example.com", "https://api.example.com/path", "https://API.Example.com:443, https://data.example.org/", seller.toLowerCase()];
+  const replies = ["", recipient, "y", "y", "1", "100", "1000", "20", "10", "100", "1000", "20", "20", "n", "n", "y", "0", "20", "0.05", "http://api.example.com", "https://api.example.com/path", "https://API.Example.com:443, https://data.example.org/", "0x" + "0".repeat(40), seller.toLowerCase()];
   const messages = [];
   const { limits: policy } = await promptPolicy(MAINNET, async ref => ref === "CENT" ? native : usdc, async () => { assert.ok(replies.length); return replies.shift(); }, message => messages.push(message));
   assert.deepEqual(policy.x402, { origins: { mode: "allowlist", origins: ["https://api.example.com", "https://data.example.org"] }, payTo: { mode: "allowlist", addresses: [seller] }, maxPerPayment: "50000" });

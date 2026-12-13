@@ -1,4 +1,4 @@
-import { formatUnits, getAddress, isAddress, parseUnits, toFunctionSelector } from "viem";
+import { formatUnits, getAddress, isAddress, parseUnits, toFunctionSelector, zeroAddress } from "viem";
 import { registryCapability } from "./agent-registry.js";
 import type { Config } from "./config.js";
 import type { TokenInfo } from "./context.js";
@@ -159,7 +159,7 @@ export async function promptX402(config: Config, limits: Pick<Limits, "tokens">,
   if (!origins.length) tell("Any site: the agent can send requests, including POST bodies it chooses, to any public HTTPS site from this computer. Answers from sites that need no payment are withheld from it; list sites to receive them.");
   const payTo = await answer(ask, tell, "Seller payment addresses the agent may pay, separated by commas (blank allows any): ", value => {
     const addresses = value ? [...new Set(value.split(",").map(s => s.trim()))] : [];
-    if (!addresses.every(a => isAddress(a))) throw new WalletError("validation_failed", "Enter complete valid EVM addresses");
+    if (!addresses.every(a => isAddress(a) && a !== zeroAddress)) throw new WalletError("validation_failed", "Enter valid nonzero EVM addresses");
     return atMost(addresses.map(a => getAddress(a)), "seller payment addresses");
   });
   return {
@@ -183,7 +183,7 @@ export async function promptPolicy(config: Config, resolveToken: (ref: string) =
   const tokens = await Promise.all(symbols.map(resolveToken));
   const recipients = await answer(ask, tell, "Allowed recipient addresses, comma-separated (blank blocks transfers): ", value => {
     const addresses = value ? [...new Set(value.split(",").map(s => s.trim()))] : [];
-    if (!addresses.every(a => isAddress(a))) throw new WalletError("validation_failed", "Enter complete valid EVM recipient addresses");
+    if (!addresses.every(a => isAddress(a) && a !== zeroAddress)) throw new WalletError("validation_failed", "Enter valid nonzero EVM recipient addresses");
     return addresses.map(a => getAddress(a));
   });
   const swaps = await yesNo(ask, tell, "Allow swaps between the selected assets?", true);
