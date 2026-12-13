@@ -2573,3 +2573,21 @@ test("get_transaction distinguishes empty, capped and unavailable explorer lists
   assert.equal(malformed.user_operations_available, false);
   assert.equal(malformed.transfers_truncated, false);
 });
+
+test("network status rejects failed and unrelated bundler replies and cancels unused bodies", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  ctx.indexer.listBlocks = async () => ({ items: [{ number: 12 }] });
+  let reply, cancelled = false;
+  t.mock.method(globalThis, "fetch", async () => reply);
+  const healthy = async () => data(await client.callTool({ name: "get_network_status", arguments: {} })).services.bundler.ok;
+  const result = [MAINNET.identity.entryPoint.address];
+  reply = Response.json({ id: 1, result }, { status: 503 });
+  assert.equal(await healthy(), false);
+  reply = Response.json({ id: 2, result });
+  assert.equal(await healthy(), false);
+  reply = new Response(new ReadableStream({ cancel() { cancelled = true; } }), { status: 401 });
+  assert.equal(await healthy(), false);
+  assert.equal(cancelled, true);
+  reply = Response.json({ id: 1, result });
+  assert.equal(await healthy(), true);
+});

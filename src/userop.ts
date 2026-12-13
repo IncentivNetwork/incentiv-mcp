@@ -176,7 +176,7 @@ const reportsRejection = (error: { code: number; message: string; data?: unknown
   || /revert|\bAA\d\d\b/i.test(error.message) || (typeof error.data === "string" && /^0x[0-9a-f]{8,}$/i.test(error.data));
 const wellFormedRpcError = (error: unknown) => !!error && typeof error === "object" && "code" in error && Number.isInteger(error.code) && "message" in error && typeof error.message === "string";
 
-export const MAX_BUNDLER_RESPONSE_BYTES = 1024 * 1024;
+const MAX_BUNDLER_RESPONSE_BYTES = 1024 * 1024;
 
 export async function bundlerRpc(ctx: Ctx, method: string, params: unknown[], signal?: AbortSignal): Promise<unknown> {
   const sending = method === "eth_sendUserOperation";
@@ -195,7 +195,10 @@ export async function bundlerRpc(ctx: Ctx, method: string, params: unknown[], si
   // Busy, or not a usable endpoint at all (a wrong URL or an expired key): neither says anything about the operation.
   const busy = res.status === 408 || res.status === 429 || res.status >= 500;
   const unusable = res.status === 401 || res.status === 403 || res.status === 404 || res.status === 407;
-  if (unusable) throw new BundlerUnavailableError(`Bundler HTTP ${res.status}`);
+  if (unusable) {
+    void res.body?.cancel().catch(() => {});
+    throw new BundlerUnavailableError(`Bundler HTTP ${res.status}`);
+  }
   // Another error status is about the request; its body, if it is an RPC error, says why.
   const refused = !busy && !res.ok;
   const unreadable = (detail: string) => {

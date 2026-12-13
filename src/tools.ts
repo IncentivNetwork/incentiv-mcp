@@ -48,13 +48,12 @@ import {
   userOpFromJson,
   userOpToJson,
   BROADCAST_TIMEOUT_MS,
-  MAX_BUNDLER_RESPONSE_BYTES,
+  bundlerRpc,
   withBroadcastDeadline,
   waitForUserOp,
   type Call,
 } from "./userop.js";
 import { buildSwapCalls, planRoute, quoteRoute, DEFAULT_FEE_TIER, SWAP_DEADLINE_SECONDS } from "./swap.js";
-import { readBoundedBody } from "./indexer.js";
 import { buildUnsignedTx, broadcastRawTx, isRawTransactionHex, signedTransactionDetails } from "./eoa.js";
 import {
   assertBridgeChainNames,
@@ -906,16 +905,9 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const [block, fees] = await Promise.all([ctx.client.getBlock(), getFees(ctx)]);
       let bundlerOk = false;
       try {
-        const probeSignal = AbortSignal.timeout(8000);
-        const r = await fetch(cfg.endpoints.bundlerUrl, {
-          method: "POST",
-          redirect: "error",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_supportedEntryPoints", params: [] }),
-          signal: probeSignal,
-        });
-        const j = JSON.parse(await readBoundedBody(r, MAX_BUNDLER_RESPONSE_BYTES, probeSignal)) as { result?: string[] };
-        bundlerOk = Array.isArray(j.result) && j.result.some((e) => e.toLowerCase() === cfg.identity.entryPoint.address.toLowerCase());
+        const entries = await bundlerRpc(ctx, "eth_supportedEntryPoints", [], AbortSignal.timeout(8000));
+        bundlerOk = Array.isArray(entries) && entries.some(e =>
+          typeof e === "string" && e.toLowerCase() === cfg.identity.entryPoint.address.toLowerCase());
       } catch {
         /* bundler unreachable */
       }
