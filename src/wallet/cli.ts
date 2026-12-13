@@ -101,46 +101,44 @@ function displayImplementationReview(review: ReturnType<typeof implementationRev
   console.error("This local upgrade preserves the wallet address, keys, history and pending signed operations. It cancels unsigned approvals and disables sending until policy review. It sends no transaction.");
 }
 
-async function testTransfer(service: WalletService, path: string, profile: string) {
+export async function testTransfer(service: WalletService, path: string, profile: string) {
   const request = z.strictObject({
     account: address, network_id: z.string().regex(/^0x[0-9a-f]{64}$/), request_id: z.string().uuid(),
     token: z.string().max(64), to: address, amount: z.string().max(100).regex(/^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/),
-    policy: limitsSchema,
+    // Accept legacy request files, but only the installed wallet policy governs a test.
+    policy: limitsSchema.optional(),
   }).parse(JSON.parse(await readFile(resolve(path), "utf8")));
   request.request_id = request.request_id.toLowerCase();
   const initial = await service.review();
   if (request.account.toLowerCase() !== initial.wallet.account.toLowerCase() || request.network_id !== initial.wallet.network_id) throw new WalletError("validation_failed", "Test request does not match this wallet and network");
-  console.error("One funded test transfer with native gas. No swaps or replacements are authorized.");
+  // A policy write here would enable unrelated MCP requests before SEND TEST, even on cancellation.
+  if (!initial.wallet.policy.configured) {
+    throw new WalletError("policy_not_configured", "A test transfer cannot activate this wallet. Review and enable a policy separately with incentiv-mcp setup or incentiv-mcp wallet policy configure. Enabling a policy permits automatic spending within its limits.");
+  }
+  console.error("Review one funded transfer with native gas. The wallet's existing permissions stay in effect, including automatic spending. Any policy in the request file is ignored.");
   console.error(JSON.stringify(initial.wallet, null, 2));
-  let administration: Buffer | undefined;
+  // Preparation never signs or rebroadcasts, even if a previous approval is still valid.
+  const input = { request_id: request.request_id, token: request.token, to: request.to, amount: request.amount, gas_token: "native" };
+  const prepared = await service.send("transfer", input, true);
+  if (terminal(prepared.status)) { console.error(walletResultJson(prepared, profile, 2)); return; }
+  const review = await service.review(request.request_id), record = review.records[0];
+  if (!record?.operation) throw new WalletError("approval_required", "No current operation is ready for review");
+  const token = await service.chain.token(record.intent.token);
+  const gas = BigInt(record.reservation.native ?? "0") - (record.intent.token === "native" ? BigInt(record.intent.amount) : 0n);
+  console.error(JSON.stringify({
+    network_id: review.wallet.network_id, from: review.wallet.account, to: record.intent.to,
+    amount: formatUnits(BigInt(record.intent.amount), token.decimals), token: token.symbol, token_address: record.intent.token,
+    maximum_gas_cent: formatUnits(gas, 18), deploys_account: !!record.operation.factory,
+    request_id: record.requestId, user_op_hash: record.userOpHash, status: record.status, reasons: record.reasons,
+  }, null, 2));
+  console.error("The maximum includes deployment when needed. Actual gas may be lower. Approval expires in five minutes and cannot change the amount, recipient or gas fields.");
+  if (await textPrompt("Type SEND TEST to authorize this exact transfer and maximum gas: ") !== "SEND TEST") throw new WalletError("policy_denied", "Action cancelled");
+  const administration = await secretPrompt("Administration passphrase: ");
   try {
-    if (!initial.wallet.policy.configured) {
-      console.error("Initial policy (raw token units):\n" + JSON.stringify(request.policy, null, 2));
-      if (await textPrompt("Type SETUP to establish this policy; the transfer requires a separate gas review below: ") !== "SETUP") throw new WalletError("policy_denied", "Action cancelled");
-      administration = await confirmedSecret("Choose administration passphrase (at least 12 bytes): ");
-      await service.configure(request.policy, administration, false, digest(initial.records), true, [], initial.activationDigest);
-    }
-    // Preparation never signs or rebroadcasts, even if a previous approval is still valid.
-    const input = { request_id: request.request_id, token: request.token, to: request.to, amount: request.amount, gas_token: "native" };
-    const prepared = await service.send("transfer", input, true);
-    if (terminal(prepared.status)) { console.error(walletResultJson(prepared, profile, 2)); return; }
-    const review = await service.review(request.request_id), record = review.records[0];
-    if (!record?.operation) throw new WalletError("approval_required", "No current operation is ready for review");
-    const token = await service.chain.token(record.intent.token);
-    const gas = BigInt(record.reservation.native ?? "0") - (record.intent.token === "native" ? BigInt(record.intent.amount) : 0n);
-    console.error(JSON.stringify({
-      network_id: review.wallet.network_id, from: review.wallet.account, to: record.intent.to,
-      amount: formatUnits(BigInt(record.intent.amount), token.decimals), token: token.symbol, token_address: record.intent.token,
-      maximum_gas_cent: formatUnits(gas, 18), deploys_account: !!record.operation.factory,
-      request_id: record.requestId, user_op_hash: record.userOpHash, status: record.status, reasons: record.reasons,
-    }, null, 2));
-    console.error("The maximum includes deployment when needed. Actual gas may be lower. Approval expires in five minutes and cannot change the amount, recipient or gas fields.");
-    if (await textPrompt("Type SEND TEST to authorize this exact transfer and maximum gas: ") !== "SEND TEST") throw new WalletError("policy_denied", "Action cancelled");
-    administration ??= await secretPrompt("Administration passphrase: ");
     await service.approve(record.requestId, administration, digest(record), true);
     console.error(walletResultJson(await service.send("transfer", { ...input, wait_for_confirmation: true }), profile, 2));
     console.error("Retain this request file and UUID. For pending/unknown results, reconcile with get_agent_operation; once recorded, rerunning this command can only retry this same intent.");
-  } finally { administration?.fill(0); }
+  } finally { administration.fill(0); }
 }
 
 /** Clears saved bindings of unpaid x402 POSTs older than the given number of days (30 by default) after review. */

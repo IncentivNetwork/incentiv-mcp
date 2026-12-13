@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
-import { fixture, args, password } from "../scripts/wallet-pipeline-fixture.mjs";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { testTransfer } from "../src/wallet/cli.ts";
+import { fixture, args, password, limits } from "../scripts/wallet-pipeline-fixture.mjs";
 import { Journal, digest } from "../src/wallet/journal.ts";
 
 async function approve(f, id) {
@@ -141,5 +144,41 @@ test("a funded approval that expires at the release gate after its nonce was use
   const record = (await f.service.review(id)).records[0];
   assert.notEqual(record.status, "preparing");
   assert.equal(record.status, "failed");
+  assert.equal(f.submissions.length, 0);
+});
+
+test("test-transfer cannot activate a wallet or clear a stop with a request-file policy", async t => {
+  const f = await fixture(t, { existing: true });
+  await f.store.createOrLoad();
+  const { wallet } = await f.service.review();
+  const path = join(f.parent, "request.json");
+  const request = { ...args(randomUUID()), account: wallet.account, network_id: wallet.network_id };
+  for (const stopped of [false, true]) {
+    if (stopped) await f.store.disable();
+    const markers = () => Promise.all(["disabled", "disabled.pending"].map(name => readFile(join(f.root, "wallet", name), "utf8")));
+    const before = stopped && await markers();
+    for (const policy of [limits, undefined]) {
+      await writeFile(path, JSON.stringify({ ...request, policy }));
+      await assert.rejects(testTransfer(f.service, path, "default"), { code: "policy_not_configured" });
+      assert.equal((await f.service.review()).wallet.policy.configured, false);
+      await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "policy_not_configured" });
+    }
+    if (stopped) assert.deepEqual(await markers(), before);
+  }
+  assert.equal(f.builds(), 0);
+  assert.equal(f.submissions.length, 0);
+});
+
+test("test-transfer leaves an existing policy and emergency stop intact", async t => {
+  const f = await fixture(t);
+  t.mock.method(console, "error", () => {});
+  const { wallet } = await f.service.review();
+  const path = join(f.parent, "request.json");
+  const policy = { ...limits, recipients: { mode: "any" } };
+  await writeFile(path, JSON.stringify({ ...args(randomUUID()), account: wallet.account, network_id: wallet.network_id, policy }));
+  await f.store.disable();
+  await assert.rejects(testTransfer(f.service, path, "default"), { code: "wallet_locked" });
+  assert.equal(await f.service.signingDisabled(), true);
+  assert.deepEqual((await f.service.review()).wallet.policy.limits, wallet.policy.limits);
   assert.equal(f.submissions.length, 0);
 });

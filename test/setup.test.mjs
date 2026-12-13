@@ -337,8 +337,7 @@ test("an expired policy directs setup to renewal and cannot be reactivated uncha
   assert.match(keep.questions[0], /\[2\]/);
   assert.match(keep.output.join(" "), /has expired/);
   assert.equal(keep.secrets.length, 0);
-  // configure also saves the policy field of a wallet test-transfer request, so the remedy names both JSON sources.
-  await assert.rejects(f.service.configure(expired, password, false, digest([])), { code: "policy_expired", message: /new policy's expiresAt.*wallet policy configure or wallet test-transfer.*milliseconds/ });
+  await assert.rejects(f.service.configure(expired, password, false, digest([])), { code: "policy_expired", message: /new policy's expiresAt.*wallet policy configure.*milliseconds/ });
   // A deadline written in seconds instead of milliseconds is in 1970, and the refusal says so.
   await assert.rejects(f.service.configure({ ...limits, expiresAt: Math.floor(Date.now() / 1000) + 3600 }, password, false, digest([])),
     { code: "policy_expired", message: /new policy's expiresAt.*milliseconds/ });

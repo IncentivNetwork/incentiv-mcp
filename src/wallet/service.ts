@@ -2875,12 +2875,9 @@ function assertSpendPolicyLive(limits: Limits, record?: OperationRecord, now = D
   throw new SpendPolicyExpiredError("policy_expired", `Local wallet policy has expired. Renew it with incentiv-mcp setup in your local terminal.${recovery}`);
 }
 
-/**
- * A policy being saved as enabled must not already be past its deadline. The wording points at the new limits,
- * not the stored policy. It names both JSON entry points (wallet policy configure and the test-transfer request) and covers setup too: permissions kept there can expire before ENABLE, and setup cannot edit expiresAt.
- */
+/** Permissions kept during setup can expire before the user confirms activation. */
 function assertNewDeadlineLive(limits: Limits) {
-  if (spendPolicyExpired(limits)) throw new SpendPolicyExpiredError("policy_expired", "The new policy's expiresAt has already passed, so it was not saved. In the policy JSON for wallet policy configure or wallet test-transfer, set expiresAt to a future Unix timestamp in milliseconds or remove it. With setup, rebuild permissions without a deadline.");
+  if (spendPolicyExpired(limits)) throw new SpendPolicyExpiredError("policy_expired", "The new policy's expiresAt has already passed, so it was not saved. In the policy JSON for wallet policy configure, set expiresAt to a future Unix timestamp in milliseconds or remove it. With setup, rebuild permissions without a deadline.");
 }
 
 /** Policy expiry is checked again at the last moment before a payment is signed or first leaves this computer. */
