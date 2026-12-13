@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rm } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { MAINNET, canonicalJson, configurationId, withoutAgentRegistry } from "../src/config.ts";
 import { WalletStore, credentialNames } from "../src/wallet/store.ts";
@@ -303,6 +303,12 @@ test("an interrupted restore is never committed without its history and is eithe
       const staged = join(destination.root, `wallet.tmp-${(await source.store.createOrLoad()).wallet_id}`);
       if (!await exists(join(staged, "wallet.json"))) {
         await assert.rejects(destination.store.createOrLoad(), { code: "keystore_missing", message: /wallet restore/ });
+        if (file && point === "binding_written") {
+          // A file binding without staging looks like a committed wallet whose directory is missing, so it is kept.
+          const files = await tree(destination.root);
+          await assert.rejects(restoreWallet(MAINNET, destination.store, out, password), { code: "wallet_recovery_required" });
+          return assert.deepEqual(await tree(destination.root), files);
+        }
         assert.equal(await exists(join(destination.root, "wallet")), false);
         return restoredHistory(t, destination, source, out, id);
       }
@@ -355,6 +361,18 @@ test("a restore never discards committed wallets, recoverable initializations, o
   const committed = await creation(t);
   await restoreWallet(MAINNET, committed.store, out, password);
   await refused(committed);
+  // A committed file-mode wallet whose directory is missing leaves only its binding.
+  const lost = await creation(t, undefined, true);
+  await restoreWallet(MAINNET, lost.store, out, password);
+  await rm(join(lost.root, "wallet"), { recursive: true });
+  await refused(lost);
+  // A staged keystore that cannot be read is not sent to create_agent_wallet.
+  const truncated = await creation(t, "keystore_written");
+  await assert.rejects(restoreWallet(MAINNET, truncated.interrupted, out, password));
+  await writeFile(join(truncated.root, `wallet.tmp-${walletId}`, "wallet.json"), "{");
+  const files = await tree(truncated.root);
+  await assert.rejects(restoreWallet(MAINNET, truncated.store, out, password), e => e.code === "wallet_recovery_required" && !/create_agent_wallet/.test(e.message));
+  assert.deepEqual(await tree(truncated.root), files);
   // A committed wallet whose staging reappeared beside it.
   const both = await creation(t, "keystore_written");
   await assert.rejects(restoreWallet(MAINNET, both.interrupted, out, password));

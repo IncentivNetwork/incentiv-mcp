@@ -455,8 +455,10 @@ so a staged restore without its history is never committed. If a restore was
 interrupted before the keystore was staged, loading reports `keystore_missing`;
 run the same `wallet restore` again. Under the creation lock, the retry discards
 the uncommitted creation if it has no recovery protocol and no staged keystore,
-which means it never had an account. It removes the staged files, the pending
-credential, the matching `wallet-binding-v1` anchor and the binding, in that order.
+which means it never had an account. It removes the pending credential, the staged
+files, the matching `wallet-binding-v1` anchor and the binding, in that order. A
+file-mode binding without its staging directory is kept, since a committed file-mode
+wallet whose `wallet` directory is missing looks the same.
 If the keystore was already staged, the restore is complete but uncommitted:
 `wallet restore` refuses and leaves it in place, since its history may be newer
 than the backup in hand, and the `create_agent_wallet` tool commits it with its

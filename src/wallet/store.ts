@@ -581,11 +581,19 @@ export class WalletStore {
     const binding = parsed.data, stagingName = `wallet.tmp-${binding.walletId}`, staging = join(root, stagingName);
     if ((await readdir(root)).some(name => !["wallet.binding.json", "wallet.create.lock", stagingName].includes(name))) return;
     if (binding.storage === "file" && !this.deps.allowFileKey) return;
+    // A committed file-mode wallet leaves no other evidence, so a file binding without its staging may be a committed
+    // wallet whose directory is missing. It is never discarded.
+    if (binding.storage === "file" && !await exists(staging)) return;
     const files = await exists(staging) ? await readdir(staging) : [];
     // The keystore is staged after the stop and history, so a staged keystore is a complete restore. Its history may
     // be newer than the backup in hand, so finishing it is the only safe path.
     if (files.includes("wallet.json")) {
       if (binding.walletId !== walletId || !await exists(join(staging, "operations", "journal.json"))) return;
+      // Only point at create_agent_wallet when it can commit this keystore, not a truncated or foreign one.
+      try {
+        const envelope = parseEnvelope(await readJson(join(staging, "wallet.json"), true));
+        if (envelope.walletId !== binding.walletId || envelope.keyStorage.creationToken !== binding.creationToken || envelope.keyStorage.kind !== binding.storage) return;
+      } catch { return; }
       throw new WalletError("wallet_recovery_required", "An interrupted restore already staged this wallet with its history; call create_agent_wallet to finish it instead of restoring again");
     }
     const allowed = ["disabled", "operations", ...binding.storage === "file" ? ["master.key"] : []];
