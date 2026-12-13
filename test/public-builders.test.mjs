@@ -61,6 +61,70 @@ async function connect(t, ctx, screening) {
   return client;
 }
 
+test("get_block distinguishes complete, capped and unavailable transaction lists on the requested block", async t => {
+  const { ctx } = context();
+  const hash = "0x" + "ab".repeat(32);
+  ctx.indexer = new IndexerClient("https://explorer.example.test");
+  let next = null, count = 50;
+  const paths = [];
+  t.mock.method(globalThis, "fetch", async url => {
+    paths.push(url.pathname);
+    if (url.pathname === "/blocks/123") return Response.json({ height: 123, hash });
+    if (url.search) return Response.json({ items: [{ hash }], next_page_params: null });
+    return Response.json({ items: Array.from({ length: count }, () => ({ hash })), next_page_params: next });
+  });
+  const client = await connect(t, ctx);
+  const lookup = async include_transactions => data(await client.callTool({ name: "get_block", arguments: { block: "123", include_transactions } }));
+  assert.equal((await lookup(false)).transactions_available, undefined);
+  assert.deepEqual(paths, ["/blocks/123"]);
+  assert.equal((await lookup(true)).transactions_truncated, false);
+  assert.equal(paths.at(-1), `/blocks/${hash}/transactions`);
+  next = { index: 50 };
+  const capped = await lookup(true);
+  assert.equal(capped.transactions_available, true);
+  assert.equal(capped.transactions_truncated, true);
+  assert.equal(capped.transactions.length, 50);
+  // A full page with a malformed cursor keeps its entries, and more may exist.
+  next = undefined;
+  const unchecked = await lookup(true);
+  assert.equal(unchecked.transactions_available, true);
+  assert.equal(unchecked.transactions_truncated, true);
+  assert.equal(unchecked.transactions.length, 50);
+  // A short page with a malformed cursor could pass for a complete list, so it is unavailable.
+  count = 49;
+  const incomplete = await lookup(true);
+  assert.equal(incomplete.block.hash, hash);
+  assert.equal(incomplete.transactions_available, false);
+  assert.equal(incomplete.transactions_truncated, undefined);
+});
+
+test("get_block keeps a full first page as capped when the page that checks for more fails", async t => {
+  const { ctx } = context();
+  const hash = "0x" + "cd".repeat(32);
+  ctx.indexer = new IndexerClient("https://explorer.example.test");
+  let second = () => new Response("unavailable", { status: 503 });
+  t.mock.method(globalThis, "fetch", async url => {
+    if (url.pathname === "/blocks/7") return Response.json({ height: 7, hash });
+    if (url.search) return second();
+    return Response.json({ items: Array.from({ length: 50 }, () => ({ hash })), next_page_params: { index: 50 } });
+  });
+  const client = await connect(t, ctx);
+  const lookup = async () => data(await client.callTool({ name: "get_block", arguments: { block: "7", include_transactions: true } }));
+  let result = await lookup();
+  assert.equal(result.transactions_available, true);
+  assert.equal(result.transactions_truncated, true);
+  assert.equal(result.transactions.length, 50);
+  // A failure before a full page still reports the list as unavailable rather than as a short complete list.
+  second = () => Response.json({ items: [{ hash }], next_page_params: [] });
+  result = await lookup();
+  assert.equal(result.transactions_truncated, true);
+  t.mock.method(globalThis, "fetch", async url => url.pathname === "/blocks/7" ? Response.json({ height: 7, hash })
+    : Response.json({ items: [{ hash }], next_page_params: { index: 1 } }, { status: url.search ? 503 : 200 }));
+  result = await lookup();
+  assert.equal(result.transactions_available, false);
+  assert.deepEqual(result.transactions, []);
+});
+
 test("get_portfolio still reports canonical tokens, and says discovery failed, when the explorer is down", async t => {
   const { ctx } = context();
   const weth = MAINNET.manifest.canonicalTokens.WETH.address;

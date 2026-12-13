@@ -110,11 +110,11 @@ export class IndexerClient {
   }
 
   /** Follow cursor pagination up to `max` items. */
-  private async getPaged(path: string, params: Rec, max: number, requireCompletePages = false, signal?: AbortSignal, onPage?: (items: Rec[]) => void): Promise<Rec[]> {
+  private async getPaged(path: string, params: Rec, max: number, requireCompletePages = false, signal?: AbortSignal, onPage?: (items: Rec[]) => void, pageBytes = 1024 * 1024): Promise<Rec[]> {
     const out: Rec[] = [];
     let cursor: Rec | undefined;
     const filters = Object.fromEntries(Object.entries(params).filter(([, value]) => value !== undefined));
-    const maxBytes = requireCompletePages || signal ? 1024 * 1024 : undefined;
+    const maxBytes = requireCompletePages || signal ? pageBytes : undefined;
     const visited = new Set<string>();
     for (let page = 0; page < 200 && out.length < max; page++) {
       const params = { ...cursor, ...filters };
@@ -277,8 +277,18 @@ export class IndexerClient {
   }
 
   async blockTransactions(hashOrNumber: string, max = 50) {
-    const raw = await this.getPaged(`/blocks/${hashOrNumber}/transactions`, {}, max);
-    return { total: undefined as number | undefined, items: raw.map(mapTx) };
+    // One extra entry shows whether the block has more. Once `max` entries have arrived, a failure while
+    // looking for it (a failed next page or a bad cursor) keeps them, reported as capped: more may exist.
+    // Fewer entries stay an error, since they could pass for a complete list.
+    const arrived: Rec[] = [];
+    let raw: Rec[];
+    try {
+      raw = await this.getPaged(`/blocks/${hashOrNumber}/transactions`, {}, max + 1, true, undefined, items => arrived.push(...items), MAX_EXPLORER_BYTES);
+    } catch (error) {
+      if (arrived.length < max) throw error;
+      return { truncated: true, items: arrived.slice(0, max).map(mapTx) };
+    }
+    return { truncated: raw.length > max, items: raw.slice(0, max).map(mapTx) };
   }
 
   async listBlocks(params: { max?: number } = {}) {
