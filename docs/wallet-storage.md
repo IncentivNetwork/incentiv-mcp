@@ -454,8 +454,9 @@ Restore writes the stop marker and authenticated history before the staged keyst
 so a staged restore without its history is never committed. If a restore was
 interrupted before the keystore was staged, loading reports `keystore_missing`;
 run the same `wallet restore` again. Under the creation lock, the retry discards
-the uncommitted creation if it has no recovery protocol and no staged keystore,
-which means it never had an account. It removes the pending credential, the staged
+the uncommitted staging only if the backup matches the bound wallet ID and
+there is no recovery protocol or staged keystore. A backup for another wallet
+leaves the interrupted restore intact. It removes the pending credential, the staged
 files, the matching `wallet-binding-v1` anchor, the binding and then the empty
 staging directory, in that order. A
 file-mode binding without its staging directory is kept, since a committed file-mode

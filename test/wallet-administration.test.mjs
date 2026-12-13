@@ -361,6 +361,15 @@ test("a restore never discards committed wallets, recoverable initializations, o
     assert.deepEqual(await tree(destination.root), files); assert.deepEqual([...destination.values.keys()].sort(), values);
     await check?.();
   };
+  // Keyless staging must also survive a retry with an unrelated backup.
+  const alternate = await sentBackup(t);
+  for (const file of [false, true]) {
+    const partial = await creation(t, "restore_history_written", file);
+    await assert.rejects(restoreWallet(MAINNET, partial.interrupted, alternate.out, password));
+    await refused(partial);
+    const restored = await restoreWallet(MAINNET, partial.store, alternate.out, password);
+    assert.equal(restored.account, (await alternate.source.store.createOrLoad()).account);
+  }
   // A committed restore of the same wallet.
   const committed = await creation(t);
   await restoreWallet(MAINNET, committed.store, out, password);
