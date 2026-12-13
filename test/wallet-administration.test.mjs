@@ -1,7 +1,8 @@
+import { mkdir, readdir, rename, writeFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { MAINNET, canonicalJson, configurationId, withoutAgentRegistry } from "../src/config.ts";
 import { WalletStore, credentialNames } from "../src/wallet/store.ts";

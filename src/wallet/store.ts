@@ -568,7 +568,8 @@ export class WalletStore {
   }
 
   /**
-   * Only retry an interrupted restore for the wallet identified by its binding. Discard its keyless staging under the creation lock so the restore can be retried. Anything committed, commit evidence, an
+   * Only retry an interrupted restore for the wallet identified by its binding.
+   * Discard its keyless staging under the creation lock. Anything committed, commit evidence, an
    * initialization with orphan recovery, any staged keystore or an unknown file leaves every artifact in place. Only
    * named files and empty directories are removed, and the emptied staging directory goes after the binding, so an
    * interruption here leaves a state the next retry discards again.
