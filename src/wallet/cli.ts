@@ -109,7 +109,7 @@ export async function testTransfer(service: WalletService, path: string, profile
     policy: limitsSchema.optional(),
   }).parse(JSON.parse(await readFile(resolve(path), "utf8")));
   request.request_id = request.request_id.toLowerCase();
-  const initial = await service.review();
+  const initial = await service.review(request.request_id), existing = initial.records[0];
   if (request.account.toLowerCase() !== initial.wallet.account.toLowerCase() || request.network_id !== initial.wallet.network_id) throw new WalletError("validation_failed", "Test request does not match this wallet and network");
   // A policy write here would enable unrelated MCP requests before SEND TEST, even on cancellation.
   if (!initial.wallet.policy.configured) {
@@ -118,6 +118,10 @@ export async function testTransfer(service: WalletService, path: string, profile
   // Refuse before the banner, which would otherwise claim that permissions are in effect.
   if (await service.signingDisabled()) {
     throw new WalletError("wallet_locked", "This wallet is disabled, and a test transfer cannot re-enable it. Review and re-enable it separately with incentiv-mcp setup or incentiv-mcp wallet policy configure. Re-enabling permits automatic spending within the policy limits.");
+  }
+  // Preparation would replace the reasons of a request the administrator approved for the agent, and approve would refuse it.
+  if (existing?.approval && !existing.approval.liveTest && !terminal(existing.status)) {
+    throw new WalletError("approval_required", "This request ID belongs to an agent request approved with incentiv-mcp wallet approve, so a funded test cannot use it. Use a new request_id in the request file.");
   }
   // Preparation never signs or rebroadcasts, even if a previous approval is still valid. It returns a finished
   // request even after the policy expired, and refuses a new review of an expired policy before any build.
@@ -130,12 +134,17 @@ export async function testTransfer(service: WalletService, path: string, profile
     throw new WalletError("policy_expired", "Local wallet policy has expired, so a test transfer cannot run. Renew it with incentiv-mcp setup in your local terminal, then rerun this command.");
   }
   if (!record?.operation) throw new WalletError("approval_required", "No current operation is ready for review");
+  // Approve can only retry a funded test it signed itself, not an operation the agent signed or is replacing.
+  const retry = (record.status === "signed" || record.status === "submission_unknown") && !!record.approval?.liveTest;
+  if (record.status !== "approval_required" && !retry) {
+    throw new WalletError("operation_pending", `This request ID already has an operation in status ${record.status} that a funded test cannot approve. Check it with get_agent_operation, or settle it with incentiv-mcp wallet operation resolve ${record.requestId}.`);
+  }
   // Only a fresh review carries current reasons; approve checks a signed retry against the policy again.
   const blocking = record.status === "approval_required" ? (record.reasons ?? []).filter(reason => reason !== "release_test_approval_required") : [];
   if (blocking.length) {
-    throw new WalletError("policy_denied", `This transfer is outside the wallet's policy (${blocking.join(", ")}), and a funded test cannot approve exceptions. Change the request, or review the policy separately with incentiv-mcp setup or incentiv-mcp wallet policy configure.`);
+    throw new WalletError("policy_denied", `This transfer is outside the wallet's policy (${blocking.join(", ")}), and a funded test cannot approve exceptions. Use a new request_id for a different transfer, or review the policy separately with incentiv-mcp setup or incentiv-mcp wallet policy configure.`);
   }
-  console.error("Review one funded transfer with native gas. The wallet's existing permissions stay in effect, including automatic spending. Any policy in the request file is ignored.");
+  console.error(`Review one funded transfer with native gas. The wallet's existing permissions stay in effect, including automatic spending.${request.policy ? " The policy in the request file is ignored." : ""}`);
   console.error(JSON.stringify(review.wallet, null, 2));
   const token = await service.chain.token(record.intent.token);
   const gas = BigInt(record.reservation.native ?? "0") - (record.intent.token === "native" ? BigInt(record.intent.amount) : 0n);

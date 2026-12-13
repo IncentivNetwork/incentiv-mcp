@@ -170,8 +170,12 @@ test("test-transfer cannot activate a wallet or clear a stop with a request-file
   assert.equal(f.submissions.length, 0);
 });
 
-// Answers each prompt in order once its label is written, as a local terminal would.
+// Answers each prompt in order once its label is written, as a local terminal would. Install it once per test
+// and push further answers onto the returned queue: a second install would restore the fake streams.
+let terminalActive = false;
 function terminal(t, answers) {
+  assert.equal(terminalActive, false, "terminal() is already installed for this test");
+  terminalActive = true;
   const stdin = new PassThrough();
   Object.assign(stdin, { isTTY: true, isRaw: false, setRawMode(raw) { this.isRaw = raw; return this; } });
   const original = Object.getOwnPropertyDescriptor(process, "stdin"), stderrTTY = process.stderr.isTTY;
@@ -182,16 +186,16 @@ function terminal(t, answers) {
     const text = String(chunk);
     if (/Type SEND TEST|passphrase: $/.test(text)) {
       prompts.push(text);
-      // An unexpected prompt ends input, so it fails this test instead of stalling the run.
-      const answer = answers.shift();
-      setImmediate(() => answer === undefined ? stdin.end() : stdin.write(answer));
+      // An unexpected prompt gets Ctrl-C, which cancels SEND TEST and interrupts the passphrase prompt.
+      const answer = answers.shift() ?? "\x03\r";
+      setImmediate(() => stdin.write(answer));
     }
     rest.find(arg => typeof arg === "function")?.();
     return true;
   });
   t.mock.method(console, "error", (...line) => { output.push(line.join(" ")); });
-  t.after(() => { Object.defineProperty(process, "stdin", original); process.stderr.isTTY = stderrTTY; });
-  return { prompts, output };
+  t.after(() => { Object.defineProperty(process, "stdin", original); process.stderr.isTTY = stderrTTY; terminalActive = false; });
+  return { prompts, output, answers };
 }
 
 async function requestFile(f, extra = {}) {
@@ -201,7 +205,7 @@ async function requestFile(f, extra = {}) {
 }
 const policyDigest = f => f.store.session(async s => digest(s.envelope.policy));
 
-test("test-transfer refuses disabled, stopped and expired wallets before any review or prompt", async t => {
+test("test-transfer refuses disabled, stopped and expired wallets before any build or prompt", async t => {
   const cases = [
     ["disabled policy", f => f.store.session(s => s.savePolicy({ ...s.envelope.policy, enabled: false })), { code: "wallet_locked", message: /cannot re-enable.*incentiv-mcp setup/ }],
     ["emergency stop", f => f.store.disable(), { code: "wallet_locked", message: /cannot re-enable/ }],
@@ -277,11 +281,16 @@ async function lostFundedTest(t) {
 }
 
 test("test-transfer retries a lapsed signed funded test even when its saved reasons are out of date", async t => {
+  const { prompts, answers } = terminal(t, []);
   for (const reasons of [undefined, ["daily_limit"]]) {
     const { f, path } = await lostFundedTest(t);
     // Approve recomputes the assessment, so a signed record can keep a reason from its first review.
     if (reasons) await edit(f, records => { records[0].reasons = reasons; });
-    const { prompts } = terminal(t, ["SEND TEST\r", `${password.toString()}\r`]);
+    // An earlier receipt would settle the lost send instead of retrying it; after the rebroadcast it ends the wait promptly.
+    const relay = f.chain.relay;
+    f.chain.relay = async wire => { const sent = await relay(wire); f.setReceipt({ success: true, actualGasCost: 200n, transactionHash: `0x${"77".repeat(32)}` }); return sent; };
+    prompts.length = 0;
+    answers.push("SEND TEST\r", `${password.toString()}\r`);
     await testTransfer(f.service, path, "default");
     assert.equal(prompts.length, 2);
     assert.equal(f.submissions.length, 2);
@@ -306,4 +315,47 @@ test("test-transfer shows a finished request after the policy expired, and refus
   await assert.rejects(testTransfer(lost.f.service, lost.path, "default"), { code: "policy_expired", message: /Renew it with incentiv-mcp setup/ });
   assert.equal(prompts.length, 0);
   assert.equal(lost.f.submissions.length, 1);
+});
+
+test("test-transfer refuses a request ID the agent signed or the administrator approved, before prompting", async t => {
+  const { prompts } = terminal(t, []);
+  // Signed by the MCP server itself, response lost: approve can retry only a funded test it signed.
+  const signed = await fixture(t), relay = signed.chain.relay, id = randomUUID();
+  signed.chain.relay = async wire => { await relay(wire); throw new Error("lost response"); };
+  assert.equal((await signed.service.send("transfer", { ...args(id), gas_token: "native" })).status, "submission_unknown");
+  signed.chain.relay = relay;
+  const { wallet } = await signed.service.review(), path = join(signed.parent, "request.json");
+  await writeFile(path, JSON.stringify({ ...args(id), account: wallet.account, network_id: wallet.network_id }));
+  await assert.rejects(testTransfer(signed.service, path, "default"), { code: "operation_pending", message: /submission_unknown.*wallet operation resolve/ });
+  assert.equal(signed.submissions.length, 1);
+  // An agent request whose policy exceptions were approved with wallet approve keeps its reviewed reasons.
+  const approved = await fixture(t), other = randomUUID(), amount = "0.00000000000002";
+  const pending = await approved.service.send("transfer", { ...args(other), gas_token: "native", amount });
+  assert.notDeepEqual(pending.reasons, ["release_test_approval_required"]);
+  await approved.service.approve(other, password, digest((await approved.service.review(other)).records[0]));
+  const before = (await approved.service.review(other)).records[0];
+  const request = join(approved.parent, "request.json");
+  const { wallet: second } = await approved.service.review();
+  await writeFile(request, JSON.stringify({ ...args(other), amount, account: second.account, network_id: second.network_id }));
+  await assert.rejects(testTransfer(approved.service, request, "default"), { code: "approval_required", message: /wallet approve.*new request_id/ });
+  assert.deepEqual((await approved.service.review(other)).records[0].reasons, before.reasons);
+  assert.equal(prompts.length, 0);
+  assert.equal(approved.submissions.length, 0);
+});
+
+test("test-transfer keeps the request file strict and bound to this wallet", async t => {
+  const f = await fixture(t), { wallet } = await f.service.review(), id = randomUUID(), path = join(f.parent, "request.json");
+  for (const extra of [{ policy: null }, { unexpected: 1 }]) {
+    await writeFile(path, JSON.stringify({ ...args(id), account: wallet.account, network_id: wallet.network_id, ...extra }));
+    await assert.rejects(testTransfer(f.service, path, "default"), { name: "ZodError" });
+  }
+  await writeFile(path, JSON.stringify({ ...args(id), account: "0x0000000000000000000000000000000000000001", network_id: wallet.network_id }));
+  await assert.rejects(testTransfer(f.service, path, "default"), { code: "validation_failed", message: /does not match this wallet/ });
+  // An uppercase request ID binds to the same lowercase journal entry.
+  const { prompts } = terminal(t, ["no\r"]);
+  await writeFile(path, JSON.stringify({ ...args(id.toUpperCase()), account: wallet.account, network_id: wallet.network_id }));
+  await assert.rejects(testTransfer(f.service, path, "default"), { code: "policy_denied", message: /cancelled/ });
+  assert.equal(prompts.length, 1);
+  assert.equal((await f.service.review(id)).records[0].requestId, id);
+  assert.equal(f.builds(), 1);
 });
