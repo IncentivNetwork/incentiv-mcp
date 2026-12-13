@@ -1386,7 +1386,13 @@ test("public transfers, swaps and portfolio use authoritative units instead of e
   assert.match(transfer.amount, /^1 USDC /);
   const swap = data(await client.callTool({ name: "build_swap", arguments: { account, token_in: "USDC", token_out: "CENT", amount_in: "1" } }));
   const swapBatch = decodeFunctionData({ abi: accountAbi, data: swap.user_operation.callData });
-  assert.equal(decodeFunctionData({ abi: swapRouterAbi, data: swapBatch.args[2][1] }).args[0].amountIn, 1000000n);
+  const routerSwap = decodeFunctionData({ abi: swapRouterAbi, data: swapBatch.args[2][1] }).args[0];
+  assert.equal(routerSwap.amountIn, 1000000n);
+  // The router deadline embedded in the calls is disclosed, with when it must be broadcast by.
+  assert.equal(BigInt(swap.swap_deadline), routerSwap.deadline);
+  assert.ok(Math.abs(swap.swap_deadline - Date.now() / 1000 - 900) < 5);
+  assert.equal(swap.swap_deadline_utc, new Date(swap.swap_deadline * 1000).toISOString());
+  assert.ok(swap.next_step.includes(`swap_deadline (${swap.swap_deadline_utc}`), swap.next_step);
   const portfolio = data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }));
   const usdcPosition = portfolio.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase());
   assert.equal(usdcPosition.balance, "1");
@@ -1534,10 +1540,93 @@ test("public broadcast treats uncorrelated and ambiguous replies as uncertain", 
     assert.match(response.content[0].text, /may already have been submitted/);
     assert.ok(response.content[0].text.includes(expected));
   }
-  assert.match((await call()).content[0].text, /Bundler rejected the operation.*AA24/);
-  assert.match((await call()).content[0].text, /Bundler rejected the operation.*invalid params/);
-  assert.match((await call()).content[0].text, /Bundler rejected the operation.*-32603/);
+  for (const reason of [/AA24/, /invalid params/, /-32603/]) {
+    const response = await call();
+    assert.equal(response.isError, true);
+    const refused = JSON.parse(response.content[0].text);
+    assert.equal(refused.status, "Bundler rejected the operation");
+    assert.match(refused.bundler_error, reason);
+    assert.equal(refused.user_op_hash, expected);
+  }
   assert.equal(data(await call()).user_op_hash, expected);
+});
+
+test("a bundler refusal of a retried operation keeps the hash and the earlier-send caveat, even when screening withholds its text", async t => {
+  const { ctx } = context();
+  // Screening is on but unavailable, so the bundler's own text is withheld.
+  const client = await connect(t, ctx, new WormholeScreening({ mode: "on", warn: () => {} }));
+  const expected = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);
+  const replies = [
+    // The connection drops after the bundler may have accepted the operation.
+    async () => { throw new Error("socket hang up"); },
+    // The retry of the same signed bytes finds the nonce already used by the first send.
+    async () => Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32500, message: "AA25 invalid account nonce" } }),
+  ];
+  t.mock.method(globalThis, "fetch", async () => replies.shift()());
+  const call = () => client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: userOpToJson(signedUserOp), wait: false } });
+  assert.match((await call()).content[0].text, /may already have been submitted/);
+  const retry = await call();
+  assert.equal(retry.isError, true);
+  const refused = JSON.parse(retry.content[0].text);
+  assert.equal(refused.status, "Bundler rejected the operation");
+  assert.equal(refused.user_op_hash, expected);
+  assert.match(refused.next_step, /earlier send may already be pending or included/);
+  assert.match(refused.next_step, /get_user_operation before rebuilding/);
+  assert.match(refused.bundler_error, /withheld/);
+  // An unsigned operation is refused locally, without contacting the bundler or claiming a bundler refusal.
+  t.mock.method(globalThis, "fetch", async () => { throw new Error("bundler contacted"); });
+  const unsigned = await client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: { ...userOpToJson(signedUserOp), signature: "0x" }, wait: false } });
+  assert.equal(unsigned.isError, true);
+  assert.match(unsigned.content[0].text, /has no signature/);
+  assert.doesNotMatch(unsigned.content[0].text, /Bundler rejected/);
+});
+
+test("get_account_activity describes the sender-only operations it queries", async t => {
+  const ctx = new Ctx(MAINNET);
+  const paths = [];
+  t.mock.method(globalThis, "fetch", async url => { paths.push(String(url)); return Response.json({ items: [], next_page_params: null }); });
+  const client = await connect(t, ctx);
+  const { description } = (await client.listTools()).tools.find(tool => tool.name === "get_account_activity");
+  assert.doesNotMatch(description, /incoming and outgoing/);
+  assert.match(description, /sent by/);
+  assert.match(description, /get_transfers/);
+  await client.callTool({ name: "get_account_activity", arguments: { address: account } });
+  assert.equal(paths.length, 1);
+  assert.match(paths[0], /operations\?sender=/);
+});
+
+test("explorer and bundler bodies are read up to a byte limit", async t => {
+  const indexer = new IndexerClient("https://explorer.example.test/api/v2");
+  let streamed = 0;
+  const endless = (prefix, status = 200) => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode(prefix)); },
+    // 16 MiB, then the stream ends, so an unbounded reader finishes (and fails the assertions) instead of hanging.
+    pull(controller) { if (streamed++ < 16) controller.enqueue(new TextEncoder().encode(" ".repeat(1024 * 1024))); else controller.close(); },
+  }), { status, headers: { "content-type": "application/json" } });
+  let reply = () => endless('{"hash":"0x1"');
+  t.mock.method(globalThis, "fetch", async () => reply());
+  // A single lookup stops at its limit instead of buffering the stream until the timeout.
+  await assert.rejects(indexer.getTransaction(hash("11")), /exceeds the byte limit/);
+  assert.ok(streamed <= 9, String(streamed));
+  // An oversized error body is dropped, keeping the status.
+  streamed = 0;
+  reply = () => endless("boom", 502);
+  await assert.rejects(indexer.getTransaction(hash("11")), error => error.message === `Explorer API /transactions/${hash("11")} returned HTTP 502`);
+  assert.ok(streamed <= 2, String(streamed));
+  // A page well above the paged-list limit still fits the default.
+  reply = () => Response.json({ hash: "0x2", padding: "x".repeat(3 * 1024 * 1024) });
+  assert.equal((await indexer.getTransaction(hash("11"))).hash, "0x2");
+  // Response.json() accepted a leading UTF-8 BOM before the bounded reader was introduced.
+  reply = () => new Response('\uFEFF{"hash":"0x3"}');
+  assert.equal((await indexer.getTransaction(hash("11"))).hash, "0x3");
+  // An oversized bundler answer to a send says nothing about the operation, so submission stays uncertain.
+  const { ctx } = context(), client = await connect(t, ctx);
+  streamed = 0;
+  reply = () => endless('{"jsonrpc":"2.0","id":1,"result":"');
+  const response = await client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: userOpToJson(signedUserOp), wait: false } });
+  assert.equal(response.isError, true);
+  assert.match(response.content[0].text, /may already have been submitted/);
+  assert.ok(streamed <= 3, String(streamed));
 });
 
 test("public confirmation times out during receipt verification", { timeout: 2_000 }, async t => {
@@ -2483,4 +2572,22 @@ test("get_transaction distinguishes empty, capped and unavailable explorer lists
   const malformed = await get();
   assert.equal(malformed.user_operations_available, false);
   assert.equal(malformed.transfers_truncated, false);
+});
+
+test("network status rejects failed and unrelated bundler replies and cancels unused bodies", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  ctx.indexer.listBlocks = async () => ({ items: [{ number: 12 }] });
+  let reply, cancelled = false;
+  t.mock.method(globalThis, "fetch", async () => reply);
+  const healthy = async () => data(await client.callTool({ name: "get_network_status", arguments: {} })).services.bundler.ok;
+  const result = [MAINNET.identity.entryPoint.address];
+  reply = Response.json({ id: 1, result }, { status: 503 });
+  assert.equal(await healthy(), false);
+  reply = Response.json({ id: 2, result });
+  assert.equal(await healthy(), false);
+  reply = new Response(new ReadableStream({ cancel() { cancelled = true; } }), { status: 401 });
+  assert.equal(await healthy(), false);
+  assert.equal(cancelled, true);
+  reply = Response.json({ id: 1, result });
+  assert.equal(await healthy(), true);
 });

@@ -18,6 +18,7 @@ import { NATIVE, ZERO32 } from "./context.js";
 import { isTransportFailure } from "./agent-registry.js";
 import { WalletError } from "./wallet/errors.js";
 import { verifiedUserOperationReceipt } from "./userop-receipt.js";
+import { readBoundedBody } from "./indexer.js";
 import {
   accountAbi,
   accountFactoryAbi,
@@ -175,23 +176,29 @@ const reportsRejection = (error: { code: number; message: string; data?: unknown
   || /revert|\bAA\d\d\b/i.test(error.message) || (typeof error.data === "string" && /^0x[0-9a-f]{8,}$/i.test(error.data));
 const wellFormedRpcError = (error: unknown) => !!error && typeof error === "object" && "code" in error && Number.isInteger(error.code) && "message" in error && typeof error.message === "string";
 
+const MAX_BUNDLER_RESPONSE_BYTES = 1024 * 1024;
+
 export async function bundlerRpc(ctx: Ctx, method: string, params: unknown[], signal?: AbortSignal): Promise<unknown> {
   const sending = method === "eth_sendUserOperation";
   let res: Response;
+  const timeout = AbortSignal.timeout(30_000);
+  const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   try {
-    const timeout = AbortSignal.timeout(30_000);
     res = await fetch(ctx.config.endpoints.bundlerUrl, {
       method: "POST",
       redirect: "error",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      signal: requestSignal,
     });
   } catch (error) { throw new BundlerUnavailableError(`Bundler unreachable: ${(error as Error).message}`); }
   // Busy, or not a usable endpoint at all (a wrong URL or an expired key): neither says anything about the operation.
   const busy = res.status === 408 || res.status === 429 || res.status >= 500;
   const unusable = res.status === 401 || res.status === 403 || res.status === 404 || res.status === 407;
-  if (unusable) throw new BundlerUnavailableError(`Bundler HTTP ${res.status}`);
+  if (unusable) {
+    void res.body?.cancel().catch(() => {});
+    throw new BundlerUnavailableError(`Bundler HTTP ${res.status}`);
+  }
   // Another error status is about the request; its body, if it is an RPC error, says why.
   const refused = !busy && !res.ok;
   const unreadable = (detail: string) => {
@@ -202,7 +209,9 @@ export async function bundlerRpc(ctx: Ctx, method: string, params: unknown[], si
     return new BundlerUnavailableError(detail);
   };
   let body: unknown;
-  try { body = await res.json(); } catch { throw unreadable("Bundler answer is not valid JSON"); }
+  // An RPC answer is small; a larger body is unreadable rather than buffered until the timeout.
+  try { body = JSON.parse(await readBoundedBody(res, MAX_BUNDLER_RESPONSE_BYTES, requestSignal, "Bundler answer")); }
+  catch { throw unreadable("Bundler answer is not valid JSON or exceeds the byte limit"); }
   if (!body || typeof body !== "object" || Array.isArray(body)) throw unreadable("Bundler answer is not an RPC response");
   if (("id" in body && body.id !== 1) || (sending && !("id" in body))) {
     throw new BundlerUnavailableError("Bundler answer does not match the RPC request ID");
