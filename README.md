@@ -63,7 +63,7 @@ Notable behaviors:
 
 `get_transaction` returns up to 100 user operations and 100 transfers. Check `user_operations_available` and `transfers_available` before interpreting an empty list. For available lists, `user_operations_truncated` and `transfers_truncated` indicate whether more results exist.
 
-EOAs appear only where raw EVM data does (balances, and the plain-transaction history behind `get_transactions`). `get_account_activity` lists user operations the account sent and is empty for EOAs. Use `get_transfers` for incoming funds.
+EOAs appear only where raw EVM data does (balances, and the plain-transaction history behind `get_transactions`). `get_account_activity` lists user operations the account sent and is empty for EOAs. Use `get_transfers` for tokens received.
 
 ## Connect an agent to Portal
 

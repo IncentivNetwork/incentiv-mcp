@@ -1296,6 +1296,8 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const raw = { ...args.user_operation };
       if (args.signature) raw.signature = args.signature;
       const op = userOpFromJson(raw);
+      // Refused locally before the bundler is contacted, so it is not reported as a bundler refusal of a possible retry.
+      if (!op.signature || op.signature === "0x") return { ...ok("user_operation has no signature. Sign sign_hash client-side first."), isError: true };
       const userOpHash = computeUserOpHash(op, cfg.identity.entryPoint.address, cfg.identity.chainId);
       let returnedHash;
       try {

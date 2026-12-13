@@ -1573,6 +1573,12 @@ test("a bundler refusal of a retried operation keeps the hash and the earlier-se
   assert.match(refused.next_step, /earlier send may already be pending or included/);
   assert.match(refused.next_step, /get_user_operation before rebuilding/);
   assert.match(refused.bundler_error, /withheld/);
+  // An unsigned operation is refused locally, without contacting the bundler or claiming a bundler refusal.
+  t.mock.method(globalThis, "fetch", async () => { throw new Error("bundler contacted"); });
+  const unsigned = await client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: { ...userOpToJson(signedUserOp), signature: "0x" }, wait: false } });
+  assert.equal(unsigned.isError, true);
+  assert.match(unsigned.content[0].text, /has no signature/);
+  assert.doesNotMatch(unsigned.content[0].text, /Bundler rejected/);
 });
 
 test("get_account_activity describes the sender-only operations it queries", async t => {
