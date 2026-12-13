@@ -1,4 +1,4 @@
-import { mkdir, readdir, rename, writeFile } from "node:fs/promises";
+import { readdir, rename, writeFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
@@ -9,7 +9,7 @@ import { WalletStore, credentialNames } from "../src/wallet/store.ts";
 import { approveCapabilities, reviewCapabilities } from "../src/wallet/capabilities.ts";
 import { digest, Journal } from "../src/wallet/journal.ts";
 import { backupWallet, restoreWallet } from "../src/wallet/backup.ts";
-import { exists, MAX_WALLET_JSON_BYTES, writeNew } from "../src/wallet/files.ts";
+import { exists, MAX_WALLET_JSON_BYTES, privateDirectory, writeNew } from "../src/wallet/files.ts";
 import { fixture, args, password, limits } from "../scripts/wallet-pipeline-fixture.mjs";
 
 function proposed() {
@@ -392,7 +392,8 @@ test("a restore never discards committed wallets, recoverable initializations, o
   const both = await creation(t, "keystore_written");
   await assert.rejects(restoreWallet(MAINNET, both.interrupted, out, password));
   await rm(join(both.root, `wallet.tmp-${walletId}`, "wallet.json"));
-  await mkdir(join(both.root, "wallet"), { mode: 0o700 });
+  // Use the wallet helper so Windows fixtures also get owner-only ACLs before restore checks the tree.
+  await privateDirectory(join(both.root, "wallet"));
   await refused(both);
   // An authenticated initialization keeps its own orphan recovery.
   const initialized = await creation(t, "pending_credential_written");
@@ -412,7 +413,7 @@ test("a restore never discards committed wallets, recoverable initializations, o
     if (tamper.endsWith("-directory")) {
       const path = join(destination.root, `wallet.tmp-${walletId}`, tamper === "journal-directory" ? "operations/journal.json" : "disabled");
       await rm(path);
-      await mkdir(path, { mode: 0o700 });
+      await privateDirectory(path);
       await writeNew(join(path, "keep"), "unknown evidence");
     }
     if (tamper === "unknown") await writeNew(join(destination.root, `wallet.tmp-${walletId}`, "notes.txt"), "keep");
