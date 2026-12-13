@@ -5,7 +5,7 @@ import { assertBridgeChainNames } from "./bridge.js";
 import { loadConfig } from "./config.js";
 import { Ctx } from "./context.js";
 import { verifyNetwork } from "./network.js";
-import { walletProfile } from "./wallet-profile.js";
+import { profileGuidance, walletProfile } from "./wallet-profile.js";
 import { spendPolicyExpired, WalletService, WALLET_CANDIDATE_SIGNING_ENABLED } from "./wallet/service.js";
 import { localWalletStore } from "./wallet/store.js";
 import { nativeCredentials } from "./wallet/credentials.js";
@@ -44,7 +44,8 @@ async function checkCredentials() {
 
 /** Separated from preflight/client installation so real custody transitions can be tested offline. */
 export async function setupWallet(service: WalletService, root: string, io: SetupIO, profile = "default") {
-  const { ask, tell } = io, config = service.ctx.config;
+  // Every local instruction names the selected profile, including messages from shared policy helpers.
+  const { ask } = io, tell = (message: string) => io.tell(profileGuidance(message, profile)), config = service.ctx.config;
   const existing = await exists(join(root, "wallet"));
   let review = existing ? await service.review() : undefined;
   let reviewedActivation = review?.activationDigest;
@@ -156,7 +157,7 @@ export async function runSetup(args: string[], profile = "default") {
   const config = loadConfig();
   assertBridgeChainNames(config);
   requireTerminal(); checkRuntime();
-  const io: SetupIO = { ask: textPrompt, tell: message => console.error(message), secret: secretPrompt, newSecret: confirmedSecret };
+  const io: SetupIO = { ask: textPrompt, tell: message => console.error(profileGuidance(message, profile)), secret: secretPrompt, newSecret: confirmedSecret };
   const { ask, tell } = io;
   tell("Incentiv setup — connect your AI app and keep wallet keys on this computer.\nType cancel at a choice or press Ctrl+C to stop. Setup never sends funds.");
   const client = await answer(ask, tell, "Choose app: 1 Codex, 2 Claude Desktop, 3 Cursor, 4 manual [1]: ", value => {

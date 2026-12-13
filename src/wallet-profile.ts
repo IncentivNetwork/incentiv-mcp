@@ -24,3 +24,20 @@ export function parseWalletProfileArgs(input: string[]) {
   if (args.length && !["wallet", "setup", "--help", "-h", "--version", "-v"].includes(args[0])) throw new Error("Unknown command; run incentiv-mcp --help");
   return { profile, args };
 }
+
+/** Qualify local instructions at the UI boundary. Preserve already qualified commands in the tool catalog. */
+export function profileGuidance(text: string, profile: string): string {
+  if (profile === "default") return text;
+  const command = `incentiv-mcp --wallet-profile ${walletProfile(profile).name}`;
+  return text.replace(
+    /\b(incentiv-mcp --wallet-profile [a-z0-9-]+ )?(?:incentiv-mcp )?(wallet (?:agent-consent revoke|operation resolve|policy configure|approve|x402 clear-(?:archive|bindings)|capabilities approve|upgrade-implementation|disable|test-transfer|doctor|recover|backup|restore|init))\b|\bincentiv-mcp (setup)\b|\b([Rr]erun|[Rr]un|with) setup\b/g,
+    (match, qualified, wallet, setup, verb) => qualified ? match : verb ? `${verb} ${command} setup` : `${command} ${wallet ?? setup}`,
+  );
+}
+
+/** Only format wallet-authored instructions, including those on individual pending operations. */
+export function walletResultJson(result: unknown, profile: string, space?: number) {
+  return JSON.stringify(result, (key, value) =>
+    (key === "next_action" || key === "content_withheld") && typeof value === "string"
+      ? profileGuidance(value, profile) : value, space);
+}

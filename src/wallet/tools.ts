@@ -1,3 +1,4 @@
+import { profileGuidance, walletResultJson } from "../wallet-profile.js";
 import { registryAddressSchema, registryApprovalSchema } from "../agent-registry.js";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -8,18 +9,19 @@ import type { WalletService } from "./service.js";
 import { publicErrorMessage } from "../public-output.js";
 import { WormholeScreening } from "../wormhole-screening.js";
 
-export function registerWalletTools(server: McpServer, wallet: WalletService, screening = WormholeScreening.load()): ToolDoc[] {
+export function registerWalletTools(server: McpServer, wallet: WalletService, screening = WormholeScreening.load(), profile = "default"): ToolDoc[] {
   const catalog: ToolDoc[] = [];
   // "sign" never changes chain state, but it hands out a signature that can be used until invalidated, so clients
   // should still confirm it, and each call signs anew rather than repeating the last result.
   const add = (name: string, description: string, shape: Record<string, z.ZodType>, kind: boolean | "sign", handler: (args: Record<string, unknown>) => Promise<unknown>) => {
     const readOnly = kind === true, signs = kind === "sign";
+    description = profileGuidance(description, profile);
     catalog.push({ name, description, readOnly, signs, params: Object.entries(shape).map(([name, schema]) => ({ name, required: !schema.isOptional() })) });
     server.registerTool(name, { description, inputSchema: z.strictObject(shape), annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly, idempotentHint: !signs, openWorldHint: true } }, async args => {
-      try { return { content: [{ type: "text" as const, text: JSON.stringify(await handler(args)) }] }; }
+      try { return { content: [{ type: "text" as const, text: walletResultJson(await handler(args), profile) }] }; }
       catch (error) {
         const known = error instanceof WalletError || error instanceof NetworkError;
-        const result = { code: known ? error.code : "validation_failed", message: known ? publicErrorMessage(error) : "Local wallet operation failed" };
+        const result = { code: known ? error.code : "validation_failed", message: known ? profileGuidance(publicErrorMessage(error), profile) : "Local wallet operation failed" };
         return { isError: true, content: [{ type: "text" as const, text: JSON.stringify(known ? screening.fields(result, ["message"]) : result) }] };
       }
     });

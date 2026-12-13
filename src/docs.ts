@@ -116,7 +116,7 @@ export function renderMarkdown(cfg: Config, tools: ToolDoc[]): string {
     ``,
     `## x402 payments`,
     ``,
-    `x402 requires Incentiv Mainnet and a configured USDC token. Enable it in setup through **review permissions**. When discovery shows \`dynamic_price: true\`, the listed price is only the last quote paid. Check your exact request with \`get_x402_payment_requirements\` before calling \`pay_x402_resource\`. An unpaid POST can still have side effects. Use \`get_agent_operation\` to check settlement before paying again. Cancelling before the request is written stops that attempt. A seller that already received a signed payment can still settle it after cancellation or wallet disable. See the [x402 guide](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/docs/x402.md) for retry and cancellation.`,
+    `x402 requires Incentiv Mainnet and a configured USDC token. Enable it in \`incentiv-mcp setup\` through **review permissions**. When discovery shows \`dynamic_price: true\`, the listed price is only the last quote paid. Check your exact request with \`get_x402_payment_requirements\` before calling \`pay_x402_resource\`. An unpaid POST can still have side effects. Use \`get_agent_operation\` to check settlement before paying again. Cancelling before the request is written stops that attempt. A seller that already received a signed payment can still settle it after cancellation or wallet disable. See the [x402 guide](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/docs/x402.md) for retry and cancellation.`,
     ``,
     ...(cfg.manifest.bridge.enabled ? [
       `## Bridge`,
