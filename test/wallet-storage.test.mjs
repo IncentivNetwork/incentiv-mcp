@@ -14,6 +14,7 @@ import { credentialNames, WalletStore } from "../src/wallet/store.ts";
 import { WalletError } from "../src/wallet/keystore.ts";
 import { exists, privateDirectory, replacePrivate, verifyTree, writeNew } from "../src/wallet/files.ts";
 import { creationLock } from "../src/wallet/lock.ts";
+import { boundedCredentials } from "../src/wallet/credentials.ts";
 
 async function fixture(t, file = false) {
   const parent = await mkdtemp(join(await realpath(tmpdir()), "incentiv-wallet-test-"));
@@ -256,6 +257,79 @@ test("creation lock retries Windows sharing errors during acquisition only on Wi
     statMock.mock.restore();
     syncBuiltinESMExports();
   }
+});
+
+// Each run needs a fresh module, since the host identity is cached per process.
+function hostIdentityRun(platform, setup) {
+  const url = new URL("../src/wallet/files.ts", import.meta.url).href;
+  const script = `
+    import cp from "node:child_process"; import fs from "node:fs/promises"; import { promisify } from "node:util"; import { syncBuiltinESMExports } from "node:module";
+    Object.defineProperty(process, "platform", { value: ${JSON.stringify(platform)} });
+    ${setup}
+    syncBuiltinESMExports();
+    const { hostIdentity } = await import(${JSON.stringify(url)});
+    const results = [];
+    for (let i = 0; i < 3; i++) results.push(await hostIdentity().then(id => id, e => e.code + ": " + e.message));
+    console.log(JSON.stringify(results));`;
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "", stderr = "";
+    child.stdout.on("data", b => { stdout += b; }); child.stderr.on("data", b => { stderr += b; });
+    child.on("error", reject);
+    child.on("close", code => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+  });
+}
+
+test("a failed host identity lookup is reported accurately and retried by the next session", async () => {
+  const [failed, ...later] = await hostIdentityRun("darwin", `
+    let calls = 0;
+    const fake = () => { throw new Error("unexpected callback use"); };
+    fake[promisify.custom] = async () => { if (++calls === 1) throw new Error("ioreg timed out"); return { stdout: '"IOPlatformUUID" = "PUBLIC-TEST-UUID"' }; };
+    cp.execFile = fake;`);
+  assert.match(failed, /^host_identity_unavailable: /);
+  assert.doesNotMatch(failed, /recovery|evidence/i);
+  // The format and value are unchanged, since lock and flight records compare them across releases.
+  assert.deepEqual(later, ["darwin:PUBLIC-TEST-UUID", "darwin:PUBLIC-TEST-UUID"]);
+});
+
+test("Linux reads /etc/machine-id first and falls back to the D-Bus machine ID", async () => {
+  const files = (etc, dbus) => `
+    const files = { "/etc/machine-id": ${JSON.stringify(etc)}, "/var/lib/dbus/machine-id": ${JSON.stringify(dbus)} };
+    fs.readFile = async path => { if (files[path] === null) throw Object.assign(new Error("missing"), { code: "ENOENT" }); return files[path]; };`;
+  assert.deepEqual(await hostIdentityRun("linux", files("etc-id\n", "dbus-id\n")), Array(3).fill("linux:etc-id"));
+  assert.deepEqual(await hostIdentityRun("linux", files(null, "dbus-id\n")), Array(3).fill("linux:dbus-id"));
+  const [missing] = await hostIdentityRun("linux", files(null, null));
+  assert.match(missing, /^host_identity_unavailable: .*machine-id/);
+});
+
+test("OS credential calls time out without holding the wallet, and a late write keeps its value", async () => {
+  const settle = [];
+  const stored = new Map();
+  let hangRead = true, hangWrite = true;
+  const entry = name => ({
+    getSecret: () => hangRead ? new Promise(resolve => settle.push(() => resolve(undefined))) : Promise.resolve(stored.has(name) ? new Uint8Array(stored.get(name)) : undefined),
+    // Like a native call, the bytes are read when it finally runs, after the caller has zeroed its buffer.
+    setSecret: secret => hangWrite ? new Promise(resolve => settle.push(() => { stored.set(name, Buffer.from(secret)); resolve(); })) : (stored.set(name, Buffer.from(secret)), Promise.resolve()),
+    deleteCredential: () => Promise.resolve(stored.delete(name)),
+  });
+  const store = boundedCredentials(entry, 50);
+  const started = Date.now();
+  await assert.rejects(store.read("a"), { code: "wallet_locked", message: /did not answer/ });
+  assert.ok(Date.now() - started < 5_000);
+  // While the earlier native call is outstanding, later calls fail at once instead of interleaving with it.
+  await assert.rejects(store.read("a"), { code: "wallet_locked", message: /earlier request/ });
+  assert.equal(settle.length, 1);
+  settle.shift()(); await new Promise(resolve => setImmediate(resolve));
+
+  // Only the native write hangs, after the existence check has passed.
+  hangRead = false;
+  const value = Buffer.from("PUBLIC_TEST_CREDENTIAL_VALUE");
+  await assert.rejects(store.create("b", value), { code: "wallet_locked", message: /did not answer/ });
+  value.fill(0);
+  hangWrite = false; settle.shift()(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(stored.get("b").toString(), "PUBLIC_TEST_CREDENTIAL_VALUE");
+  await store.remove("b");
+  assert.equal(await store.read("b"), undefined);
 });
 
 test("wallet commits retry Windows rename sharing errors with a bounded backoff", async t => {

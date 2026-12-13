@@ -7,38 +7,75 @@ export interface CredentialStore {
   remove(name: string): Promise<void>;
 }
 
+/** The subset of `@napi-rs/keyring`'s AsyncEntry used here. */
+export interface NativeEntry {
+  getSecret(signal?: AbortSignal): Promise<Uint8Array | undefined>;
+  setSecret(secret: Uint8Array, signal?: AbortSignal): Promise<void>;
+  deleteCredential(signal?: AbortSignal): Promise<boolean>;
+}
+
+/** Like the Windows permission helper, an unanswered Keychain prompt or locked Secret Service must not hold the wallet lock forever. */
+export const CREDENTIAL_TIMEOUT_MS = 20_000;
+
 /** Loaded only by local wallet storage; no import-time native-store access. */
 export async function nativeCredentials(service = "io.incentiv.mcp.wallet.v1"): Promise<CredentialStore> {
   try {
     if (!["win32", "darwin", "linux"].includes(process.platform)) throw new Error("Unsupported platform");
     const { AsyncEntry } = await import("@napi-rs/keyring");
-    const entry = (name: string) => new AsyncEntry(service, name, { linux: { store: "secret-service" } });
-    const protect = async <T>(fn: () => Promise<T>): Promise<T> => {
-      try { return await fn(); } catch (error) {
-        if (error instanceof WalletError) throw error;
-        throw new WalletError("wallet_locked", "OS credential storage is unavailable or locked");
-      }
-    };
-    const read = (name: string) => protect(async () => {
-      const bytes = await entry(name).getSecret();
-      if (!bytes) return undefined;
-      const buffer = Buffer.from(bytes); bytes.fill(0);
-      return buffer;
-    });
-    return {
-      read,
-      create: (name, value) => protect(async () => {
-        const existing = await read(name);
-        if (existing) { existing.fill(0); throw new WalletError("wallet_recovery_required", "Credential already exists; refusing to overwrite it"); }
-        await entry(name).setSecret(value);
-        const committed = await read(name);
-        try {
-          if (!committed || committed.length !== value.length || !timingSafeEqual(committed, value)) throw new Error("Credential write verification failed");
-        } finally { committed?.fill(0); }
-      }),
-      remove: (name) => protect(async () => { await entry(name).deleteCredential(); }),
-    };
+    return boundedCredentials(name => new AsyncEntry(service, name, { linux: { store: "secret-service" } }));
   } catch {
     throw new WalletError("wallet_locked", "OS credential storage could not be initialized");
   }
+}
+
+// A native call cannot be cancelled once it runs. Until a timed-out call settles, refuse new calls in this
+// process so a late write cannot interleave with a later read-check-write of the same credential.
+let stalled: Promise<unknown> | undefined;
+
+/** Exported for tests: bounds every native call and keeps a late completion from changing state we reported. */
+export function boundedCredentials(entry: (name: string) => NativeEntry, timeoutMs = CREDENTIAL_TIMEOUT_MS): CredentialStore {
+  const call = <T>(fn: (signal: AbortSignal) => Promise<T>, late: (value: T) => void = () => {}): Promise<T> => {
+    if (stalled) return Promise.reject(new WalletError("wallet_locked", "OS credential storage did not answer an earlier request; approve or dismiss its prompt, unlock it, then retry"));
+    const abort = new AbortController();
+    const pending = Promise.resolve().then(() => fn(abort.signal));
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        settled = true; abort.abort();
+        const done = stalled = pending.then(late, () => {}).finally(() => { if (stalled === done) stalled = undefined; });
+        reject(new WalletError("wallet_locked", `OS credential storage did not answer within ${Math.round(timeoutMs / 1000)} seconds; approve or dismiss its prompt, unlock it, then retry`));
+      }, timeoutMs);
+      pending.then(value => { if (!settled) { settled = true; clearTimeout(timer); resolve(value); } },
+        error => { if (!settled) { settled = true; clearTimeout(timer); reject(error); } });
+    });
+  };
+  const protect = async <T>(fn: () => Promise<T>): Promise<T> => {
+    try { return await fn(); } catch (error) {
+      if (error instanceof WalletError) throw error;
+      throw new WalletError("wallet_locked", "OS credential storage is unavailable or locked");
+    }
+  };
+  const read = (name: string) => protect(async () => {
+    const bytes = await call(signal => entry(name).getSecret(signal), late => late?.fill(0));
+    if (!bytes) return undefined;
+    const buffer = Buffer.from(bytes); bytes.fill(0);
+    return buffer;
+  });
+  return {
+    read,
+    create: (name, value) => protect(async () => {
+      const existing = await read(name);
+      if (existing) { existing.fill(0); throw new WalletError("wallet_recovery_required", "Credential already exists; refusing to overwrite it"); }
+      // Callers zero `value` when this returns. A native write still running after a timeout must not store those zeros.
+      await call(async signal => {
+        const copy = Buffer.from(value);
+        try { await entry(name).setSecret(copy, signal); } finally { copy.fill(0); }
+      });
+      const committed = await read(name);
+      try {
+        if (!committed || committed.length !== value.length || !timingSafeEqual(committed, value)) throw new Error("Credential write verification failed");
+      } finally { committed?.fill(0); }
+    }),
+    remove: (name) => protect(async () => { await call(signal => entry(name).deleteCredential(signal)); }),
+  };
 }

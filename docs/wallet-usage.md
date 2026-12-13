@@ -142,7 +142,7 @@ incentiv-mcp wallet restore --in /absolute/path/to/backup.json
 
 On Windows, use an absolute path such as `C:\Users\YOU\Documents\incentiv-backup.json`. Quote any path containing spaces. Disable works without network access or the administration password; it stops new signing and rebroadcast, but cannot revoke a transaction already submitted.
 
-Restore requires an empty wallet profile and starts disabled. The backup file itself needs no particular owner or permissions, so a copy from another computer, a USB drive or a sync folder restores as it is; its encryption and the recovery password protect it. Re-enable through setup only after disabling source copies. Never delete wallet files or credentials to force a restore or a new account. For a deliberately separate wallet, use the same profile on every command:
+Backup verifies the written file the same way restore reads it and removes the file if verification fails, so a USB drive or network share that ignores file permissions works. Restore requires an empty wallet profile and starts disabled. The backup file itself needs no particular owner or permissions, so a copy from another computer, a USB drive or a sync folder restores as it is; its encryption and the recovery password protect it. Re-enable through setup only after disabling source copies. Never delete wallet files or credentials to force a restore or a new account. For a deliberately separate wallet, use the same profile on every command:
 
 ```sh
 incentiv-mcp --wallet-profile second setup
@@ -157,7 +157,8 @@ The separate profile gets its own app connection. Default setup retains the orig
 | --- | --- |
 | `incentiv-mcp` is not found | Reopen the terminal after installation. Check `node --version` and your npm global executable path. |
 | Node certificate error | Use `node --use-system-ca /absolute/path/to/dist/index.js setup`. Never disable certificate verification. |
-| OS credentials unavailable | Unlock Keychain/Credential Manager or start an unlocked Linux Secret Service session, then rerun setup. |
+| OS credentials unavailable | Unlock Keychain/Credential Manager or start an unlocked Linux Secret Service session, then rerun setup. A prompt left unanswered for 20 seconds also returns `wallet_locked`; answer it and retry. |
+| `host_identity_unavailable` | Retry. In a Linux container, provide `/etc/machine-id` (or `/var/lib/dbus/machine-id`). Wallet files are unchanged. |
 | Network or bundler check failed | Run `incentiv-mcp wallet doctor`. Fix connectivity; never bypass an identity mismatch. |
 | Backup failed or setup stopped | Keep all wallet files. Rerun setup, choose to finish permissions/backup, and use a new backup filename. |
 | App cannot see the server | Restart it, check its MCP logs and generated absolute paths, then rerun setup to reconnect. |
