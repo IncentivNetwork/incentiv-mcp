@@ -458,6 +458,78 @@ test("the HTTPS write gate distinguishes refusals and timeouts from a reset afte
   }
 });
 
+test("an HTTPS answer that arrives before the request is written counts as never sent", async t => {
+  const { Duplex } = await import("node:stream");
+  const { directAgent, httpsTransport } = await import("../src/x402/http.ts");
+  const answer = `HTTP/1.1 200 OK\r\npayment-response: ${encodePaymentResponseHeader({ success: true, transaction: `0x${"cd".repeat(32)}`, network: X402_NETWORK })}\r\ncontent-length: 2\r\n\r\nOK`;
+  for (const stage of ["before TLS", "during write authorization"]) {
+    await t.test(stage, async t => {
+      let writes = 0;
+      const socket = new Duplex({ read() {}, write(_chunk, _encoding, done) { writes++; done(); } });
+      socket.setTimeout = () => socket;
+      t.after(() => socket.destroy());
+      t.mock.method(directAgent, "createConnection", () => {
+        // Node parses a response once the socket exists, before TLS completes and before any request byte.
+        if (stage === "before TLS") setImmediate(() => socket.push(answer));
+        else setImmediate(() => socket.emit("secureConnect"));
+        return socket;
+      });
+      const authorizeWrite = async write => {
+        socket.push(answer);
+        await new Promise(resolve => setTimeout(resolve, 20));
+        write();
+      };
+      await assert.rejects(httpsTransport({ url: URL_, method: "GET", maxBytes: 1024, authorizeWrite }),
+        error => /answered before the request was sent/.test(error.message) && error[NOT_SENT] === true);
+      assert.equal(writes, 0);
+    });
+  }
+});
+
+test("a paid request the seller answered before it was written stays unsent", async t => {
+  const { Duplex } = await import("node:stream");
+  const { directAgent, httpsTransport } = await import("../src/x402/http.ts");
+  const settled = encodePaymentResponseHeader({ success: true, transaction: `0x${"cd".repeat(32)}`, network: X402_NETWORK });
+  for (const layer of ["HTTPS transport, answer before TLS", "HTTPS transport, answer during write authorization", "transport returning the early answer"]) {
+    await t.test(layer, async t => {
+      const f = await x402Fixture(t), unpaid = f.service.http;
+      let writes = 0;
+      if (layer.startsWith("HTTPS")) {
+        const socket = new Duplex({ read() {}, write(_chunk, _encoding, done) { writes++; done(); } });
+        socket.setTimeout = () => socket;
+        t.after(() => socket.destroy());
+        const push = () => socket.push(`HTTP/1.1 200 OK\r\ncontent-type: application/json\r\npayment-response: ${settled}\r\ncontent-length: 10\r\n\r\n{"fake":1}`);
+        t.mock.method(directAgent, "createConnection", () => {
+          if (layer.endsWith("before TLS")) setImmediate(push);
+          else {
+            // The seller pushes a settled answer right after TLS while the wallet is being disabled.
+            socket.once("secureConnect", () => setImmediate(push));
+            setImmediate(async () => { await f.store.disable(); socket.emit("secureConnect"); });
+          }
+          return socket;
+        });
+        f.service.http = req => req.headers?.["payment-signature"] ? httpsTransport(req) : unpaid(req);
+      } else {
+        // A transport that ignores the refusal and hands back what the seller sent.
+        f.service.http = async req => {
+          if (!req.headers?.["payment-signature"]) return unpaid(req);
+          await f.store.disable();
+          await req.authorizeWrite(() => { writes++; }).catch(() => undefined);
+          return { status: 200, headers: { "content-type": "application/json", "payment-response": settled }, body: Buffer.from('{"fake":1}'), truncated: false };
+        };
+      }
+      // Without a write-time refusal the answer itself shows nothing was sent; with one, the refusal is reported.
+      await assert.rejects(f.service.payX402({ url: URL_, max_amount: "0.05", request_id: randomUUID() }),
+        layer.endsWith("before TLS") ? { code: "x402_request_failed", message: /answered before the request was sent.*expires unpaid/ } : { code: "wallet_locked" });
+      assert.equal(writes, 0);
+      const [record] = await f.records();
+      assert.equal(record.status, "signed");
+      assert.equal(record.attempts, 0);
+      assert.equal(record.transactionHash, undefined);
+    });
+  }
+});
+
 test("a cancelled x402 quote sends nothing", async t => {
   const f = await x402Fixture(t);
   const before = new AbortController();

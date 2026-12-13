@@ -20,7 +20,7 @@ import { MIN_SWAP_REMAINING_SECONDS, REORG_MARGIN_BLOCKS, SWAP_DEADLINE_SECONDS,
 import { hostIdentity, isCommittedWriteError } from "./files.js";
 import type { JournalData, Probe } from "./journal.js";
 import { validateOperation } from "./validate.js";
-import { httpsTransport, sentNothing, X402RequestCancelled, type HttpRequest, type HttpResponse, type HttpTransport } from "../x402/http.js";
+import { httpsTransport, NOT_SENT, sentNothing, X402RequestCancelled, type HttpRequest, type HttpResponse, type HttpTransport } from "../x402/http.js";
 import { incentivX402, listingExtensions, listingToSend, parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, PAYMENT_SIGNATURE_TEMPLATE, sizeRequirements, settlement, x402Config, X402_NETWORK, X402_SCHEME, type PaymentExtensions, type PaymentRequirements, type SettleResponse } from "../x402/protocol.js";
 import { MAX_RESPONSE_BYTES, recordedUrl, responseContent, unpaidContent, usdcAmount, USDC_DECIMALS, x402Request, type X402Request } from "../x402/request.js";
 
@@ -1094,7 +1094,7 @@ export class WalletService {
       if (x402Violations(policy.limits, req.origin, ZERO_ADDRESS, "0").includes("x402_origin_not_allowed")) throw new WalletError("policy_denied", "Local wallet policy does not allow this site for x402, so nothing was sent");
       return siteListed(policy.limits);
     };
-    let listedAtSend = false;
+    let listedAtSend = false, wrote = false;
     let writeSession: Promise<void> | undefined;
     // Start connecting under the initial policy. Release that session before taking the short write-time lock.
     const authorized = this.store.session(async s => {
@@ -1105,7 +1105,7 @@ export class WalletService {
         assertX402Active(signal);
         writeSession = this.store.session(async current => {
           listedAtSend = await checkPolicy(current);
-          write();
+          wrote = true; write();
         });
         await writeSession;
       };
@@ -1114,9 +1114,11 @@ export class WalletService {
       return { pending };
     });
     const { pending } = await authorized;
-    const result = await pending;
+    const answer = await pending;
     // An answer can arrive while the write-time session still holds the wallet lock, so let it release first.
-    await writeSession?.catch(() => undefined);
+    // A refusal before the write is the outcome, whatever the transport returned.
+    const refusal = await writeSession?.then(() => undefined, (error: unknown) => ({ error: unsentError(error) }));
+    const result = refusal && !wrote ? refusal : answer;
     if ("error" in result && result.error instanceof WalletError) throw result.error;
     const postActed = req.method === "POST" ? " The resource may already have acted on the POST. Check before sending it again." : "";
     // Only a valid x402 challenge shows the resource did not act on a POST; a plain or cut-off 402 does not.
@@ -1237,8 +1239,8 @@ export class WalletService {
           continue;
         }
         const { request, authorize, complete, busy } = phase.dispatch as X402Dispatch;
-        let writeSession: Promise<void> | undefined;
-        const outcome = await this.http({
+        let writeSession: Promise<void> | undefined, wrote = false;
+        const answer = await this.http({
           ...request, authorizeWrite: write => {
             let entered = false;
             writeSession = authenticated(async (s, journal) => {
@@ -1250,7 +1252,7 @@ export class WalletService {
               if (flightExpired(flight)) throw claimLost();
               assertX402Active(request.signal);
               checkDeadline();
-              write();
+              wrote = true; write();
             }).catch((error: unknown) => {
               // A lock held elsewhere stopped only this send. Earlier phases may already have signed a payment.
               if (!entered && error instanceof WalletLockBusyError) throw new WalletLockBusyError(X402_WRITE_BUSY);
@@ -1259,8 +1261,10 @@ export class WalletService {
             return writeSession;
           },
         }).then(response => ({ response }), (error: unknown) => ({ error }));
-        // A fast seller can answer before the write-time session has released its lock.
-        await writeSession?.catch(() => undefined);
+        // A fast seller can answer before the write-time session has released its lock. If that session refused
+        // before writing, its refusal is the outcome whatever the transport returned: the seller never got the payment.
+        const refusal = await writeSession?.then(() => undefined, (error: unknown) => ({ error: unsentError(error) }));
+        const outcome: HttpOutcome = refusal && !wrote ? refusal : answer;
         phase = await this.completeX402Dispatch(() => {
           let entered = false;
           return authenticated((s, journal) => {
@@ -2849,6 +2853,11 @@ function transportDiagnostic(error: unknown, siteListed: boolean): string {
 }
 function assertX402Active(signal?: AbortSignal) {
   if (signal?.aborted) throw new X402RequestCancelled();
+}
+/** Marks a write-time refusal as never sent; a failure before write() runs cannot have transmitted anything. */
+function unsentError(error: unknown) {
+  if (typeof error === "object" && error !== null && Object.isExtensible(error) && !sentNothing(error)) Object.defineProperty(error, NOT_SENT, { value: true });
+  return error;
 }
 function neverSent(error: unknown) {
   return error instanceof WalletError || sentNothing(error) || NEVER_SENT_CODES.includes((error as { code?: string } | undefined)?.code ?? "");

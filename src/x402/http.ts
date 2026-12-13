@@ -138,6 +138,9 @@ export const httpsTransport: HttpTransport = (req) => new Promise((resolve, reje
   const timeout = req.timeoutMs ?? 60_000;
   let finishInterrupted: (() => void) | undefined;
   const call = httpsRequest(url, { method: req.method, headers, agent: directAgent, lookup: publicLookup, timeout }, res => {
+    // Node parses a response as soon as the socket exists. One that comes before the write answers a request the
+    // server never received, so its settlement claims are not evidence; the request counts as never sent.
+    if (!writing) { res.destroy(); return failUnsent(new Error("The resource answered before the request was sent")); }
     const chunks: Buffer[] = [];
     let size = 0, truncated = false;
     res.on("data", (chunk: Buffer) => {
@@ -190,10 +193,17 @@ export const httpsTransport: HttpTransport = (req) => new Promise((resolve, reje
   const deadline = setTimeout(() => call.destroy(new Error("The resource did not answer in time")), timeout);
   call.on("close", () => { clearTimeout(deadline); req.signal?.removeEventListener("abort", cancel); });
   call.on("timeout", () => call.destroy(new Error("The resource did not answer in time")));
+  // Stops a request that cannot be written any more, and rejects once write-time authorization has finished.
+  const failUnsent = (error: Error) => {
+    Object.defineProperty(error, NOT_SENT, { value: true });
+    call.destroy();
+    if (authorizing) void authorizing.then(() => reject(error));
+    else reject(error);
+  };
   call.on("error", error => {
     if (finishInterrupted) return finishInterrupted();
     if ((error as { code?: string }).code === "EX402PRIVATE") return reject(new WalletError("validation_failed", error.message));
-    if (!connected || !writing) Object.defineProperty(error, NOT_SENT, { value: true });
+    if (!connected || !writing) return failUnsent(error);
     if (authorizing) void authorizing.then(() => reject(error));
     else reject(error);
   });
