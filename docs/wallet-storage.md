@@ -459,7 +459,9 @@ which means it never had an account. It removes the pending credential, the stag
 files, the matching `wallet-binding-v1` anchor, the binding and then the empty
 staging directory, in that order. A
 file-mode binding without its staging directory is kept, since a committed file-mode
-wallet whose `wallet` directory is missing looks the same.
+wallet whose `wallet` directory is missing looks the same. The retry then refuses and
+says so: put the missing `wallet` directory back or, if this profile never committed a
+wallet, move `wallet.binding.json` out of the profile's wallet folder and restore again.
 If the keystore was already staged, the restore is complete but uncommitted:
 `wallet restore` refuses and leaves it in place, since its history may be newer
 than the backup in hand, and the `create_agent_wallet` tool commits it with its

@@ -591,7 +591,9 @@ export class WalletStore {
     if (binding.storage === "file" && !this.deps.allowFileKey) return;
     // A committed file-mode wallet leaves no other evidence, so a file binding without its staging may be a committed
     // wallet whose directory is missing. It is never discarded.
-    if (binding.storage === "file" && !await exists(staging)) return;
+    if (binding.storage === "file" && !await exists(staging)) {
+      throw new WalletError("wallet_recovery_required", "A file-mode wallet binding exists without its committed or staged wallet and is kept, since a committed wallet whose wallet subdirectory is missing looks the same. Put that subdirectory back or, if this profile never committed a wallet, move wallet.binding.json out of the profile's wallet folder and run wallet restore again");
+    }
     const files = await exists(staging) ? await readdir(staging) : [];
     // The keystore is staged after the stop and history, so a staged keystore is a complete restore. Its history may
     // be newer than the backup in hand, so finishing it is the only safe path.

@@ -306,7 +306,7 @@ test("an interrupted restore is never committed without its history and is eithe
         if (file && point === "binding_written") {
           // A file binding without staging looks like a committed wallet whose directory is missing, so it is kept.
           const files = await tree(destination.root);
-          await assert.rejects(restoreWallet(MAINNET, destination.store, out, password), { code: "wallet_recovery_required" });
+          await assert.rejects(restoreWallet(MAINNET, destination.store, out, password), { code: "wallet_recovery_required", message: /move wallet\.binding\.json/ });
           return assert.deepEqual(await tree(destination.root), files);
         }
         assert.equal(await exists(join(destination.root, "wallet")), false);
@@ -367,6 +367,7 @@ test("a restore never discards committed wallets, recoverable initializations, o
   await restoreWallet(MAINNET, lost.store, out, password);
   await rm(join(lost.root, "wallet"), { recursive: true });
   await refused(lost);
+  await assert.rejects(restoreWallet(MAINNET, lost.store, out, password), { message: /Put that subdirectory back/ });
   // A staged keystore that cannot be read is not sent to create_agent_wallet.
   const truncated = await creation(t, "keystore_written");
   await assert.rejects(restoreWallet(MAINNET, truncated.interrupted, out, password));
