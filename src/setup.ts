@@ -176,6 +176,21 @@ export async function runSetup(args: string[], profile = "default") {
   const service = new WalletService(new Ctx(config), localWalletStore(config, profile));
   const result = await setupWallet(service, location.root, io, profile);
   await connectClient(client, profile, connectionFor(profile), ask, tell);
-  const command = `incentiv-mcp${profile === "default" ? "" : ` --wallet-profile ${profile}`}`;
-  tell(`\nNext steps\n1. Restart your AI app and ask: "Show the Incentiv network status, then my wallet balance."\n2. Verify your wallet address: ${result.account}\n3. After securing the backup, fund this address on ${config.identity.name}. Keep funding within your maximum-holdings limits. Ask for a fresh transfer/swap estimate; the first operation includes account deployment.\n4. Ask: "Send AMOUNT TOKEN to RECIPIENT using a new request ID and check its status." Or: "Quote a swap, show minimum output and gas, then swap AMOUNT TOKEN_IN to TOKEN_OUT within my policy." Add "pay gas in USDC" if your policy permits it.\n5. For a pending result, check the same request ID; never create a new ID to retry an uncertain send.\nStop signing: ${command} wallet disable\nNetwork and bundler checks passed; the connection inside your AI app still needs the first prompt above.\nGuide: https://github.com/IncentivNetwork/incentiv-mcp#readme`);
+  tell(setupNextSteps(result, config.identity.name, profile));
+}
+
+export function setupNextSteps(result: { account: string; activated: boolean }, network: string, profile: string) {
+  const actions = result.activated && WALLET_CANDIDATE_SIGNING_ENABLED
+    ? `3. After securing the backup, fund this address on ${network} within your maximum-holdings limits. Ask for a fresh transfer or swap estimate. The first operation includes deployment if needed.
+4. Ask "Send AMOUNT TOKEN to RECIPIENT using a new request ID and check its status." Or ask "Quote a swap, show minimum output and gas, then swap AMOUNT TOKEN_IN to TOKEN_OUT within my policy." Add "pay gas in USDC" if your policy permits it.
+5. For a pending result, check the same request ID. Never create a new ID to retry an uncertain send.`
+    : `3. This session did not enable signing. Check get_agent_wallet for the current policy and signing status. If the wallet is disabled or the policy expired, run incentiv-mcp setup and choose 2 to review permissions and enable signing. Verify your backup before adding funds.`;
+  return profileGuidance(`
+Next steps
+1. Restart your AI app and ask "Show the Incentiv network status, then my wallet balance."
+2. Verify your wallet address is ${result.account}.
+${actions}
+To stop signing, run incentiv-mcp wallet disable.
+Network and bundler checks passed. The connection inside your AI app still needs the first prompt above.
+https://github.com/IncentivNetwork/incentiv-mcp#readme`, profile);
 }
