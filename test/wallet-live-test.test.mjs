@@ -3,6 +3,7 @@ import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { testTransfer } from "../src/wallet/cli.ts";
 import { fixture, args, password, limits } from "../scripts/wallet-pipeline-fixture.mjs";
 import { Journal, digest } from "../src/wallet/journal.ts";
@@ -159,7 +160,7 @@ test("test-transfer cannot activate a wallet or clear a stop with a request-file
     const before = stopped && await markers();
     for (const policy of [limits, undefined]) {
       await writeFile(path, JSON.stringify({ ...request, policy }));
-      await assert.rejects(testTransfer(f.service, path, "default"), { code: "policy_not_configured" });
+      await assert.rejects(testTransfer(f.service, path, "default"), { code: "policy_not_configured", message: /cannot activate.*incentiv-mcp setup.*wallet policy configure/ });
       assert.equal((await f.service.review()).wallet.policy.configured, false);
       await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "policy_not_configured" });
     }
@@ -169,16 +170,88 @@ test("test-transfer cannot activate a wallet or clear a stop with a request-file
   assert.equal(f.submissions.length, 0);
 });
 
-test("test-transfer leaves an existing policy and emergency stop intact", async t => {
-  const f = await fixture(t);
+// Answers each prompt in order once its label is written, as a local terminal would.
+function terminal(t, answers) {
+  const stdin = new PassThrough();
+  Object.assign(stdin, { isTTY: true, isRaw: false, setRawMode(raw) { this.isRaw = raw; return this; } });
+  const original = Object.getOwnPropertyDescriptor(process, "stdin"), stderrTTY = process.stderr.isTTY;
+  Object.defineProperty(process, "stdin", { configurable: true, get: () => stdin });
+  process.stderr.isTTY = true;
+  const prompts = [];
+  t.mock.method(process.stderr, "write", (chunk, ...rest) => {
+    const text = String(chunk);
+    if (/Type SEND TEST|passphrase: $/.test(text)) { prompts.push(text); const answer = answers.shift(); if (answer !== undefined) setImmediate(() => stdin.write(answer)); }
+    rest.find(arg => typeof arg === "function")?.();
+    return true;
+  });
   t.mock.method(console, "error", () => {});
-  const { wallet } = await f.service.review();
-  const path = join(f.parent, "request.json");
-  const policy = { ...limits, recipients: { mode: "any" } };
-  await writeFile(path, JSON.stringify({ ...args(randomUUID()), account: wallet.account, network_id: wallet.network_id, policy }));
-  await f.store.disable();
-  await assert.rejects(testTransfer(f.service, path, "default"), { code: "wallet_locked" });
-  assert.equal(await f.service.signingDisabled(), true);
-  assert.deepEqual((await f.service.review()).wallet.policy.limits, wallet.policy.limits);
+  t.after(() => { Object.defineProperty(process, "stdin", original); process.stderr.isTTY = stderrTTY; });
+  return prompts;
+}
+
+async function requestFile(f, extra = {}) {
+  const { wallet } = await f.service.review(), id = randomUUID(), path = join(f.parent, "request.json");
+  await writeFile(path, JSON.stringify({ ...args(id), account: wallet.account, network_id: wallet.network_id, ...extra }));
+  return { id, path };
+}
+const policyDigest = f => f.store.session(async s => digest(s.envelope.policy));
+
+test("test-transfer refuses disabled, stopped and expired wallets before any review or prompt", async t => {
+  const cases = [
+    ["disabled policy", f => f.store.session(s => s.savePolicy({ ...s.envelope.policy, enabled: false })), { code: "wallet_locked", message: /cannot re-enable.*incentiv-mcp setup/ }],
+    ["emergency stop", f => f.store.disable(), { code: "wallet_locked", message: /cannot re-enable/ }],
+    ["expired policy", f => f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...s.envelope.policy.limits, expiresAt: Date.now() - 1000 } })), { code: "policy_expired" }],
+  ];
+  const prompts = terminal(t, []);
+  for (const [name, change, expected] of cases) {
+    const f = await fixture(t);
+    await change(f);
+    const markers = () => Promise.all(["disabled", "disabled.pending"].map(file => readFile(join(f.root, "wallet", file), "utf8").catch(() => null)));
+    const before = await markers();
+    const { path } = await requestFile(f, { policy: { ...limits, recipients: { mode: "any" } } });
+    const policy = await policyDigest(f);
+    await assert.rejects(testTransfer(f.service, path, "default"), expected, name);
+    assert.equal(prompts.length, 0, name);
+    assert.equal(f.builds(), 0, name);
+    assert.deepEqual(await markers(), before, name);
+    assert.equal(await policyDigest(f), policy, name);
+    assert.equal(f.submissions.length, 0, name);
+  }
+});
+
+test("test-transfer refuses a transfer outside the installed policy before asking for SEND TEST", async t => {
+  const f = await fixture(t, { releaseApproved: false });
+  const prompts = terminal(t, []);
+  // The request-file policy would allow any recipient, but only the installed allowlist applies.
+  const { path } = await requestFile(f, { to: "0x0000000000000000000000000000000000000009", policy: { ...limits, recipients: { mode: "any" } } });
+  await assert.rejects(testTransfer(f.service, path, "default"), { code: "policy_denied", message: /outside the wallet's policy/ });
+  assert.equal(prompts.length, 0);
   assert.equal(f.submissions.length, 0);
+});
+
+test("cancelling test-transfer at SEND TEST reads no passphrase and changes no permission", async t => {
+  const f = await fixture(t, { releaseApproved: false });
+  const prompts = terminal(t, ["no\r"]);
+  const { id, path } = await requestFile(f, { policy: { ...limits, recipients: { mode: "any" } } });
+  const policy = await policyDigest(f);
+  await assert.rejects(testTransfer(f.service, path, "default"), { code: "policy_denied", message: /cancelled/ });
+  assert.equal(prompts.length, 1);
+  const record = (await f.service.review(id)).records[0];
+  assert.equal(record.status, "approval_required");
+  assert.equal(record.approval, undefined);
+  assert.equal(await policyDigest(f), policy);
+  assert.equal(f.submissions.length, 0);
+});
+
+test("test-transfer sends after SEND TEST, ignores the request-file policy and zeroes the passphrase", async t => {
+  const f = await fixture(t, { releaseApproved: false });
+  terminal(t, ["SEND TEST\r", `${password.toString()}\r`]);
+  const { path } = await requestFile(f, { policy: { ...limits, recipients: { mode: "any" } } });
+  const policy = await policyDigest(f), secrets = [], approve = f.service.approve.bind(f.service);
+  f.service.approve = async (id, secret, ...rest) => { secrets.push(secret); return approve(id, secret, ...rest); };
+  f.setReceipt({ success: true, actualGasCost: 200n, transactionHash: `0x${"77".repeat(32)}` });
+  await testTransfer(f.service, path, "default");
+  assert.equal(f.submissions.length, 1);
+  assert.ok(secrets[0].every(byte => byte === 0));
+  assert.equal(await policyDigest(f), policy);
 });
