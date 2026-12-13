@@ -1,3 +1,4 @@
+import { readdir, rename, writeFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
@@ -9,7 +10,7 @@ import { WalletStore, credentialNames } from "../src/wallet/store.ts";
 import { approveCapabilities, reviewCapabilities } from "../src/wallet/capabilities.ts";
 import { digest, Journal } from "../src/wallet/journal.ts";
 import { backupWallet, restoreWallet } from "../src/wallet/backup.ts";
-import { exists, MAX_WALLET_JSON_BYTES } from "../src/wallet/files.ts";
+import { exists, MAX_WALLET_JSON_BYTES, privateDirectory, writeNew } from "../src/wallet/files.ts";
 import { fixture, args, password, limits } from "../scripts/wallet-pipeline-fixture.mjs";
 
 function proposed() {
@@ -299,8 +300,160 @@ test("resume refuses to promote an incomplete staged restore with missing histor
   const staged = join(destination.root, `wallet.tmp-${(await source.store.createOrLoad()).wallet_id}`);
   await rm(join(staged, "operations", "journal.json"));
   await assert.rejects(destination.store.createOrLoad(), { code: "wallet_recovery_required" });
+  await assert.rejects(restoreWallet(MAINNET, destination.store, out, password), e => e.code === "wallet_recovery_required" && !/create_agent_wallet/.test(e.message));
   assert.equal(await exists(join(staged, "wallet.json")), true);
   assert.equal(await exists(join(destination.root, "wallet")), false);
+});
+
+async function restoredHistory(t, destination, source, out, id) {
+  const wallet = await restoreWallet(MAINNET, destination.store, out, password);
+  assert.equal(wallet.account, (await source.store.createOrLoad()).account);
+  const binding = JSON.parse(await readFile(join(destination.root, "wallet.binding.json"), "utf8"));
+  assert.deepEqual([...destination.values.keys()].sort(), binding.storage === "file" ? [] : ["wallet-binding-v1", credentialNames(binding).committed].sort());
+  await destination.store.session(async session => {
+    assert.equal(await session.disabled(), true);
+    assert.equal((await Journal.open(session)).data.records[0].requestId, id);
+  });
+}
+const tree = async root => Object.fromEntries(await Promise.all((await readdir(root, { recursive: true })).sort().map(async name => [name, await readFile(join(root, name)).catch(() => "dir")])));
+async function sentBackup(t) {
+  const source = await fixture(t), id = randomUUID(), out = join(source.parent, "backup.json");
+  await source.service.send("transfer", args(id));
+  source.setReceipt({ success: true, actualGasCost: 200n, transactionHash: `0x${"33".repeat(32)}` });
+  await source.service.operation(id);
+  await backupWallet(MAINNET, source.store, out, password, password);
+  return { source, id, out };
+}
+
+test("an interrupted restore is never committed without its history and is either retried or finished", async t => {
+  const points = ["binding_written", "credential_anchor_written", "pending_credential_written", "staging_created", "file_key_written", "restore_operations_created", "restore_stop_written", "restore_history_written", "keystore_written", "operations_created"];
+  for (const file of [false, true]) for (const point of points) {
+    if (file ? point.startsWith("credential_") || point.startsWith("pending_") : point === "file_key_written") continue;
+    await t.test(`${file ? "file" : "os"}:${point}`, async t => {
+      const { source, id, out } = await sentBackup(t);
+      const destination = await creation(t, point, file);
+      await assert.rejects(restoreWallet(MAINNET, destination.interrupted, out, password), { code: "wallet_recovery_required" });
+      const staged = join(destination.root, `wallet.tmp-${(await source.store.createOrLoad()).wallet_id}`);
+      if (!await exists(join(staged, "wallet.json"))) {
+        await assert.rejects(destination.store.createOrLoad(), { code: "keystore_missing", message: /wallet restore/ });
+        if (file && point === "binding_written") {
+          // A file binding without staging looks like a committed wallet whose directory is missing, so it is kept.
+          const files = await tree(destination.root);
+          await assert.rejects(restoreWallet(MAINNET, destination.store, out, password), { code: "wallet_recovery_required", message: /move wallet\.binding\.json/ });
+          assert.deepEqual(await tree(destination.root), files);
+          // Following the guidance: this profile never committed, so moving the binding aside lets the restore run.
+          await rename(join(destination.root, "wallet.binding.json"), join(destination.parent, "wallet.binding.aside.json"));
+          return restoredHistory(t, destination, source, out, id);
+        }
+        assert.equal(await exists(join(destination.root, "wallet")), false);
+        return restoredHistory(t, destination, source, out, id);
+      }
+      // A staged keystore follows its stop and history: restoring again, perhaps from an older backup, must not discard it.
+      const files = await tree(destination.root), values = [...destination.values.keys()].sort();
+      await assert.rejects(restoreWallet(MAINNET, destination.store, out, password), { code: "wallet_recovery_required", message: /create_agent_wallet/ });
+      assert.deepEqual(await tree(destination.root), files); assert.deepEqual([...destination.values.keys()].sort(), values);
+      assert.equal((await destination.store.createOrLoad()).account, (await source.store.createOrLoad()).account);
+      await destination.store.session(async session => {
+        assert.equal(await session.disabled(), true);
+        assert.equal((await Journal.open(session)).data.records[0].requestId, id);
+      });
+    });
+  }
+});
+
+test("a restore whose history write fails leaves a retryable staging, never a wallet without history", async t => {
+  const { source, id, out } = await sentBackup(t);
+  const destination = await creation(t);
+  const snapshot = await source.store.session(async s => ({ envelope: structuredClone(s.envelope), wrappingKey: Buffer.from(s.wrappingKey) }));
+  const enospc = async () => { throw Object.assign(new Error("simulated ENOSPC"), { code: "ENOSPC" }); };
+  await assert.rejects(destination.store.restore({ ...snapshot, initialize: enospc }), { code: "wallet_recovery_required" });
+  await assert.rejects(destination.store.createOrLoad(), { code: "keystore_missing" });
+  assert.equal(await exists(join(destination.root, "wallet")), false);
+  await restoredHistory(t, destination, source, out, id);
+});
+
+test("interrupted cleanup of an interrupted restore stays retryable", async t => {
+  // A file binding without staging is kept, so file mode must remove the empty staging directory after the binding.
+  for (const file of [false, true]) for (const point of ["interrupted_restore_found", "interrupted_restore_credential_removed", "interrupted_restore_staging_emptied", "interrupted_restore_anchor_removed", "interrupted_restore_binding_removed"]) await t.test(`${file ? "file" : "os"}:${point}`, async t => {
+    const { source, id, out } = await sentBackup(t);
+    const destination = await creation(t, "restore_history_written", file);
+    await assert.rejects(restoreWallet(MAINNET, destination.interrupted, out, password));
+    const crashing = new WalletStore(MAINNET, { ...destination.deps, checkpoint: async name => { if (name === point) throw new Error("interrupted cleanup"); } });
+    await assert.rejects(restoreWallet(MAINNET, crashing, out, password), { code: "wallet_recovery_required" });
+    assert.equal(await exists(join(destination.root, "wallet")), false);
+    await restoredHistory(t, destination, source, out, id);
+  });
+});
+
+test("a restore never discards committed wallets, recoverable initializations, other keystores or unknown evidence", async t => {
+  const { source, out } = await sentBackup(t);
+  const walletId = (await source.store.createOrLoad()).wallet_id;
+  const refused = async (destination, check) => {
+    const files = await tree(destination.root), values = [...destination.values.keys()].sort();
+    await assert.rejects(restoreWallet(MAINNET, destination.store, out, password), { code: "wallet_recovery_required" });
+    assert.deepEqual(await tree(destination.root), files); assert.deepEqual([...destination.values.keys()].sort(), values);
+    await check?.();
+  };
+  // Keyless staging must also survive a retry with an unrelated backup.
+  const alternate = await sentBackup(t);
+  for (const file of [false, true]) {
+    const partial = await creation(t, "restore_history_written", file);
+    await assert.rejects(restoreWallet(MAINNET, partial.interrupted, alternate.out, password));
+    await refused(partial);
+    const restored = await restoreWallet(MAINNET, partial.store, alternate.out, password);
+    assert.equal(restored.account, (await alternate.source.store.createOrLoad()).account);
+  }
+  // A committed restore of the same wallet.
+  const committed = await creation(t);
+  await restoreWallet(MAINNET, committed.store, out, password);
+  await refused(committed);
+  // A committed file-mode wallet whose directory is missing leaves only its binding.
+  const lost = await creation(t, undefined, true);
+  await restoreWallet(MAINNET, lost.store, out, password);
+  await rm(join(lost.root, "wallet"), { recursive: true });
+  await refused(lost);
+  await assert.rejects(restoreWallet(MAINNET, lost.store, out, password), { message: /Put that subdirectory back/ });
+  // A staged keystore that cannot be read is not sent to create_agent_wallet.
+  const truncated = await creation(t, "keystore_written");
+  await assert.rejects(restoreWallet(MAINNET, truncated.interrupted, out, password));
+  await writeFile(join(truncated.root, `wallet.tmp-${walletId}`, "wallet.json"), "{");
+  const files = await tree(truncated.root);
+  await assert.rejects(restoreWallet(MAINNET, truncated.store, out, password), e => e.code === "wallet_recovery_required" && !/create_agent_wallet/.test(e.message));
+  assert.deepEqual(await tree(truncated.root), files);
+  // A committed wallet whose staging reappeared beside it.
+  const both = await creation(t, "keystore_written");
+  await assert.rejects(restoreWallet(MAINNET, both.interrupted, out, password));
+  await rm(join(both.root, `wallet.tmp-${walletId}`, "wallet.json"));
+  // Use the wallet helper so Windows fixtures also get owner-only ACLs before restore checks the tree.
+  await privateDirectory(join(both.root, "wallet"));
+  await refused(both);
+  // An authenticated initialization keeps its own orphan recovery.
+  const initialized = await creation(t, "pending_credential_written");
+  await assert.rejects(initialized.interrupted.initialize(limits, password));
+  // Its load error does not point at wallet restore, which refuses it.
+  await assert.rejects(initialized.store.createOrLoad(), e => e.code === "keystore_missing" && !/wallet restore/.test(e.message));
+  await refused(initialized, async () => assert.equal((await initialized.store.reviewOrphan()).status, "uncommitted_orphan"));
+  // A staged keystore of another wallet may have been the only copy of its key.
+  const other = await creation(t, "keystore_written");
+  await assert.rejects(other.interrupted.createOrLoad());
+  await refused(other);
+  // Unknown staged files, a disagreeing OS anchor, OS commit evidence or a non-empty staging without its binding.
+  for (const tamper of ["unknown", "anchor", "committed", "unbound", "journal-directory", "stop-directory"]) {
+    const destination = await creation(t, "restore_history_written");
+    await assert.rejects(restoreWallet(MAINNET, destination.interrupted, out, password));
+    const binding = JSON.parse(await readFile(join(destination.root, "wallet.binding.json"), "utf8"));
+    if (tamper.endsWith("-directory")) {
+      const path = join(destination.root, `wallet.tmp-${walletId}`, tamper === "journal-directory" ? "operations/journal.json" : "disabled");
+      await rm(path);
+      await privateDirectory(path);
+      await writeNew(join(path, "keep"), "unknown evidence");
+    }
+    if (tamper === "unknown") await writeNew(join(destination.root, `wallet.tmp-${walletId}`, "notes.txt"), "keep");
+    if (tamper === "anchor") destination.values.set("wallet-binding-v1", Buffer.from(canonicalJson({ ...binding, creationToken: randomUUID() })));
+    if (tamper === "committed") destination.values.set(credentialNames(binding).committed, Buffer.alloc(32, 1));
+    if (tamper === "unbound") { await rm(join(destination.root, "wallet.binding.json")); destination.values.clear(); }
+    await refused(destination);
+  }
 });
 
 test("a configured legacy wallet that fits but is not portable can still approve a new capability manifest", async t => {

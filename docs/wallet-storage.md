@@ -464,9 +464,24 @@ file. Restore reads the backup as any regular file of at most 24 MiB, whatever
 its owner or permissions, since a copy from another computer rarely keeps them;
 its encryption protects it. Restore refuses any existing wallet evidence, rechecks the network, uses
 new local wrapping custody and the atomic creation protocol, and starts disabled.
-Restore writes the stop marker and authenticated history before the staged keystore.
-If an interrupted restore left a keystore without valid history, the wallet keeps
-the staged files for recovery. Use the original backup in an empty profile.
+Restore writes the stop marker and authenticated history before the staged keystore,
+so a staged restore without its history is never committed. If a restore was
+interrupted before the keystore was staged, loading reports `keystore_missing`;
+run the same `wallet restore` again. Under the creation lock, the retry discards
+the uncommitted staging only if the backup matches the bound wallet ID and
+there is no recovery protocol or staged keystore. A backup for another wallet
+leaves the interrupted restore intact. It removes the pending credential, the staged
+files, the matching `wallet-binding-v1` anchor, the binding and then the empty
+staging directory, in that order. A
+file-mode binding without its staging directory is kept, since a committed file-mode
+wallet whose `wallet` directory is missing looks the same. The retry then refuses and
+says so: put the missing `wallet` directory back or, if this profile never committed a
+wallet, move `wallet.binding.json` out of the profile's wallet folder and restore again.
+If a valid keystore was already staged, the restore is complete but uncommitted:
+`wallet restore` refuses and leaves it in place, since its history may be newer
+than the backup in hand, and the `create_agent_wallet` tool commits it with its
+stop marker and history. Committed wallets, commit evidence, initializations with
+orphan recovery, staged keystores and unknown files are never discarded.
 Unsigned approvals are cancelled while preserving request IDs. Re-enable requires
 acknowledging that source copies are disabled or destroyed and reconciling history
 and the on-chain nonce. Cross-machine duplicate use cannot be prevented.
