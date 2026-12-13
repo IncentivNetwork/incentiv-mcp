@@ -255,6 +255,7 @@ For terminal withdrawal of issued Portal consent, see
 
 ```text
 incentiv-mcp wallet policy configure
+incentiv-mcp wallet test-transfer --request <file>
 incentiv-mcp wallet doctor
 incentiv-mcp wallet init
 incentiv-mcp wallet capabilities approve [--previous <config.json>]
@@ -271,6 +272,21 @@ incentiv-mcp wallet x402 clear-bindings [--older-than-days <n>]
 incentiv-mcp wallet x402 clear-archive [--older-than-days <n>]
 incentiv-mcp wallet migrate [1]
 ```
+
+`wallet test-transfer` sends a real transfer with native gas after local review.
+It requires an already enabled wallet and refuses an unconfigured, disabled,
+stopped or expired wallet before showing the transfer. On an enabled wallet,
+rerunning it for a finished request only shows the result. It ignores the
+optional `policy` field in older request files. The installed policy must
+already allow the transfer, since a funded test cannot approve exceptions. A new
+transfer outside it is refused before you are asked to type SEND TEST; use a new
+`request_id` for a changed transfer. A request ID that the agent already signed,
+or whose `wallet approve` approval still matches the policy, is refused. A funded
+test from this command whose submission was not confirmed can be retried; one
+already submitted is reported as pending.
+Existing automatic spending permissions remain active even if you cancel the
+test. To change those permissions, review them separately with
+`incentiv-mcp setup` or `incentiv-mcp wallet policy configure`.
 
 `wallet policy configure` displays the wallet and pending operations before
 asking for a JSON file path. **The file replaces all limits and permissions.**
