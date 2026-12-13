@@ -61,6 +61,36 @@ async function connect(t, ctx, screening) {
   return client;
 }
 
+test("get_block distinguishes complete, capped and unavailable transaction lists on the requested block", async t => {
+  const { ctx } = context();
+  const hash = "0x" + "ab".repeat(32);
+  ctx.indexer = new IndexerClient("https://explorer.example.test");
+  let next = null;
+  const paths = [];
+  t.mock.method(globalThis, "fetch", async url => {
+    paths.push(url.pathname);
+    if (url.pathname === "/blocks/123") return Response.json({ height: 123, hash });
+    if (url.search) return Response.json({ items: [{ hash }], next_page_params: null });
+    return Response.json({ items: Array.from({ length: 50 }, () => ({ hash })), next_page_params: next });
+  });
+  const client = await connect(t, ctx);
+  const lookup = async include_transactions => data(await client.callTool({ name: "get_block", arguments: { block: "123", include_transactions } }));
+  assert.equal((await lookup(false)).transactions_available, undefined);
+  assert.deepEqual(paths, ["/blocks/123"]);
+  assert.equal((await lookup(true)).transactions_truncated, false);
+  assert.equal(paths.at(-1), `/blocks/${hash}/transactions`);
+  next = { index: 50 };
+  const capped = await lookup(true);
+  assert.equal(capped.transactions_available, true);
+  assert.equal(capped.transactions_truncated, true);
+  assert.equal(capped.transactions.length, 50);
+  next = undefined;
+  const incomplete = await lookup(true);
+  assert.equal(incomplete.block.hash, hash);
+  assert.equal(incomplete.transactions_available, false);
+  assert.equal(incomplete.transactions_truncated, undefined);
+});
+
 test("get_portfolio still reports canonical tokens, and says discovery failed, when the explorer is down", async t => {
   const { ctx } = context();
   const weth = MAINNET.manifest.canonicalTokens.WETH.address;

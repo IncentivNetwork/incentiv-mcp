@@ -110,11 +110,11 @@ export class IndexerClient {
   }
 
   /** Follow cursor pagination up to `max` items. */
-  private async getPaged(path: string, params: Rec, max: number, requireCompletePages = false, signal?: AbortSignal, onPage?: (items: Rec[]) => void): Promise<Rec[]> {
+  private async getPaged(path: string, params: Rec, max: number, requireCompletePages = false, signal?: AbortSignal, onPage?: (items: Rec[]) => void, pageBytes = 1024 * 1024): Promise<Rec[]> {
     const out: Rec[] = [];
     let cursor: Rec | undefined;
     const filters = Object.fromEntries(Object.entries(params).filter(([, value]) => value !== undefined));
-    const maxBytes = requireCompletePages || signal ? 1024 * 1024 : undefined;
+    const maxBytes = requireCompletePages || signal ? pageBytes : undefined;
     const visited = new Set<string>();
     for (let page = 0; page < 200 && out.length < max; page++) {
       const params = { ...cursor, ...filters };
@@ -277,8 +277,8 @@ export class IndexerClient {
   }
 
   async blockTransactions(hashOrNumber: string, max = 50) {
-    const raw = await this.getPaged(`/blocks/${hashOrNumber}/transactions`, {}, max);
-    return { total: undefined as number | undefined, items: raw.map(mapTx) };
+    const raw = await this.getPaged(`/blocks/${hashOrNumber}/transactions`, {}, max + 1, true, undefined, undefined, MAX_EXPLORER_BYTES);
+    return { truncated: raw.length > max, items: raw.slice(0, max).map(mapTx) };
   }
 
   async listBlocks(params: { max?: number } = {}) {

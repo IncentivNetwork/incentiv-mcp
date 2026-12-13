@@ -1005,7 +1005,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     "get_block",
     {
       title: "Get block",
-      description: "Look up a block by number or hash; optionally include its transactions.",
+      description: "Look up a block by number or hash; optionally include up to 50 transactions. Check transactions_available and transactions_truncated.",
       inputSchema: {
         block: z.string().describe("Block number or 0x hash (or 'latest')"),
         include_transactions: z.boolean().optional(),
@@ -1019,8 +1019,13 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         id = String((items[0] as Record<string, unknown>)?.number ?? "");
       }
       const block = await ctx.indexer.getBlock(id);
-      const txs = args.include_transactions ? (await ctx.indexer.blockTransactions(id)).items.map(screenTx) : undefined;
-      return ok({ block, transactions: txs });
+      if (!args.include_transactions) return ok({ block });
+      // Keep the list on the same block even if the canonical chain changes between reads.
+      const page = await ctx.indexer.blockTransactions(typeof block.hash === "string" && /^0x[0-9a-f]{64}$/i.test(block.hash) ? block.hash : id).catch(() => undefined);
+      return ok({
+        block, transactions: page?.items.map(screenTx) ?? [],
+        transactions_available: !!page, transactions_truncated: page?.truncated,
+      });
     }),
   );
 

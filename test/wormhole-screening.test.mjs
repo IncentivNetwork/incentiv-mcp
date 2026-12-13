@@ -62,7 +62,7 @@ function context(t, {
       case `/blocks/123`:
         return Response.json({ height: 123 });
       case `/blocks/123/transactions`:
-        return Response.json({ items: [{ hash, from: { hash: account }, to: { hash: recipient }, method: canaryText }] });
+        return Response.json({ items: [{ hash, from: { hash: account }, to: { hash: recipient }, method: canaryText }], next_page_params: null });
       default:
         assert.fail(`Unexpected explorer path ${path}`);
     }
