@@ -246,12 +246,12 @@ export class IndexerClient {
   }
 
   async transactionUserOperations(hash: string) {
-    const raw = await this.getPaged("/proxy/account-abstraction/operations", { transaction_hash: hash }, 100);
-    return { total: undefined as number | undefined, items: raw.map(mapOpSummary) };
+    const raw = await this.getPaged("/proxy/account-abstraction/operations", { transaction_hash: hash }, 101, true);
+    return { total: undefined as number | undefined, items: raw.slice(0, 100).map(mapOpSummary), truncated: raw.length > 100 };
   }
 
   async transactionTransfers(hash: string) {
-    const raw = await this.getPaged(`/transactions/${hash}/token-transfers`, {}, 101);
+    const raw = await this.getPaged(`/transactions/${hash}/token-transfers`, {}, 101, true);
     return { total: undefined as number | undefined, items: raw.slice(0, 100).map(mapTransfer), truncated: raw.length > 100 };
   }
 
@@ -300,6 +300,7 @@ function mapTransfer(r: Rec) {
     tokenId: total.token_id,
     logIndex: typeof index === "number" && Number.isSafeInteger(index) && index >= 0 ? index : undefined,
     transactionHash: r.transaction_hash,
+    blockHash: r.block_hash,
     blockNumber: r.block_number, // present on both list variants; timestamp/method are only on the address-scoped one
     timestamp: r.timestamp ?? undefined,
     method: r.method ?? undefined,
