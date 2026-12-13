@@ -450,9 +450,18 @@ file. Restore reads the backup as any regular file of at most 24 MiB, whatever
 its owner or permissions, since a copy from another computer rarely keeps them;
 its encryption protects it. Restore refuses any existing wallet evidence, rechecks the network, uses
 new local wrapping custody and the atomic creation protocol, and starts disabled.
-Restore writes the stop marker and authenticated history before the staged keystore.
-If an interrupted restore left a keystore without valid history, the wallet keeps
-the staged files for recovery. Use the original backup in an empty profile.
+Restore writes the stop marker and authenticated history before the staged keystore,
+so a staged restore without its history is never committed. If a restore was
+interrupted before the keystore was staged, loading reports `keystore_missing`;
+run the same `wallet restore` again. Under the creation lock, the retry discards
+the uncommitted creation if it has no recovery protocol and no staged keystore,
+which means it never had an account. It removes the staged files, the pending
+credential, the matching `wallet-binding-v1` anchor and the binding, in that order.
+If the keystore was already staged, the restore is complete but uncommitted:
+`wallet restore` refuses and leaves it in place, since its history may be newer
+than the backup in hand, and the `create_agent_wallet` tool commits it with its
+stop marker and history. Committed wallets, commit evidence, initializations with
+orphan recovery, staged keystores and unknown files are never discarded.
 Unsigned approvals are cancelled while preserving request IDs. Re-enable requires
 acknowledging that source copies are disabled or destroyed and reconciling history
 and the on-chain nonce. Cross-machine duplicate use cannot be prevented.

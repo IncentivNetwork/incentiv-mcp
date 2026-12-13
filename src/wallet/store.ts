@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { readdir } from "node:fs/promises";
+import { readdir, rmdir } from "node:fs/promises";
 import { join } from "node:path";
 import { canonicalJson, parseConfig, type Config } from "../config.js";
 import { assertWalletNetwork, NetworkError, verifyWalletSession, type NetworkScope } from "../network.js";
@@ -344,6 +344,7 @@ export class WalletStore {
     const bindingFile = join(root, "wallet.binding.json");
     try {
       await verifyTree(root);
+      if (restoring && await exists(bindingFile)) await this.discardInterruptedRestore(restoring.envelope.walletId, getCredentials, checkpoint);
       const names = await readdir(root);
       if ((restoring || initialPolicy) && names.some(name => name !== "wallet.create.lock")) throw new WalletError("wallet_recovery_required", "Initialization/restore refuses to overwrite existing wallet evidence");
       if (names.some((name) => !["wallet", "wallet.binding.json", "wallet.commit.json", "wallet.create.lock"].includes(name) && !/^wallet\.tmp-[0-9a-f-]{36}$/.test(name))) {
@@ -403,8 +404,11 @@ export class WalletStore {
           // and authenticated history first so a restart never loses that history.
           if (restoring) {
             await privateDirectory(join(staging, "operations")); await syncDirectory(staging);
+            await checkpoint("restore_operations_created");
             await writeNew(join(staging, "disabled"), "Restored wallet: single-active-instance acknowledgement required\n");
+            await checkpoint("restore_stop_written");
             await restoring.initialize(staging, wrappingKey, envelope);
+            await checkpoint("restore_history_written");
           }
           await writeNew(join(staging, "wallet.json"), json);
           await checkpoint("keystore_written");
@@ -422,7 +426,7 @@ export class WalletStore {
       if (committed && await exists(staging)) throw new WalletError("wallet_recovery_required", "Both staged and committed wallets exist");
       const directory = committed ? target : staging;
       if (!await exists(directory) || !await exists(join(directory, "wallet.json"))) {
-        throw new WalletError("keystore_missing", "Wallet binding exists but its keystore is missing; refusing to regenerate it");
+        throw new WalletError("keystore_missing", "Wallet binding exists but its keystore is missing; refusing to regenerate it. An interrupted restore can be retried with wallet restore");
       }
       await verifyTree(directory);
       if (committed && !await exists(join(directory, "operations"))) throw new WalletError("wallet_recovery_required", "Committed wallet is incomplete");
@@ -561,6 +565,58 @@ export class WalletStore {
         return result;
       } finally { key.fill(0); }
     } finally { await lock.release(); }
+  }
+
+  /**
+   * A creation without a staged keystore never had an account to show. Discard such an interrupted restore or
+   * keyless creation under the creation lock so the restore can be retried. Anything committed, commit evidence, an
+   * initialization with orphan recovery, any staged keystore or an unknown file leaves every artifact in place. Only
+   * named files and empty directories are removed, and the binding goes last, so an interruption here leaves a state
+   * the next retry discards again.
+   */
+  private async discardInterruptedRestore(walletId: string, getCredentials: () => Promise<CredentialStore>, checkpoint: (point: string) => Promise<void>) {
+    const { root } = this.deps, bindingFile = join(root, "wallet.binding.json");
+    const parsed = bindingSchema.safeParse(await readJson(bindingFile, true));
+    if (!parsed.success || parsed.data.recovery) return;
+    const binding = parsed.data, stagingName = `wallet.tmp-${binding.walletId}`, staging = join(root, stagingName);
+    if ((await readdir(root)).some(name => !["wallet.binding.json", "wallet.create.lock", stagingName].includes(name))) return;
+    if (binding.storage === "file" && !this.deps.allowFileKey) return;
+    const files = await exists(staging) ? await readdir(staging) : [];
+    // The keystore is staged after the stop and history, so a staged keystore is a complete restore. Its history may
+    // be newer than the backup in hand, so finishing it is the only safe path.
+    if (files.includes("wallet.json")) {
+      if (binding.walletId !== walletId || !await exists(join(staging, "operations", "journal.json"))) return;
+      throw new WalletError("wallet_recovery_required", "An interrupted restore already staged this wallet with its history; call create_agent_wallet to finish it instead of restoring again");
+    }
+    const allowed = ["disabled", "operations", ...binding.storage === "file" ? ["master.key"] : []];
+    if (files.some(name => !allowed.includes(name))) return;
+    const operations = files.includes("operations") ? await readdir(join(staging, "operations")) : [];
+    if (operations.some(name => name !== "journal.json")) return;
+    let credentials: CredentialStore | undefined, anchored = false;
+    if (binding.storage === "credential-store") {
+      credentials = await getCredentials();
+      for (const name of [credentialNames(binding).committed, `commit:${binding.walletId}:${binding.creationToken}`]) {
+        const marker = await credentials.read(name);
+        if (marker) { marker.fill(0); return; }
+      }
+      const anchor = await credentials.read(ANCHOR);
+      try { if (anchor && anchor.toString("utf8") !== canonicalJson(binding)) return; }
+      finally { anchored = !!anchor; anchor?.fill(0); }
+    }
+    await checkpoint("interrupted_restore_found");
+    if (credentials) {
+      const pending = await credentials.read(credentialNames(binding).pending);
+      if (pending) { pending.fill(0); await credentials.remove(credentialNames(binding).pending); }
+    }
+    await checkpoint("interrupted_restore_credential_removed");
+    for (const name of ["disabled", "master.key"]) if (files.includes(name)) await removeOwned(join(staging, name));
+    for (const name of operations) await removeOwned(join(staging, "operations", name));
+    if (files.includes("operations")) { await rmdir(join(staging, "operations")); await syncDirectory(staging); }
+    if (await exists(staging)) { await rmdir(staging); await syncDirectory(root); }
+    await checkpoint("interrupted_restore_staging_removed");
+    if (credentials && anchored) await credentials.remove(ANCHOR);
+    await checkpoint("interrupted_restore_anchor_removed");
+    await removeOwned(bindingFile);
   }
 
   private async wrappingKey(binding: WalletBinding, directory: string, committed: boolean, store?: CredentialStore): Promise<Buffer> {
