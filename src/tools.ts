@@ -48,11 +48,13 @@ import {
   userOpFromJson,
   userOpToJson,
   BROADCAST_TIMEOUT_MS,
+  MAX_BUNDLER_RESPONSE_BYTES,
   withBroadcastDeadline,
   waitForUserOp,
   type Call,
 } from "./userop.js";
-import { buildSwapCalls, planRoute, quoteRoute, DEFAULT_FEE_TIER } from "./swap.js";
+import { buildSwapCalls, planRoute, quoteRoute, DEFAULT_FEE_TIER, SWAP_DEADLINE_SECONDS } from "./swap.js";
+import { readBoundedBody } from "./indexer.js";
 import { buildUnsignedTx, broadcastRawTx, isRawTransactionHex, signedTransactionDetails } from "./eoa.js";
 import {
   assertBridgeChainNames,
@@ -207,8 +209,10 @@ async function buildSwapPlan(ctx: Ctx, args: SwapArgs, routeSymbol: (token: Toke
   const minOut = route.kind === "wrap" || route.kind === "unwrap" ? amountOut
     : (amountOut * (10_000n - slippageBps) + 9_999n) / 10_000n;
   const gasToken = args.gas_token ? await ctx.resolveToken(args.gas_token) : undefined;
-  const calls = buildSwapCalls(ctx, tokenIn, tokenOut, route, amountIn, minOut, account, true);
-  return { account, tokenIn, tokenOut, amountIn, amountOut, minOut, route, slippageBps, gasToken, calls };
+  // Router swaps revert after this deadline, still charging gas; wrapping and unwrapping have none.
+  const deadline = route.kind === "wrap" || route.kind === "unwrap" ? undefined : Math.floor(Date.now() / 1000) + SWAP_DEADLINE_SECONDS;
+  const calls = buildSwapCalls(ctx, tokenIn, tokenOut, route, amountIn, minOut, account, true, deadline === undefined ? undefined : BigInt(deadline));
+  return { account, tokenIn, tokenOut, amountIn, amountOut, minOut, route, slippageBps, gasToken, calls, deadline };
 }
 
 function describeEstimationError(e: unknown): string {
@@ -580,7 +584,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     "get_account_activity",
     {
       title: "Get account activity",
-      description: "Recent user operations (transactions) for the agent account or a given address, incoming and outgoing.",
+      description: "Recent user operations sent by the agent account or a given address (it is the operation sender). Incoming funds do not appear here; use get_transfers for tokens received and get_transactions for plain transactions.",
       inputSchema: {
         address: z.string().describe("Account address (0x...)"),
         limit: z.number().int().min(1).max(100).optional().describe("Max results (default 10)"),
@@ -902,14 +906,15 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const [block, fees] = await Promise.all([ctx.client.getBlock(), getFees(ctx)]);
       let bundlerOk = false;
       try {
+        const probeSignal = AbortSignal.timeout(8000);
         const r = await fetch(cfg.endpoints.bundlerUrl, {
           method: "POST",
           redirect: "error",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_supportedEntryPoints", params: [] }),
-          signal: AbortSignal.timeout(8000),
+          signal: probeSignal,
         });
-        const j = (await r.json()) as { result?: string[] };
+        const j = JSON.parse((await readBoundedBody(r, MAX_BUNDLER_RESPONSE_BYTES, probeSignal)).toString("utf8")) as { result?: string[] };
         bundlerOk = Array.isArray(j.result) && j.result.some((e) => e.toLowerCase() === cfg.identity.entryPoint.address.toLowerCase());
       } catch {
         /* bundler unreachable */
@@ -1151,6 +1156,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     extra: Record<string, unknown>,
     report: WormholeReport,
     deploy?: { owner?: Address; salt?: bigint },
+    nextStep = SIGNING_NOTE,
   ): Promise<ToolResult> => {
     let prepared;
     try {
@@ -1176,7 +1182,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       user_operation: userOpToJson(prepared.op),
       sign_hash: prepared.userOpHash,
       signing_scheme: "EIP-191 personal_sign over sign_hash by the account owner key",
-      next_step: SIGNING_NOTE,
+      next_step: nextStep,
     }));
   };
 
@@ -1261,10 +1267,13 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           receive_estimate: `${formatUnits(s.amountOut, s.tokenOut.decimals)} ${tokenLabel(s.tokenOut, displaySymbol(s.tokenOut, report, "receive_estimate"))}`,
           minimum_received: `${formatUnits(s.minOut, s.tokenOut.decimals)} ${displaySymbol(s.tokenOut, report, "minimum_received")} (slippage ${Number(s.slippageBps) / 100}%)`,
           route: s.route.description,
+          swap_deadline: s.deadline,
+          swap_deadline_utc: s.deadline === undefined ? undefined : new Date(s.deadline * 1000).toISOString(),
           warnings: warnings.length ? warnings : undefined,
         },
         report,
         deployArgs(ctx, args),
+        s.deadline === undefined ? SIGNING_NOTE : `${SIGNING_NOTE} The swap must be included before swap_deadline (${new Date(s.deadline * 1000).toISOString()}, ${SWAP_DEADLINE_SECONDS / 60} minutes after this build): after it the router reverts the swap ("Transaction too old") and the gas is still charged. If it has passed, build the swap again.`,
       );
     }),
   );
@@ -1296,7 +1305,16 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           // The warning and hash are local. Only the bundler's own error text below needs screening.
           return { ...ok(`The bundler did not confirm submission. The operation may already have been submitted. Check ${userOpHash} before retrying.`), isError: true };
         }
-        return err(`Bundler rejected the operation: ${describeEstimationError(e)}`);
+        // A retry of an operation whose earlier send landed or is pending is refused too (AA25 invalid nonce, or a
+        // replacement refusal for the same sender and nonce). The hash and caveat are local, so they stay visible
+        // when screening withholds the bundler's text, and the agent checks before rebuilding with a new nonce.
+        return { ...ok(screening.fields({
+          status: "Bundler rejected the operation",
+          user_op_hash: userOpHash,
+          explorer: ctx.explorerOp(userOpHash),
+          bundler_error: describeEstimationError(e),
+          next_step: "The bundler refused this attempt. If this same signed operation was sent before, that earlier send may already be pending or included, which is why a retry is refused (for example AA25 invalid account nonce, or replacement underpriced). Check user_op_hash with get_user_operation before rebuilding: a rebuilt operation takes a new nonce and would execute as well. Otherwise fix the cause and build the operation again.",
+        }, ["bundler_error"])), isError: true };
       }
       if (returnedHash === undefined) {
         return { ...ok(`Submission was not acknowledged. Check ${userOpHash} before retrying.`), isError: true };

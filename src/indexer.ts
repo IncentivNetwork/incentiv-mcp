@@ -35,6 +35,42 @@ function toBsType(v?: string): string | undefined {
   return m ? `ERC-${m[1]}` : v;
 }
 
+/** Default for explorer JSON: a page of 50 transactions can carry a block's worth of calldata, several MB as hex. */
+const MAX_EXPLORER_BYTES = 8 * 1024 * 1024;
+/** Error bodies are only quoted in part. */
+export const MAX_ERROR_BODY_BYTES = 16 * 1024;
+
+/**
+ * Read a response body of at most `maxBytes`, so a broken or hostile endpoint cannot make the server buffer an
+ * unbounded body until its timeout. Cancels the body when the limit is passed or the signal aborts.
+ */
+export async function readBoundedBody(res: Response, maxBytes: number, signal?: AbortSignal, label = "Response"): Promise<Buffer> {
+  const reader = res.body?.getReader();
+  if (!reader) throw new Error(`${label} has no body`);
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  const cancelBody = () => { void reader.cancel().catch(() => {}); };
+  signal?.addEventListener("abort", cancelBody, { once: true });
+  try {
+    signal?.throwIfAborted();
+    for (;;) {
+      const { done, value } = await reader.read();
+      signal?.throwIfAborted();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > maxBytes) throw new Error(`${label} exceeds the byte limit`);
+      chunks.push(value);
+    }
+  } catch (error) {
+    cancelBody();
+    throw error;
+  } finally {
+    signal?.removeEventListener("abort", cancelBody);
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, bytes);
+}
+
 /**
  * Read client for the Blockscout v2 API, including its account-abstraction
  * service. Balances returned here are display-only; callers re-read them
@@ -64,33 +100,12 @@ export class IndexerClient {
         void res.body?.cancel().catch(() => {});
         throw new Error(`Explorer API ${path} returned HTTP ${res.status}`);
       }
-      throw new Error(`Explorer API ${path} returned HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
+      // Only the start of an error body is shown, so a larger one is dropped rather than buffered.
+      const detail = await readBoundedBody(res, MAX_ERROR_BODY_BYTES, requestSignal).then(b => `: ${b.toString("utf8").slice(0, 300)}`, () => "");
+      throw new Error(`Explorer API ${path} returned HTTP ${res.status}${detail}`);
     }
-    if (maxBytes === undefined) return (await res.json()) as Rec;
-    const reader = res.body?.getReader();
-    if (!reader) throw new Error("Explorer response has no body");
-    const chunks: Uint8Array[] = [];
-    let bytes = 0;
-    const cancelBody = () => { void reader.cancel().catch(() => {}); };
-    requestSignal.addEventListener("abort", cancelBody, { once: true });
-    try {
-      requestSignal.throwIfAborted();
-      for (;;) {
-        const { done, value } = await reader.read();
-        requestSignal.throwIfAborted();
-        if (done) break;
-        bytes += value.byteLength;
-        if (bytes > maxBytes) throw new Error("Explorer response exceeds the byte limit");
-        chunks.push(value);
-      }
-    } catch (error) {
-      cancelBody();
-      throw error;
-    } finally {
-      requestSignal.removeEventListener("abort", cancelBody);
-      reader.releaseLock();
-    }
-    return JSON.parse(Buffer.concat(chunks, bytes).toString("utf8")) as Rec;
+    const body = await readBoundedBody(res, maxBytes ?? MAX_EXPLORER_BYTES, requestSignal, "Explorer response");
+    return JSON.parse(body.toString("utf8")) as Rec;
   }
 
   /** Follow cursor pagination up to `max` items. */

@@ -99,6 +99,9 @@ export async function quoteRoute(ctx: Ctx, route: SwapRoute, amountIn: bigint, b
   return { amountOut, gasEstimate };
 }
 
+/** Seconds after building that the router still accepts a swap. */
+export const SWAP_DEADLINE_SECONDS = 900;
+
 /**
  * Build the calls for a swap. Native input is attached as value. For native
  * output, an atomic batch lets the router hold WCENT and unwrap at the end;
@@ -113,7 +116,7 @@ export function buildSwapCalls(
   amountOutMinimum: bigint,
   account: Address,
   atomic = true,
-  deadline = BigInt(Math.floor(Date.now() / 1000) + 900),
+  deadline = BigInt(Math.floor(Date.now() / 1000) + SWAP_DEADLINE_SECONDS),
 ): Call[] {
   const router = ctx.config.manifest.contracts.swapRouter.address;
 
