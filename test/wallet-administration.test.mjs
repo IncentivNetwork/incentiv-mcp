@@ -3,12 +3,12 @@ import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { MAINNET, configurationId } from "../src/config.ts";
+import { MAINNET, canonicalJson, configurationId, withoutAgentRegistry } from "../src/config.ts";
 import { WalletStore, credentialNames } from "../src/wallet/store.ts";
 import { approveCapabilities, reviewCapabilities } from "../src/wallet/capabilities.ts";
 import { digest, Journal } from "../src/wallet/journal.ts";
 import { backupWallet, restoreWallet } from "../src/wallet/backup.ts";
-import { exists } from "../src/wallet/files.ts";
+import { exists, MAX_WALLET_JSON_BYTES } from "../src/wallet/files.ts";
 import { fixture, args, password, limits } from "../scripts/wallet-pipeline-fixture.mjs";
 
 function proposed() {
@@ -114,6 +114,67 @@ async function creation(t, point, file = false) {
   return { ...f, store, deps, values, interrupted };
 }
 
+test("oversized registry approval leaves pending reviews and the authenticated journal intact", async t => {
+  const previous = withoutAgentRegistry(MAINNET);
+  const f = await fixture(t, { config: previous });
+  const prefix = "https://example.org/";
+  const size = await f.store.session(async ({ envelope }) => Buffer.byteLength(canonicalJson({
+    ...envelope, policy: { ...envelope.policy, restored: false, limits: { ...limits, independentRpcOrigins: [prefix] } },
+  })));
+  // Leave room for restore flags and OS credentials, but not a new registryFreeManifestId.
+  const large = { ...limits, independentRpcOrigins: [prefix + "a".repeat(MAX_WALLET_JSON_BYTES - size - 32)] };
+  await f.service.configure(large, password, true, digest([]));
+  const id = randomUUID();
+  assert.equal((await f.service.send("transfer", { ...args(id), amount: "0.00000000000002" })).status, "approval_required");
+  const store = f.store.withConfig(MAINNET);
+  const review = await reviewCapabilities(store, previous, MAINNET);
+  const journal = join(f.root, "wallet", "operations", "journal.json");
+  const before = await readFile(journal);
+  await assert.rejects(approveCapabilities(store, previous, MAINNET, password, digest(review)), { code: "validation_failed" });
+  assert.equal(before.equals(await readFile(journal)), true);
+  assert.deepEqual(await reviewCapabilities(store, previous, MAINNET), review);
+});
+
+test("the largest accepted file-key policy can be backed up and restored into OS credentials", async t => {
+  const template = await fixture(t), source = await fixture(t, { existing: true });
+  // Size the policy in bytes without depending on the current network metadata length.
+  const prefix = "https://example.org/";
+  const remaining = await template.store.session(async ({ envelope }) => {
+    const policy = { ...envelope.policy, enabled: false, restored: false, limits: { ...limits, independentRpcOrigins: [prefix] } };
+    const keyStorage = { ...envelope.keyStorage, kind: "credential-store" };
+    return MAX_WALLET_JSON_BYTES - Buffer.byteLength(canonicalJson({ ...envelope, policy, keyStorage }));
+  });
+  const sized = extra => ({ ...limits, independentRpcOrigins: [prefix + "a".repeat(remaining + extra)] });
+  const refusal = { code: "validation_failed", message: /64 KiB/ };
+  await assert.rejects(source.store.initialize(sized(1), password), refusal);
+  const wallet = await source.store.initialize(sized(0), password);
+  const out = join(source.parent, "backup.json");
+  await assert.rejects(backupWallet(MAINNET, source.store, out, password, password, sized(1)), refusal);
+  assert.equal(await exists(out), false);
+  await backupWallet(MAINNET, source.store, out, password, password);
+  const destination = await creation(t);
+  const restored = await restoreWallet(MAINNET, destination.store, out, password);
+  assert.equal(restored.account, wallet.account);
+  assert.equal(restored.storage, "credential-store");
+  assert.equal(restored.policy.enabled, false);
+  assert.deepEqual(restored.policy.limits, wallet.policy.limits);
+  assert.equal((await destination.store.createOrLoad()).account, wallet.account);
+});
+
+test("a legacy wallet at the read limit cannot produce a verified but unrestorable backup", async t => {
+  const f = await fixture(t), out = join(f.parent, "backup.json");
+  await f.store.session(async s => {
+    const prefix = "https://example.org/";
+    const policy = { ...s.envelope.policy, enabled: false, limits: { ...limits, independentRpcOrigins: [prefix] } };
+    const size = Buffer.byteLength(canonicalJson({ ...s.envelope, policy }));
+    policy.limits.independentRpcOrigins[0] += "a".repeat(MAX_WALLET_JSON_BYTES - size);
+    await s.savePolicy(policy);
+  });
+  await assert.rejects(backupWallet(MAINNET, f.store, out, password, password), { code: "validation_failed", message: /64 KiB/ });
+  assert.equal(await exists(out), false);
+  assert.equal((await f.store.createOrLoad()).policy.enabled, false);
+});
+
 test("interactive initialization establishes disabled policy, authenticated recovery and permanent commit evidence", async t => {
   const f = await creation(t);
   const wallet = await f.store.initialize(limits, password);
@@ -175,4 +236,56 @@ test("legacy creation orphans cannot be deleted without authenticated proof", as
   await assert.rejects(f.interrupted.createOrLoad());
   await assert.rejects(f.store.reviewOrphan(), { code: "wallet_recovery_required" });
   assert.ok(f.values.size > 0);
+});
+
+test("a restore interrupted at the keystore write resumes with reviewed limits, stop and original history", async t => {
+  const source = await fixture(t), id = randomUUID(), out = join(source.parent, "reviewed.json");
+  await source.service.send("transfer", args(id));
+  source.setReceipt({ success: true, actualGasCost: 200n, transactionHash: `0x${"33".repeat(32)}` });
+  await source.service.operation(id);
+  const reviewed = { ...limits, maxSlippageBps: 20 };
+  await backupWallet(MAINNET, source.store, out, password, password, reviewed);
+  const destination = await creation(t, "keystore_written");
+  await assert.rejects(restoreWallet(MAINNET, destination.interrupted, out, password), { code: "wallet_recovery_required" });
+  const wallet = await destination.store.createOrLoad();
+  assert.equal(wallet.account, (await source.store.createOrLoad()).account);
+  assert.deepEqual(wallet.policy.limits, reviewed);
+  assert.equal(wallet.policy.enabled, false);
+  await destination.store.session(async session => {
+    assert.equal(await session.disabled(), true);
+    const journal = await Journal.open(session);
+    assert.equal(journal.data.records[0].requestId, id);
+    assert.deepEqual(journal.used(), { native: "1200" });
+  });
+});
+
+test("resume refuses to promote an incomplete staged restore with missing history", async t => {
+  const source = await fixture(t), out = join(source.parent, "backup.json");
+  await backupWallet(MAINNET, source.store, out, password, password);
+  const destination = await creation(t, "operations_created", true);
+  await assert.rejects(restoreWallet(MAINNET, destination.interrupted, out, password), { code: "wallet_recovery_required" });
+  const staged = join(destination.root, `wallet.tmp-${(await source.store.createOrLoad()).wallet_id}`);
+  await rm(join(staged, "operations", "journal.json"));
+  await assert.rejects(destination.store.createOrLoad(), { code: "wallet_recovery_required" });
+  assert.equal(await exists(join(staged, "wallet.json")), true);
+  assert.equal(await exists(join(destination.root, "wallet")), false);
+});
+
+test("a configured legacy wallet that fits but is not portable can still approve a new capability manifest", async t => {
+  const f = await fixture(t), prefix = "https://example.org/", file = join(f.root, "wallet", "wallet.json");
+  const size = async () => (await readFile(file)).length;
+  // Older releases had no write-side reservation: size a file-key wallet five bytes under the read limit.
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, enabled: false, restored: false, limits: { ...limits, independentRpcOrigins: [prefix] } }));
+  const pad = MAX_WALLET_JSON_BYTES - 5 - await size();
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, independentRpcOrigins: [prefix + "a".repeat(pad)] } }));
+  assert.equal(await size(), MAX_WALLET_JSON_BYTES - 5);
+  const config = proposed(), store = f.store.withConfig(config);
+  // Every ordinary session is refused until approval, so the policy cannot be reduced first.
+  await assert.rejects(backupWallet(config, store, join(f.parent, "blocked.json"), password, password), { code: "capability_manifest_unapproved" });
+  const approved = await approveCapabilities(store, MAINNET, config, password, digest(await reviewCapabilities(store, MAINNET, config)));
+  assert.equal(approved.approval, "updated_policy_review_required");
+  assert.equal(approved.policy.enabled, false);
+  assert.equal(await size(), MAX_WALLET_JSON_BYTES - 5);
+  // The approved wallet now opens, and backup still asks for a smaller policy rather than writing an unrestorable copy.
+  await assert.rejects(backupWallet(config, store, join(f.parent, "large.json"), password, password), { code: "validation_failed", message: /64 KiB/ });
 });

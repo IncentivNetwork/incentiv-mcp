@@ -207,8 +207,10 @@ export async function readBackupFile(path: string, maxBytes: number): Promise<Bu
   }
 }
 
+export const MAX_WALLET_JSON_BYTES = 65_536;
+
 export async function readJson(path: string, permissionsChecked = false): Promise<unknown> {
-  const bytes = await readPrivate(path, 65_536, permissionsChecked);
+  const bytes = await readPrivate(path, MAX_WALLET_JSON_BYTES, permissionsChecked);
   try { return JSON.parse(bytes.toString("utf8")); } catch {
     throw new WalletError("wallet_recovery_required", "Invalid wallet JSON; original file preserved");
   } finally { bytes.fill(0); }

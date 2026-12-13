@@ -87,7 +87,8 @@ export function sealWallet(cfg: Config, binding: WalletBinding, privateKey: Buff
   const envelope: WalletEnvelope = {
     schemaVersion: 1, walletId: binding.walletId, networkIdentity: structuredClone(cfg.identity),
     ...(keep ?? { approvedCapabilityManifestId: cfg.manifest.manifestId, ...(cfg.manifest.agentRegistry ? { registryFreeManifestId: registryFreeManifestId(cfg) } : {}) }), owner, account: deriveSmartAccount(cfg, owner), salt: "0",
-    policy,
+    // The policy schema can normalize URL strings. Authenticate the exact values readers will parse.
+    policy: policySchema.parse(policy),
     keyStorage: { kind: binding.storage, creationToken: binding.creationToken },
     keyDerivation: { name: "HKDF-SHA256", salt: randomBytes(16).toString("base64"), info: "incentiv-mcp/wallet/v1" },
     cipher: { name: "AES-256-GCM", nonce: randomBytes(12).toString("base64"), ciphertext: "", tag: "" },

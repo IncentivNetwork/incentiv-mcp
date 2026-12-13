@@ -13,7 +13,7 @@ import { BundlerEstimateRejectedError, BundlerUnavailableError, userOpToJson } f
 import { publicWallet, unlockWallet, WalletError } from "./keystore.js";
 import { RpcDisagreementError, WalletLockBusyError } from "./errors.js";
 import { rpcOutage } from "./outage.js";
-import { activationDigest, localWalletStore, recordStop, rememberStop, type WalletSession, type WalletStore } from "./store.js";
+import { activationDigest, assertPortablePolicy, localWalletStore, recordStop, rememberStop, type WalletSession, type WalletStore } from "./store.js";
 import { archivedSchema, Journal, digest, holdsMainNonce, intentSchema, ownsNonce, pendingReservation, signedReplacements, terminal, unsignedReviewLapsed, type ArchivedMainOperation, type Intent, type OperationRecord } from "./journal.js";
 import { addSpend, assessPolicy, authorize, limitsSchema, newAdministration, policyViolations, registryParentAllowed, x402QuoteViolations, x402Violations, type Limits, type PolicyAssessment, type Spend } from "./policy.js";
 import { MIN_SWAP_REMAINING_SECONDS, REORG_MARGIN_BLOCKS, SWAP_DEADLINE_SECONDS, WalletChain, isTransportFailure, type ChainState } from "./chain.js";
@@ -1967,7 +1967,8 @@ export class WalletService {
   private async saveConfiguration(limits: Limits, passphrase: Buffer, acknowledgedRestored: boolean, reviewedDigest: Hex,
     mode: "enable" | "disable" | "clear-stops", reviewedConsentParents: readonly string[], reviewedActivation?: string) {
     const enabled = mode === "enable";
-    limitsSchema.parse(limits);
+    // Keep the validated snapshot across asynchronous review and persistence.
+    limits = limitsSchema.parse(limits);
     return this.store.session(async s => {
       // Authorization and journal reconciliation can both exit before the final activation checks.
       const stop = await reviewedDisableMarker(s);
@@ -1993,6 +1994,9 @@ export class WalletService {
         if (enabled) assertNewDeadlineLive(limits);
         return marker;
       };
+      // Reject an oversized policy before clearing a reviewed stop.
+      const administration = old.configured ? old.administration : await newAdministration(passphrase);
+      assertPortablePolicy({ ...s.envelope, policy: { schemaVersion: 1, configured: true, enabled, limits, administration } });
       await checkActivation();
       await this.chain.state(s.envelope); // Reconcile the live nonce before re-enable.
       // A stop during reconciliation must be recorded even when the deadline also passed.
@@ -2006,7 +2010,7 @@ export class WalletService {
         await s.clearDisabled(reviewedDisable);
         assertNewDeadlineLive(limits);
       }
-      await s.savePolicy({ schemaVersion: 1, configured: true, enabled, limits, administration: old.configured ? old.administration : await newAdministration(passphrase), ...(enabled ? { restored: false } : old.configured && old.restored !== undefined ? { restored: old.restored } : {}) });
+      await s.savePolicy({ schemaVersion: 1, configured: true, enabled, limits, administration, ...(enabled ? { restored: false } : old.configured && old.restored !== undefined ? { restored: old.restored } : {}) });
       if (mode === "clear-stops") {
         if (!reviewedDisable) throw new WalletError("approval_required", "Wallet stop changed. Review it again");
         // The disabled policy is durable before either file is claimed.

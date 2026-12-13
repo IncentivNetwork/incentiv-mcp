@@ -59,7 +59,7 @@ An identity mismatch still blocks wallet access; do not bypass that check.
 5. Enter your limits in ordinary amounts: `10` means ten tokens. Choose per-transfer/swap input, total daily budget **including gas**, maximum holdings, and maximum gas payment for each asset. Zero blocks that use; setup never chooses a spending allowance for you.
 6. Choose whether to enable swaps and explicitly approve the displayed RPC sources. Review the gas ceiling and optional advanced settings. Default slippage and quote-deviation limits are 0.5%.
 7. Choose and save an **administration password**, then a different **backup recovery password**. Each must be at least 12 bytes. The prompts show no characters while you type. Keep both passwords outside chat; there is no administration-password reset.
-8. Choose a new backup filename in an existing directory. Setup encrypts, reloads and verifies the backup. Keep a copy away from this computer and store the passwords separately.
+8. Choose a new backup filename in an existing directory. Setup encrypts, reloads and verifies the backup. It contains the permissions you just reviewed, even if you skip activation. Restoring it starts with signing disabled. Keep a copy away from this computer and store the passwords separately.
 9. Review the permissions and confirm this is the only active wallet copy. Type `ENABLE` to allow requests within the policy. New wallets stay disabled if backup or activation is interrupted. Setup itself never sends funds.
 10. Review the app connection and allow setup to save it. Conflicting entries require confirmation; other servers and settings are preserved. A protected configuration backup is created before changes to an existing file.
 

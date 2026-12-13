@@ -6,7 +6,7 @@ import { assertWalletNetwork, NetworkError, verifyWalletSession, type NetworkSco
 import { walletProfile } from "../wallet-profile.js";
 import { assertImplementationUpgrade } from "../account-upgrade.js";
 import { nativeCredentials, type CredentialStore } from "./credentials.js";
-import { exists, isExists, isMissing, prepareRoot, privateDirectory, readJson, readPrivate, renameWalletPath, replacePublic, syncDirectory, verifyPaths, verifyTree, writeNew } from "./files.js";
+import { MAX_WALLET_JSON_BYTES, exists, isExists, isMissing, prepareRoot, privateDirectory, readJson, readPrivate, renameWalletPath, replacePublic, syncDirectory, verifyPaths, verifyTree, writeNew } from "./files.js";
 import { creationLock } from "./lock.js";
 import { authenticateWallet, bindingSchema, generateOwnerKey, manifestApproval, parseEnvelope, publicWallet, sealWallet, unlockWallet, WalletError, type WalletBinding, type WalletEnvelope } from "./keystore.js";
 import { replacePrivate, removeOwned } from "./files.js";
@@ -36,7 +36,7 @@ export interface WalletSession {
   wrappingKey: Buffer;
   assertOwned: () => Promise<void>;
   disabled: () => Promise<boolean>;
-  savePolicy: (policy: Policy) => Promise<void>;
+  savePolicy: (policy: Policy, transition?: { journal: Journal; checkpoint: string }) => Promise<void>;
   disableDigest: () => Promise<string | undefined>;
   clearDisabled: (reviewed: string) => Promise<void>;
   checkpoint?: (point: string) => Promise<void>;
@@ -64,6 +64,34 @@ export function localWalletStore(config: Config, profile = "default"): WalletSto
   return new WalletStore(config, {
     root: location.root, credentials: () => nativeCredentials(location.credentialService),
     verify: verifyWalletSession, allowFileKey: process.env.INCENTIV_ALLOW_FILE_KEY === "1",
+  });
+}
+
+/** Check the serialized envelope before committing any creation evidence or replacing a usable wallet. */
+function walletJson(envelope: WalletEnvelope): string {
+  const json = canonicalJson(envelope);
+  if (Buffer.byteLength(json) > MAX_WALLET_JSON_BYTES) {
+    throw new WalletError("validation_failed", "The wallet exceeds 64 KiB. Reduce the policy size and retry.");
+  }
+  return json;
+}
+
+/** Exercise the same parse and authentication path as a reload before publishing the bytes. */
+function verifiedWalletJson(config: Config, envelope: WalletEnvelope, wrappingKey: Buffer) {
+  const json = walletJson(envelope);
+  authenticateWallet(config, parseEnvelope(JSON.parse(json)), wrappingKey);
+  return json;
+}
+
+/** A portable policy must still fit after restore into either storage mode and subsequent disable.
+ * Both boolean flags are longest when false. The UUID and resealed cipher fields have fixed lengths.
+ * Keep the actual write check separate so legacy wallets can still be disabled or restored. */
+export function assertPortablePolicy(envelope: WalletEnvelope) {
+  const { policy } = envelope;
+  walletJson({
+    ...envelope,
+    keyStorage: { ...envelope.keyStorage, kind: "credential-store" },
+    policy: policy.configured ? { ...policy, enabled: false, restored: false } : policy,
   });
 }
 
@@ -343,19 +371,23 @@ export class WalletStore {
         await checkpoint("network_verified");
         binding = { schemaVersion: 1, walletId: restoring?.envelope.walletId ?? randomUUID(), creationToken: lock.token, storage: this.deps.allowFileKey ? "file" : "credential-store" };
         if (initialPolicy) binding.recovery = { protocol: 1, administration: initialPolicy.administration };
-        await writeNew(bindingFile, canonicalJson(binding));
-        await checkpoint("binding_written");
-        if (binding.storage === "credential-store") {
-          const bytes = Buffer.from(canonicalJson(binding));
-          try { await (await getCredentials()).create(ANCHOR, bytes); } finally { bytes.fill(0); }
-          await checkpoint("credential_anchor_written");
-        }
         const wrappingKey = randomBytes(32);
-        let ownerKey: Buffer | undefined;
         try {
-          ownerKey = restoring ? unlockWallet(this.config, restoring.envelope, restoring.wrappingKey) : generateOwnerKey();
+          const ownerKey = restoring ? unlockWallet(this.config, restoring.envelope, restoring.wrappingKey) : generateOwnerKey();
           const policy: Policy | undefined = restoring?.envelope.policy.configured ? { ...restoring.envelope.policy, enabled: false, restored: true } : initialPolicy;
-          const envelope = sealWallet(this.config, binding, ownerKey, wrappingKey, policy, restoring ? manifestApproval(restoring.envelope) : undefined);
+          let envelope: WalletEnvelope;
+          try {
+            envelope = sealWallet(this.config, binding, ownerKey, wrappingKey, policy, restoring ? manifestApproval(restoring.envelope) : undefined);
+          } finally { ownerKey.fill(0); }
+          if (initialPolicy) assertPortablePolicy(envelope);
+          const json = verifiedWalletJson(this.config, envelope, wrappingKey);
+          await writeNew(bindingFile, canonicalJson(binding));
+          await checkpoint("binding_written");
+          if (binding.storage === "credential-store") {
+            const bytes = Buffer.from(canonicalJson(binding));
+            try { await (await getCredentials()).create(ANCHOR, bytes); } finally { bytes.fill(0); }
+            await checkpoint("credential_anchor_written");
+          }
           const staging = join(root, `wallet.tmp-${binding.walletId}`);
           if (binding.storage === "credential-store") {
             await (await getCredentials()).create(credentialNames(binding).pending, wrappingKey);
@@ -367,15 +399,18 @@ export class WalletStore {
             await writeNew(join(staging, "master.key"), wrappingKey);
             await checkpoint("file_key_written");
           }
-          await writeNew(join(staging, "wallet.json"), canonicalJson(envelope));
-          await checkpoint("keystore_written");
-          await privateDirectory(join(staging, "operations")); await syncDirectory(staging);
+          // A staged keystore can be resumed without the backup. Persist its stop
+          // and authenticated history first so a restart never loses that history.
           if (restoring) {
+            await privateDirectory(join(staging, "operations")); await syncDirectory(staging);
             await writeNew(join(staging, "disabled"), "Restored wallet: single-active-instance acknowledgement required\n");
             await restoring.initialize(staging, wrappingKey, envelope);
           }
+          await writeNew(join(staging, "wallet.json"), json);
+          await checkpoint("keystore_written");
+          if (!restoring) { await privateDirectory(join(staging, "operations")); await syncDirectory(staging); }
           await checkpoint("operations_created");
-        } finally { wrappingKey.fill(0); ownerKey?.fill(0); }
+        } finally { wrappingKey.fill(0); }
       }
       if (binding.storage === "file" && !this.deps.allowFileKey) throw new WalletError("file_key_not_allowed", "File-key storage requires INCENTIV_ALLOW_FILE_KEY=1 on every load");
       if (!binding.recovery && await exists(join(root, "wallet.commit.json"))) throw new WalletError("wallet_recovery_required", "Unexpected creation commit evidence");
@@ -440,6 +475,10 @@ export class WalletStore {
           }
         }
         if (!committed) {
+          // Older releases could leave a restored keystore without its journal.
+          if (!restoring && envelope.policy.configured && !binding.recovery) {
+            await Journal.open({ directory, envelope, wrappingKey: key } as WalletSession);
+          }
           await privateDirectory(join(directory, "operations")); await syncDirectory(directory);
           const assertUncommitted = async () => {
             await lock.assertOwned();
@@ -480,17 +519,36 @@ export class WalletStore {
           const session: WalletSession = {
             directory: target, envelope, wrappingKey: key, assertOwned: lock.assertOwned, checkpoint,
             disabled: async () => await exists(stops[0]) || await exists(stops[1]) || await exists(claimedStop(target)),
-            savePolicy: async (policy) => {
+            savePolicy: async (policy, transition) => {
               await lock.assertOwned();
+              // Older activations could fill all 64 KiB. Changing true to false needs
+              // one more byte. Only the redundant false flag may be omitted, never
+              // the acknowledgement requirement on a restored wallet.
+              if (session.envelope.policy.enabled && policy.configured && !policy.enabled &&
+                  policy.restored === false && Buffer.byteLength(canonicalJson(session.envelope)) === MAX_WALLET_JSON_BYTES) {
+                const { restored: _restored, ...disabled } = policy;
+                policy = disabled;
+              }
               const owner = unlockWallet(authenticationConfig, session.envelope, key);
+              let updated: WalletEnvelope;
               try {
-                const updated = sealWallet(this.config, binding, owner, key, policy, previous ? undefined : manifestApproval(session.envelope));
-                if (updated.account !== session.envelope.account || updated.owner !== session.envelope.owner || updated.walletId !== session.envelope.walletId) throw new WalletError("wallet_recovery_required", "Wallet update would change its owner or account");
-                await replacePrivate(join(target, "wallet.json"), canonicalJson(updated), { beforeRetry: lock.assertOwned });
-                authenticateWallet(this.config, parseEnvelope(await readJson(join(target, "wallet.json"))), key);
-                session.envelope = updated;
-                authenticationConfig = this.config;
+                updated = sealWallet(this.config, binding, owner, key, policy, previous ? undefined : manifestApproval(session.envelope));
               } finally { owner.fill(0); }
+              if (updated.account !== session.envelope.account || updated.owner !== session.envelope.owner || updated.walletId !== session.envelope.walletId) throw new WalletError("wallet_recovery_required", "Wallet update would change its owner or account");
+              const json = verifiedWalletJson(this.config, updated, key);
+              if (transition) {
+                // The exact target was checked above, before committing lineage or cancelling any pending reviews.
+                // A configured legacy wallet must still be able to approve a release before its limits can be edited,
+                // so only a newly chosen policy must also be portable. configure and backup enforce portability later.
+                if (!session.envelope.policy.configured) assertPortablePolicy(updated);
+                await transition.journal.save();
+                await checkpoint(transition.checkpoint);
+                await lock.assertOwned();
+              }
+              await replacePrivate(join(target, "wallet.json"), json, { beforeRetry: lock.assertOwned });
+              authenticateWallet(this.config, parseEnvelope(await readJson(join(target, "wallet.json"))), key);
+              session.envelope = updated;
+              authenticationConfig = this.config;
             },
             disableDigest: () => readStopEvidence(session, () => observeStops(session)),
             clearDisabled: async reviewed => {

@@ -272,7 +272,12 @@ asking for a JSON file path. **The file replaces all limits and permissions.**
   and set your own limits. Its empty recipient allowlist permits no autonomous transfers.
 
 The command displays the proposed limits for confirmation and requires the
-administration passphrase (or establishes one on first setup).
+administration passphrase (or establishes one on first setup). Type `SINGLE ACTIVE INSTANCE`
+only after disabling any other copies. Any other reply cancels activation.
+The wallet file, including policy and account metadata, must fit within 64 KiB.
+Setup, policy changes and backups reserve space for the restored wallet’s disabled
+state and OS credential storage, even when the source uses a file key. If the policy
+is too large, shorten the allowlists and try again.
 All amounts are integer raw token units: `1000000` is one unit of a 6-decimal token.
 Token keys are `native` or pinned contract addresses. ERC-20 transfers need selector
 `0xa9059cbb` under the token's `targets` entry; swaps additionally need the exact
@@ -444,6 +449,9 @@ file. Restore reads the backup as any regular file of at most 24 MiB, whatever
 its owner or permissions, since a copy from another computer rarely keeps them;
 its encryption protects it. Restore refuses any existing wallet evidence, rechecks the network, uses
 new local wrapping custody and the atomic creation protocol, and starts disabled.
+Restore writes the stop marker and authenticated history before the staged keystore.
+If an interrupted restore left a keystore without valid history, the wallet keeps
+the staged files for recovery. Use the original backup in an empty profile.
 Unsigned approvals are cancelled while preserving request IDs. Re-enable requires
 acknowledging that source copies are disabled or destroyed and reconciling history
 and the on-chain nonce. Cross-machine duplicate use cannot be prevented.
