@@ -124,7 +124,7 @@ export const X402_MIN_USDC_GAS = 26_000n;
  * Offers x402 payments when the policy covers Incentiv USDC. Payments still count against the USDC limits;
  * this adds the per-payment cap and which sellers may be paid.
  */
-export async function promptX402(config: Config, limits: Pick<Limits, "tokens">, ask: Ask, tell: Tell): Promise<Limits["x402"]> {
+export async function promptX402(config: Config, limits: Pick<Limits, "tokens" | "maxBatchCalls">, ask: Ask, tell: Tell): Promise<Limits["x402"]> {
   const usdc = config.manifest.canonicalTokens.USDC?.address;
   if (config.identity.chainId !== 24101 || !usdc) { tell("x402 payments are available only on Incentiv Mainnet, so they stay off."); return undefined; }
   if (!Object.keys(limits.tokens).some(token => token.toLowerCase() === usdc.toLowerCase())) { tell("x402 payments need a USDC limit, so they stay off; add USDC to the token limits to allow them."); return undefined; }
@@ -134,10 +134,25 @@ export async function promptX402(config: Config, limits: Pick<Limits, "tokens">,
   if (cap === 0n) { tell("USDC input per operation is 0, which refuses every x402 payment; raise it to allow x402."); return undefined; }
   // The paymaster charges at least X402_MIN_USDC_GAS, and with USDC gas the daily USDC limit also counts it.
   const usdcLimits = Object.entries(limits.tokens).find(([token]) => token.toLowerCase() === usdc.toLowerCase())![1];
-  const usdcGas = BigInt(usdcLimits.gasPayment) >= X402_MIN_USDC_GAS && BigInt(usdcLimits.daily) > X402_MIN_USDC_GAS;
-  const nativeGas = BigInt(limits.tokens.native?.gasPayment ?? "0") > 0n && BigInt(usdcLimits.daily) > 0n;
-  if (!usdcGas && !nativeGas) { tell(`Every x402 payment would be refused: paying gas in USDC needs a USDC gas allowance of at least ${formatUnits(X402_MIN_USDC_GAS, 6)} and a daily USDC limit above it, and no native gas allowance is set. Raise them to allow x402.`); return undefined; }
-  if (!usdcGas) tell(`The USDC gas allowance or daily limit is below the paymaster's minimum of ${formatUnits(X402_MIN_USDC_GAS, 6)} USDC, so payments must pay gas in native ${config.identity.nativeSymbol} (gas_token native).`);
+  // A USDC-paid operation transfers both the gas charge and the price. Native gas needs
+  // only the seller transfer, but its charge still counts toward the native daily budget.
+  const minimum = formatUnits(X402_MIN_USDC_GAS, 6);
+  const native = limits.tokens.native;
+  const nativeGas = native && BigInt(native.gasPayment) > 0n && BigInt(native.daily) > 0n && BigInt(native.exposure) > 0n;
+  const usdcGas = limits.maxBatchCalls >= 2 && BigInt(usdcLimits.gasPayment) >= X402_MIN_USDC_GAS
+    && BigInt(usdcLimits.daily) > X402_MIN_USDC_GAS && BigInt(usdcLimits.exposure) > X402_MIN_USDC_GAS;
+  if (BigInt(usdcLimits.exposure) === 0n) {
+    tell("Every x402 payment would be refused because the wallet cannot hold any USDC. Raise the USDC holdings limit to allow payments.");
+    return undefined;
+  }
+  if (!usdcGas) {
+    tell(`Paying gas in USDC needs two batch calls, at least ${minimum} USDC for gas and daily and holdings limits above ${minimum} USDC to cover the price too.`);
+    if (!nativeGas) {
+      tell("Every x402 payment would be refused. Raise the USDC limits or allow native gas with positive gas, daily and holdings limits.");
+      return undefined;
+    }
+    tell(`Payments must pay gas in native ${config.identity.nativeSymbol} (gas_token native).`);
+  }
   if (!await yesNo(ask, tell, "Allow paying for x402 resources?")) return undefined;
   const fallback = formatUnits(cap < 100_000n ? cap : 100_000n, 6);
   const maxPerPayment = await answer(ask, tell, `USDC — maximum price per x402 payment, at most the USDC input limit of ${formatUnits(cap, 6)} [${fallback}]: `, value => {
@@ -230,7 +245,7 @@ export async function promptPolicy(config: Config, resolveToken: (ref: string) =
   const { agentRegistry, targets: registryTargets } = registryApproved ? await promptAgentRegistry(config, ask, tell, agent) : {};
   const gasWarning = agentRegistry && linkGasWarning(technical, false);
   if (gasWarning) tell(gasWarning);
-  const x402 = await promptX402(config, { tokens: amounts }, ask, tell);
+  const x402 = await promptX402(config, { tokens: amounts, maxBatchCalls: technical.maxBatchCalls }, ask, tell);
   const targets = { ...setupTargets(config, tokens, swaps), ...registryTargets };
   const limits = limitsSchema.parse({ ...(agentRegistry ? { agentRegistry } : {}), ...(x402 ? { x402 } : {}), tokens: amounts, recipients: { mode: "allowlist", addresses: recipients }, targets, swaps, ...technical, independentRpcOrigins: [], ...(swaps ? { trustedRpcOrigins: origins } : {}), maxGasCostWei });
   return { limits, tokens };

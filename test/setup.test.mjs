@@ -646,11 +646,20 @@ test("setup says why x402 stays off instead of skipping it silently", async () =
 test("setup keeps x402 off when its limits would refuse every payment, and warns when only native gas can pay", async () => {
   const told = [], tell = text => told.push(text), refuse = async () => { throw new Error("must not ask"); };
   const usdc = MAINNET.manifest.canonicalTokens.USDC.address;
-  const limits = (u, native) => ({ tokens: { [usdc]: { perTransaction: "50000", daily: "1000000", exposure: "1000000", gasPayment: String(X402_MIN_USDC_GAS), ...u }, ...(native ? { native: { perTransaction: "0", daily: "0", exposure: "0", gasPayment: native } } : {}) } });
+  const limits = (u, native) => ({ maxBatchCalls: 2, tokens: { [usdc]: { perTransaction: "50000", daily: "1000000", exposure: "1000000", gasPayment: String(X402_MIN_USDC_GAS), ...u }, ...(native ? { native: { perTransaction: "0", daily: native, exposure: native, gasPayment: native } } : {}) } });
   for (const u of [{ gasPayment: "20000" }, { perTransaction: "10000", daily: "20000" }]) {
     assert.equal(await promptX402(MAINNET, limits(u, "0"), refuse, tell), undefined, JSON.stringify(u));
     assert.match(told.pop(), /Every x402 payment would be refused/);
   }
+  for (const field of ["daily", "exposure"]) {
+    const blocked = limits({ gasPayment: "0" }, "1000000000000000000");
+    blocked.tokens.native[field] = "0";
+    assert.equal(await promptX402(MAINNET, blocked, refuse, tell), undefined);
+    assert.match(told.pop(), /Every x402 payment would be refused/);
+  }
+  await promptX402(MAINNET, { ...limits({}, "0"), maxBatchCalls: 1 }, refuse, tell);
+  await promptX402(MAINNET, limits({ exposure: String(X402_MIN_USDC_GAS) }, "0"), refuse, tell);
+  await promptX402(MAINNET, limits({ exposure: "0" }, "100"), refuse, tell);
   // With a native gas allowance, x402 is still offered, with a warning that USDC can't pay its gas.
   const answers = ["n"], ask = async () => answers.shift();
   assert.equal(await promptX402(MAINNET, limits({ gasPayment: "20000" }, "1000000000000000000"), ask, tell), undefined);
@@ -661,7 +670,7 @@ test("setup asks again when a list is longer than the policy allows, instead of 
   const many = n => Array.from({ length: n }, (_, i) => `0x${(i + 1).toString(16).padStart(40, "0")}`);
   const sites = n => Array.from({ length: n }, (_, i) => `https://s${i}.example.com`);
   const usdc = MAINNET.manifest.canonicalTokens.USDC.address;
-  const limits = { tokens: { [usdc]: { perTransaction: "1000000", daily: "10000000", exposure: "10000000", gasPayment: "1000000" } } };
+  const limits = { maxBatchCalls: 2, tokens: { [usdc]: { perTransaction: "1000000", daily: "10000000", exposure: "10000000", gasPayment: "1000000" } } };
   const told = [], tell = text => told.push(text);
   const replies = ["y", "", sites(MAX_POLICY_LIST + 1).join(","), sites(2).join(","), many(MAX_POLICY_LIST + 1).join(","), many(MAX_POLICY_LIST).join(",")];
   const x402 = await promptX402(MAINNET, limits, async () => { assert.ok(replies.length); return replies.shift(); }, tell);
@@ -695,7 +704,7 @@ test("setup refuses the agent's own account as its Portal parent", async () => {
 test("setup asks again for an origin longer than the policy allows, instead of failing after every answer", async () => {
   const told = [], tell = text => told.push(text);
   const usdc = MAINNET.manifest.canonicalTokens.USDC.address;
-  const limits = { tokens: { [usdc]: { perTransaction: "50000", daily: "1000000", exposure: "1000000", gasPayment: String(X402_MIN_USDC_GAS) } } };
+  const limits = { maxBatchCalls: 2, tokens: { [usdc]: { perTransaction: "50000", daily: "1000000", exposure: "1000000", gasPayment: String(X402_MIN_USDC_GAS) } } };
   const long = `https://${`${"a".repeat(60)}.`.repeat(5)}com`;
   const answers = ["y", "0.05", long, "https://api.example.com", ""], ask = async () => answers.shift();
   const x402 = await promptX402(MAINNET, limits, ask, tell);
