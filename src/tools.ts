@@ -1,3 +1,4 @@
+import { ExplorerNotFound } from "./indexer.js";
 import { operationLogRange } from "./userop-receipt.js";
 import { z } from "zod";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -331,7 +332,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const address = ctx.resolveAccount(args.address);
       const [balance, code] = await Promise.all([
         ctx.client.getBalance({ address }),
-        ctx.client.getCode({ address }).catch(() => undefined),
+        ctx.client.getCode({ address }),
       ]);
       const hasCode = !!code && code !== "0x";
       return ok({
@@ -1058,10 +1059,14 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const q = args.query.trim();
       const want = (k: string) => !args.type || args.type === k;
 
+      if (args.type && !/^0x[0-9a-fA-F]{64}$/.test(q) && !(args.type === "block" && /^\d+$/.test(q))) {
+        return err("A restricted search requires a 32-byte hash or, for a block, a block number.");
+      }
+
       // Classify an address by its code and the token registry.
       if (isAddress(q)) {
         const [code, token] = await Promise.all([
-          ctx.client.getCode({ address: getAddress(q) }).catch(() => undefined),
+          ctx.client.getCode({ address: getAddress(q) }),
           ctx.resolveToken(q).catch(() => undefined),
         ]);
         return ok({
@@ -1072,28 +1077,49 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         });
       }
 
+      // A failed lookup does not rule out a match. Still try the remaining kinds, since
+      // the account abstraction service and the main explorer can fail independently.
+      let incomplete = false;
+      async function lookup<T extends { hash: unknown }>(read: () => Promise<T>): Promise<T | undefined> {
+        try {
+          const result = await read();
+          if (/^\d+$/.test(q) && (!("number" in result) || String(result.number) !== q.replace(/^0+(?=\d)/, ""))) {
+            incomplete = true;
+            return;
+          }
+          if (typeof result.hash === "string" && /^0x[0-9a-f]{64}$/i.test(result.hash)
+            && (!q.startsWith("0x") || result.hash.toLowerCase() === q.toLowerCase())) return result;
+          incomplete = true;
+        } catch (error) {
+          if (!(error instanceof ExplorerNotFound)) incomplete = true;
+        }
+      }
+      const noMatch = () => incomplete
+        ? err("Explorer search was incomplete. Retry before assuming there is no match.")
+        : ok({ kind: "none", note: "No match in the requested explorer categories." });
+
       // A 32-byte hash may be a user operation, transaction, or block hash.
       if (/^0x[0-9a-fA-F]{64}$/.test(q)) {
         if (want("userOperation")) {
-          const op = await ctx.indexer.getUserOperation(q).catch(() => undefined);
+          const op = await lookup(() => ctx.indexer.getUserOperation(q));
           if (op?.hash) return ok({ kind: "userOperation", user_operation: screenOp(op), explorer: ctx.explorerOp(q) });
         }
         if (want("transaction")) {
-          const tx = await ctx.indexer.getTransaction(q).catch(() => undefined);
+          const tx = await lookup(() => ctx.indexer.getTransaction(q));
           if (tx?.hash) return ok({ kind: "transaction", transaction: screenTx(tx), explorer: ctx.explorerTx(q) });
         }
         if (want("block")) {
-          const block = await ctx.indexer.getBlock(q).catch(() => undefined);
+          const block = await lookup(() => ctx.indexer.getBlock(q));
           if (block?.hash) return ok({ kind: "block", block });
         }
-        return ok({ kind: "none", note: "No user operation, transaction, or block on Incentiv matches this hash." });
+        return noMatch();
       }
 
       // All digits: a block number.
       if (/^\d+$/.test(q) && want("block")) {
-        const block = await ctx.indexer.getBlock(q).catch(() => undefined);
+        const block = await lookup(() => ctx.indexer.getBlock(q));
         if (block?.hash) return ok({ kind: "block", block });
-        return ok({ kind: "none", note: `No block ${q} on Incentiv.` });
+        return noMatch();
       }
 
       // Otherwise a token symbol.
