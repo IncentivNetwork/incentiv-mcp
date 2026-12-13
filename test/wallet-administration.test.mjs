@@ -337,9 +337,10 @@ test("a restore whose history write fails leaves a retryable staging, never a wa
 });
 
 test("interrupted cleanup of an interrupted restore stays retryable", async t => {
-  for (const point of ["interrupted_restore_found", "interrupted_restore_credential_removed", "interrupted_restore_staging_removed", "interrupted_restore_anchor_removed"]) await t.test(point, async t => {
+  // A file binding without staging is kept, so file mode must remove the empty staging directory after the binding.
+  for (const file of [false, true]) for (const point of ["interrupted_restore_found", "interrupted_restore_credential_removed", "interrupted_restore_staging_emptied", "interrupted_restore_anchor_removed", "interrupted_restore_binding_removed"]) await t.test(`${file ? "file" : "os"}:${point}`, async t => {
     const { source, id, out } = await sentBackup(t);
-    const destination = await creation(t, "restore_history_written");
+    const destination = await creation(t, "restore_history_written", file);
     await assert.rejects(restoreWallet(MAINNET, destination.interrupted, out, password));
     const crashing = new WalletStore(MAINNET, { ...destination.deps, checkpoint: async name => { if (name === point) throw new Error("interrupted cleanup"); } });
     await assert.rejects(restoreWallet(MAINNET, crashing, out, password), { code: "wallet_recovery_required" });
@@ -387,14 +388,15 @@ test("a restore never discards committed wallets, recoverable initializations, o
   const other = await creation(t, "keystore_written");
   await assert.rejects(other.interrupted.createOrLoad());
   await refused(other);
-  // Unknown staged files, a disagreeing OS anchor or OS commit evidence.
-  for (const tamper of ["unknown", "anchor", "committed"]) {
+  // Unknown staged files, a disagreeing OS anchor, OS commit evidence or a non-empty staging without its binding.
+  for (const tamper of ["unknown", "anchor", "committed", "unbound"]) {
     const destination = await creation(t, "restore_history_written");
     await assert.rejects(restoreWallet(MAINNET, destination.interrupted, out, password));
     const binding = JSON.parse(await readFile(join(destination.root, "wallet.binding.json"), "utf8"));
     if (tamper === "unknown") await writeNew(join(destination.root, `wallet.tmp-${walletId}`, "notes.txt"), "keep");
     if (tamper === "anchor") destination.values.set("wallet-binding-v1", Buffer.from(canonicalJson({ ...binding, creationToken: randomUUID() })));
     if (tamper === "committed") destination.values.set(credentialNames(binding).committed, Buffer.alloc(32, 1));
+    if (tamper === "unbound") { await rm(join(destination.root, "wallet.binding.json")); destination.values.clear(); }
     await refused(destination);
   }
 });

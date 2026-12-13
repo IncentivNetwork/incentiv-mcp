@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { readdir, rmdir } from "node:fs/promises";
+import { lstat, readdir, rmdir } from "node:fs/promises";
 import { join } from "node:path";
 import { canonicalJson, parseConfig, type Config } from "../config.js";
 import { assertWalletNetwork, NetworkError, verifyWalletSession, type NetworkScope } from "../network.js";
@@ -344,7 +344,7 @@ export class WalletStore {
     const bindingFile = join(root, "wallet.binding.json");
     try {
       await verifyTree(root);
-      if (restoring && await exists(bindingFile)) await this.discardInterruptedRestore(restoring.envelope.walletId, getCredentials, checkpoint);
+      if (restoring) await this.discardInterruptedRestore(restoring.envelope.walletId, getCredentials, checkpoint);
       const names = await readdir(root);
       if ((restoring || initialPolicy) && names.some(name => name !== "wallet.create.lock")) throw new WalletError("wallet_recovery_required", "Initialization/restore refuses to overwrite existing wallet evidence");
       if (names.some((name) => !["wallet", "wallet.binding.json", "wallet.commit.json", "wallet.create.lock"].includes(name) && !/^wallet\.tmp-[0-9a-f-]{36}$/.test(name))) {
@@ -571,11 +571,19 @@ export class WalletStore {
    * A creation without a staged keystore never had an account to show. Discard such an interrupted restore or
    * keyless creation under the creation lock so the restore can be retried. Anything committed, commit evidence, an
    * initialization with orphan recovery, any staged keystore or an unknown file leaves every artifact in place. Only
-   * named files and empty directories are removed, and the binding goes last, so an interruption here leaves a state
-   * the next retry discards again.
+   * named files and empty directories are removed, and the emptied staging directory goes after the binding, so an
+   * interruption here leaves a state the next retry discards again.
    */
   private async discardInterruptedRestore(walletId: string, getCredentials: () => Promise<CredentialStore>, checkpoint: (point: string) => Promise<void>) {
     const { root } = this.deps, bindingFile = join(root, "wallet.binding.json");
+    if (!await exists(bindingFile)) {
+      // The binding is written before the staging directory, so an empty staging directory without a binding is the
+      // last step of an interrupted discard. It holds nothing.
+      const names = (await readdir(root)).filter(name => name !== "wallet.create.lock");
+      const staging = names.length === 1 && /^wallet\.tmp-[0-9a-f-]{36}$/.test(names[0]!) ? join(root, names[0]!) : undefined;
+      if (staging && (await lstat(staging)).isDirectory() && !(await readdir(staging)).length) { await rmdir(staging); await syncDirectory(root); }
+      return;
+    }
     const parsed = bindingSchema.safeParse(await readJson(bindingFile, true));
     if (!parsed.success || parsed.data.recovery) return;
     const binding = parsed.data, stagingName = `wallet.tmp-${binding.walletId}`, staging = join(root, stagingName);
@@ -620,11 +628,13 @@ export class WalletStore {
     for (const name of ["disabled", "master.key"]) if (files.includes(name)) await removeOwned(join(staging, name));
     for (const name of operations) await removeOwned(join(staging, "operations", name));
     if (files.includes("operations")) { await rmdir(join(staging, "operations")); await syncDirectory(staging); }
-    if (await exists(staging)) { await rmdir(staging); await syncDirectory(root); }
-    await checkpoint("interrupted_restore_staging_removed");
+    await checkpoint("interrupted_restore_staging_emptied");
     if (credentials && anchored) await credentials.remove(ANCHOR);
     await checkpoint("interrupted_restore_anchor_removed");
-    await removeOwned(bindingFile);
+    // A file binding without its staging is kept, so the empty staging directory outlives the binding.
+    await removeOwned(bindingFile); await syncDirectory(root);
+    await checkpoint("interrupted_restore_binding_removed");
+    if (await exists(staging)) { await rmdir(staging); await syncDirectory(root); }
   }
 
   private async wrappingKey(binding: WalletBinding, directory: string, committed: boolean, store?: CredentialStore): Promise<Buffer> {
