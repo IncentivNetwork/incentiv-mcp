@@ -165,9 +165,9 @@ export async function verifyNetwork(cfg: Config, request?: RpcRequest, scope: Ne
         }
         const { accountFactory, accountBeacon, accountImplementation } = cfg.identity;
         const beacon = await call(accountFactory.address, encodeFunctionData({ abi: factoryAbi, functionName: "accountBeacon" }));
-        const implementation = await call(accountBeacon.address, encodeFunctionData({ abi: beaconAbi, functionName: "implementation" }));
         const encodedAddress = (address: Address) => encodeAbiParameters([{ type: "address" }], [address]);
         if (beacon !== encodedAddress(accountBeacon.address)) throw new Error("Factory beacon mismatch");
+        const implementation = await call(accountBeacon.address, encodeFunctionData({ abi: beaconAbi, functionName: "implementation" }));
         if (implementation !== encodedAddress(accountImplementation.address)) throw new Error("Account implementation mismatch");
         const owner = "0x0000000000000000000000000000000000000001";
         const account = await call(accountFactory.address, encodeFunctionData({ abi: factoryAbi, functionName: "getAddress", args: [owner, [zero32, zero32], 0n] }));
