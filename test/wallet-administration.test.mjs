@@ -405,10 +405,16 @@ test("a restore never discards committed wallets, recoverable initializations, o
   await assert.rejects(other.interrupted.createOrLoad());
   await refused(other);
   // Unknown staged files, a disagreeing OS anchor, OS commit evidence or a non-empty staging without its binding.
-  for (const tamper of ["unknown", "anchor", "committed", "unbound"]) {
+  for (const tamper of ["unknown", "anchor", "committed", "unbound", "journal-directory", "stop-directory"]) {
     const destination = await creation(t, "restore_history_written");
     await assert.rejects(restoreWallet(MAINNET, destination.interrupted, out, password));
     const binding = JSON.parse(await readFile(join(destination.root, "wallet.binding.json"), "utf8"));
+    if (tamper.endsWith("-directory")) {
+      const path = join(destination.root, `wallet.tmp-${walletId}`, tamper === "journal-directory" ? "operations/journal.json" : "disabled");
+      await rm(path);
+      await mkdir(path, { mode: 0o700 });
+      await writeNew(join(path, "keep"), "unknown evidence");
+    }
     if (tamper === "unknown") await writeNew(join(destination.root, `wallet.tmp-${walletId}`, "notes.txt"), "keep");
     if (tamper === "anchor") destination.values.set("wallet-binding-v1", Buffer.from(canonicalJson({ ...binding, creationToken: randomUUID() })));
     if (tamper === "committed") destination.values.set(credentialNames(binding).committed, Buffer.alloc(32, 1));

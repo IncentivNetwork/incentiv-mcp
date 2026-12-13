@@ -594,7 +594,11 @@ export class WalletStore {
     if (binding.storage === "file" && !await exists(staging)) {
       throw new WalletError("wallet_recovery_required", "A file-mode wallet binding exists without its committed or staged wallet and is kept, since a committed wallet whose wallet subdirectory is missing looks the same. Put that subdirectory back or, if this profile never committed a wallet, move wallet.binding.json out of the profile's wallet folder and run wallet restore again");
     }
-    const files = await exists(staging) ? await readdir(staging) : [];
+    // verifyTree accepts both regular files and directories. Check their roles before removing
+    // any credential or file, including when an unexpected directory has a familiar name.
+    const staged = await exists(staging) ? await readdir(staging, { withFileTypes: true }) : [];
+    if (staged.some(entry => entry.name === "operations" ? !entry.isDirectory() : !entry.isFile())) return;
+    const files = staged.map(entry => entry.name);
     // The keystore is staged after the stop and history, so a staged keystore is a complete restore. Its history may
     // be newer than the backup in hand, so finishing it is the only safe path.
     if (files.includes("wallet.json")) {
@@ -608,8 +612,8 @@ export class WalletStore {
     }
     const allowed = ["disabled", "operations", ...binding.storage === "file" ? ["master.key"] : []];
     if (files.some(name => !allowed.includes(name))) return;
-    const operations = files.includes("operations") ? await readdir(join(staging, "operations")) : [];
-    if (operations.some(name => name !== "journal.json")) return;
+    const operations = files.includes("operations") ? await readdir(join(staging, "operations"), { withFileTypes: true }) : [];
+    if (operations.some(entry => entry.name !== "journal.json" || !entry.isFile())) return;
     let credentials: CredentialStore | undefined, anchored = false;
     if (binding.storage === "credential-store") {
       credentials = await getCredentials();
@@ -628,7 +632,7 @@ export class WalletStore {
     }
     await checkpoint("interrupted_restore_credential_removed");
     for (const name of ["disabled", "master.key"]) if (files.includes(name)) await removeOwned(join(staging, name));
-    for (const name of operations) await removeOwned(join(staging, "operations", name));
+    for (const entry of operations) await removeOwned(join(staging, "operations", entry.name));
     if (files.includes("operations")) { await rmdir(join(staging, "operations")); await syncDirectory(staging); }
     await checkpoint("interrupted_restore_staging_emptied");
     if (credentials && anchored) await credentials.remove(ANCHOR);
