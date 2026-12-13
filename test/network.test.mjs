@@ -817,3 +817,29 @@ test("public links discard configured queries while transport URLs retain them",
   assert.equal(parsed.endpoints.explorerApiUrl, "https://example.test/api?key=private");
   assert.equal(parsed.endpoints.rpcUrls[0], "https://rpc.example.test/?key=private");
 });
+
+test("verification cancels oversized RPC bodies without inferring a chain mismatch", async t => {
+  const cfg = fixture();
+  cfg.endpoints.rpcUrls = ["https://rpc.example.test/SECRET_URL"];
+  let chunks = 0, cancelled = false, attempts = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    attempts++;
+    return new Response(new ReadableStream({
+      start(controller) { controller.enqueue(Buffer.from('{"result":"0x1","detail":"SECRET_BODY')); },
+      pull(controller) {
+        if (++chunks <= 64) controller.enqueue(Buffer.alloc(65536, 65));
+        else { controller.enqueue(Buffer.from('"}')); controller.close(); }
+      },
+      cancel() { cancelled = true; },
+    }));
+  });
+  await assert.rejects(verifyNetwork(cfg, undefined, "local"), error => {
+    assert.equal(error.pinMismatch, false);
+    assert.match(error.message, /eth_chainId unavailable/);
+    assert.doesNotMatch(error.message, /SECRET/);
+    return true;
+  });
+  assert.equal(attempts, 1);
+  assert.equal(cancelled, true);
+  assert.ok(chunks < 64);
+});
