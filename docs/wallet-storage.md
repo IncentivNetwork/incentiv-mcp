@@ -33,8 +33,10 @@ unanswered, so it cannot hold the wallet lock indefinitely. The exception is
 the first credential writes while a new or restored wallet is created: they
 wait for the prompt to be answered, since a timeout after the binding file is
 written would leave a binding without its keystore, which every retry refuses.
+Setup's own credential check waits as well, since it holds no wallet lock.
 In file-key mode, an unanswered prompt does not count as an unavailable
-service, so the OS binding check still runs.
+service: creation stops with `wallet_locked` instead of skipping the OS
+binding check.
 
 Setting `INCENTIV_ALLOW_FILE_KEY=1` explicitly selects file-key mode for a new
 wallet. An existing wallet keeps its recorded backend; this flag never migrates
