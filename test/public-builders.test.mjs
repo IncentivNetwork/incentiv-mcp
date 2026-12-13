@@ -2370,3 +2370,75 @@ test("public broadcast confirms the explorer bundle when the bundler points to a
   assert.equal(response.user_op_hash, expected);
   assert.equal(response.transaction_hash, indexed);
 });
+
+test("TransferGate checks every final call as the sender, including USDC gas", async t => {
+  const { ctx } = context(), checks = [];
+  const read = ctx.client.readContract;
+  ctx.client.readContract = async call => {
+    if (call.functionName === "checkApproval") {
+      checks.push(call);
+      return { reject: checks.length === 1 ? 1 : 0 };
+    }
+    const values = { usdcToken: usdc, usdcPoolFee: 3000, overheadGas: 100n, maxVerificationGas: 1000000n,
+      requiredPaymentUsdc: call.args?.[0] === 100n ? 26000n : 30000n };
+    return values[call.functionName] ?? read(call);
+  };
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    result: { callGasLimit: "0x100", verificationGasLimit: "0x100", preVerificationGas: "0x100" },
+  }));
+  const client = await connect(t, ctx);
+  const result = data(await client.callTool({ name: "build_transfer", arguments: {
+    account, token: "CENT", amount: "1", to: recipient, gas_token: "USDC",
+  } }));
+  const [targets, values, payloads] = decodeFunctionData({ abi: accountAbi, data: result.user_operation.callData }).args;
+  assert.equal(checks.length, 2);
+  assert.deepEqual(checks.map(c => c.account), [account, account]);
+  assert.deepEqual(checks.map(c => c.args), targets.map((target, i) => [target, values[i], payloads[i]]));
+  assert.deepEqual(result.transfer_gate.map(c => c.result), ["PENDING", "APPROVED"]);
+});
+
+test("explorer API paths preserve the configured query on every page", async t => {
+  const indexer = new IndexerClient("https://explorer.example/api/v2/?key=example%2Btoken");
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async url => {
+    requests.push(url);
+    return Response.json({ items: [{}], next_page_params: requests.length === 1 ? { id: 9 } : null });
+  });
+  await indexer.listAssets({ type: "ERC20" });
+  assert.equal(requests.length, 2);
+  for (const url of requests) {
+    assert.equal(url.pathname, "/api/v2/tokens");
+    assert.equal(url.searchParams.get("key"), "example+token");
+    assert.equal(url.searchParams.get("type"), "ERC-20");
+  }
+  assert.equal(requests[1].searchParams.get("id"), "9");
+});
+
+test("get_user_operation separates same-sender executions and marks uncertain transfers as bundle data", async t => {
+  const ctx = new Ctx(MAINNET), client = await connect(t, ctx);
+  const tx = hash("ab"), first = hash("11"), second = hash("22");
+  const boundary = { address: entryPoint, logIndex: 4, topics: encodeEventTopics({
+    abi: [{ type: "event", name: "BeforeExecution", inputs: [] }], eventName: "BeforeExecution",
+  }) };
+  const logs = [boundary, { ...operationLog(first), logIndex: 6 }, { ...operationLog(second), logIndex: 8 }];
+  ctx.client.getTransactionReceipt = async () => bundleReceipt(tx, logs);
+  let missing = false;
+  t.mock.method(globalThis, "fetch", async url => {
+    if (url.pathname.endsWith("/token-transfers")) return Response.json({
+      items: [3, 5, 7].map(i => ({ transaction_hash: tx, from: account, to: recipient, value: String(i),
+        log_index: missing ? undefined : String(i), block_number: 8 })), next_page_params: null,
+    });
+    return Response.json({ sender: account, hash: url.pathname.split("/").at(-1), transaction_hash: tx });
+  });
+  const get = async hash => data(await client.callTool({ name: "get_user_operation", arguments: { hash } }));
+  assert.deepEqual((await get(first)).transfers.map(t => t.amount), ["5"]);
+  assert.deepEqual((await get(second)).transfers.map(t => t.amount), ["7"]);
+  for (const noIndex of [true, false]) {
+    missing = noIndex;
+    if (!missing) logs.shift();
+    const uncertain = await get(second);
+    assert.equal(uncertain.transfer_scope, "bundle");
+    assert.equal(uncertain.transfers, undefined);
+    assert.equal(uncertain.bundle_transfers.length, 3);
+  }
+});
