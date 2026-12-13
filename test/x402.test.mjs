@@ -6,7 +6,8 @@ import { BlockNotFoundError, decodeFunctionData, encodeAbiParameters, encodeEven
 import { decodePaymentSignatureHeader, encodePaymentRequiredHeader, encodePaymentResponseHeader } from "@x402/core/http";
 import * as incentiv from "@incentiv/x402";
 import { args, fixture, limits, password, recipient } from "../scripts/wallet-pipeline-fixture.mjs";
-import { MAINNET } from "../src/config.ts";
+import { MAINNET, withoutAgentRegistry } from "../src/config.ts";
+import { approveCapabilities, reviewCapabilities } from "../src/wallet/capabilities.ts";
 import { Ctx } from "../src/context.ts";
 import { WalletChain, logsIn } from "../src/wallet/chain.ts";
 import { WalletService, X402_SETTLEMENT_CONCURRENCY } from "../src/wallet/service.ts";
@@ -121,8 +122,8 @@ function prepare(_chain, o) {
   return { op, userOpHash: computeUserOpHash(op, entryPoint, MAINNET.identity.chainId), gasFee: o.gas === "native" ? 0n : GAS_FEE, calls };
 }
 
-async function x402Fixture(t, { policy = x402Policy, usdcLimits = {}, checkpoint, extensions } = {}) {
-  const f = await fixture(t, { checkpoint });
+async function x402Fixture(t, { policy = x402Policy, usdcLimits = {}, checkpoint, extensions, config = MAINNET } = {}) {
+  const f = await fixture(t, { checkpoint, config });
   const tokens = { ...limits.tokens, [usdc]: { perTransaction: "1000000", daily: "2000000", exposure: "100000000", gasPayment: "100000", ...usdcLimits } };
   await f.store.session(async s => s.savePolicy({ ...s.envelope.policy, limits: limitsSchema.parse({ ...limits, tokens, targets: { [usdc]: ["0xa9059cbb"] }, ...(policy ? { x402: policy } : {}) }) }));
   f.chain.balances = async (_wallet, list) => Object.fromEntries(list.map(token => [token.toLowerCase(), token === "native" ? "1000000" : token.toLowerCase() === usdc ? "5000000" : "0"]));
@@ -149,6 +150,30 @@ async function x402Fixture(t, { policy = x402Policy, usdcLimits = {}, checkpoint
   const unsettle = () => { f.setReceipt(undefined); usedLanes.clear(); };
   return { ...f, seen, owner, used, settle, unsettle, records };
 }
+
+test("capability approval keeps a pending x402 payment reserved and reconcilable", async t => {
+  const previous = withoutAgentRegistry(MAINNET);
+  const f = await x402Fixture(t, { config: previous }), id = randomUUID();
+  const paid = await f.service.payX402({ url: URL_, max_amount: "0.05", request_id: id });
+  assert.equal(paid.status, "submitted");
+
+  const store = f.store.withConfig(MAINNET);
+  const review = await reviewCapabilities(store, previous, MAINNET);
+  const updated = await approveCapabilities(store, previous, MAINNET, password, digest(review));
+  assert.equal(updated.manifest_id, MAINNET.manifest.manifestId);
+  assert.equal(updated.policy.enabled, false);
+  await store.session(async session => {
+    const journal = await Journal.open(session);
+    const record = journal.data.records.find(r => r.requestId === id);
+    assert.equal(record.manifestId, previous.manifest.manifestId);
+    assert.equal(record.status, "submitted");
+    assert.equal(journal.used()[usdc], "80000");
+  });
+  const service = new WalletService(new Ctx(MAINNET), store, f.chain);
+  await f.settle({ success: true, actualGasCost: 1n, transactionHash: paid.transaction_hash });
+  assert.equal((await service.operation(id)).status, "confirmed");
+  assert.equal(f.seen.payments.length, 1);
+});
 
 test("pays a resource within policy: the signed payment is exactly the quoted one, journaled first, on its own nonce lane", async t => {
   const f = await x402Fixture(t), id = randomUUID();
