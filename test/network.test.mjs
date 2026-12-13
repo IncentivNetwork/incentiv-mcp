@@ -784,3 +784,18 @@ test("get_network_status preserves legacy fields and serves a complete verifiabl
     assert.deepEqual(status.capability_manifest, cfg.manifest);
   } finally { await client.close(); await server.close(); }
 });
+
+test("a verified factory beacon mismatch survives an implementation RPC outage", async () => {
+  const cfg = fixture(), good = mockedRpc(cfg);
+  const { accountFactory, accountBeacon, entryPoint } = cfg.identity;
+  const request = async (url, method, params) => {
+    if (method === "eth_call") {
+      if (params[0].to === accountFactory.address && params[0].data.length === 10) return encoded(entryPoint.address);
+      if (params[0].to === accountBeacon.address) throw new Error("implementation unavailable");
+    }
+    return good(url, method, params);
+  };
+  await assert.rejects(verifyNetwork(cfg, request, "local", AbortSignal.timeout(5000)), {
+    pinMismatch: true, message: /Factory beacon mismatch/,
+  });
+});
