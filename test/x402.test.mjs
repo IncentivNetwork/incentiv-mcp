@@ -3401,7 +3401,10 @@ test("a receipt beyond the first search window is found while another RPC's log 
 
 test("the cheapest usable payment option is chosen", async t => {
   const f = await x402Fixture(t), http = f.service.http;
-  const accepts = [{ ...requirements, amount: "100000" }, { ...requirements, amount: "20000" }];
+  const accepts = [
+    { ...requirements, amount: "1", payTo: "0x" + "0".repeat(40) },
+    { ...requirements, amount: "100000" }, { ...requirements, amount: "20000" },
+  ];
   f.service.http = async req => req.headers?.["payment-signature"] ? http(req)
     : { status: 402, headers: { "payment-required": encodePaymentRequiredHeader({ x402Version: 2, resource: { url: req.url }, accepts }) }, body: Buffer.from("{}"), truncated: false };
   assert.equal((await f.service.x402Requirements({ url: URL_ })).price.amount_atomic, "20000");

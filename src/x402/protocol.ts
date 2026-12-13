@@ -2,7 +2,7 @@ import { MAX_RECORDED_X402_TERMS_CHARS, type X402Request } from "./request.js";
 import { decodePaymentRequiredHeader, decodePaymentResponseHeader, encodePaymentSignatureHeader } from "@x402/core/http";
 import { PaymentRequiredV2Schema } from "@x402/core/schemas";
 import type { PaymentPayload, PaymentRequired, PaymentRequirements, SettleResponse } from "@x402/core/types";
-import { encodeAbiParameters, keccak256, type Address, type Hex } from "viem";
+import { encodeAbiParameters, keccak256, zeroAddress, type Address, type Hex } from "viem";
 import type { Config } from "../config.js";
 import { WalletError } from "../wallet/errors.js";
 import type { HttpResponse } from "./http.js";
@@ -113,7 +113,7 @@ export function usableRequirements(accepts: unknown[], { usdc, entryPoint }: Pic
     return !!r && r.scheme === X402_SCHEME && r.network === X402_NETWORK
       && typeof r.asset === "string" && r.asset.toLowerCase() === usdc.toLowerCase()
       && typeof r.amount === "string" && /^[1-9][0-9]{0,30}$/.test(r.amount)
-      && typeof r.payTo === "string" && /^0x[0-9a-fA-F]{40}$/.test(r.payTo)
+      && typeof r.payTo === "string" && /^0x[0-9a-fA-F]{40}$/.test(r.payTo) && r.payTo !== zeroAddress
       && typeof r.maxTimeoutSeconds === "number" && Number.isInteger(r.maxTimeoutSeconds)
       && r.maxTimeoutSeconds >= X402_MIN_TIMEOUT_SECONDS && r.maxTimeoutSeconds <= X402_MAX_TIMEOUT_SECONDS
       && typeof r.extra?.entryPoint === "string" && r.extra.entryPoint.toLowerCase() === entryPoint.toLowerCase();

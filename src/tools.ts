@@ -13,6 +13,7 @@ import {
   formatUnits,
   http,
   isAddress,
+  zeroAddress,
   numberToHex,
   getAddress,
   parseUnits,
@@ -153,10 +154,15 @@ interface TransferArgs {
   salt?: string;
 }
 
+function transferRecipient(address: string): Address {
+  if (!isAddress(address)) throw new Error(`Recipient is not a valid address: ${address}`);
+  if (address === zeroAddress) throw new Error("Recipient cannot be the zero address");
+  return getAddress(address);
+}
+
 async function buildTransferCalls(ctx: Ctx, args: TransferArgs) {
   const account = ctx.resolveAccount(args.account);
-  if (!isAddress(args.to)) throw new Error(`Recipient is not a valid address: ${args.to}`);
-  const to = getAddress(args.to);
+  const to = transferRecipient(args.to);
   const { token, raw } = await parseTokenAmount(ctx, args.token, args.amount);
   const calls: Call[] =
     token.address === NATIVE
@@ -1447,7 +1453,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     },
     wrap(async (args: { token: string; from_chain: string; amount: string; sender: string; recipient?: string }) => {
       const sender = ctx.resolveAccount(args.sender);
-      const recipient = ctx.resolveAccount(args.recipient ?? args.sender);
+      const recipient = transferRecipient(args.recipient ?? args.sender);
       const from = args.from_chain.trim().toLowerCase();
       if (from === "incentiv") {
         return err(
@@ -1507,7 +1513,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       recipient: string; gas_token?: string; owner?: string; salt?: string;
     }) => {
       const account = ctx.resolveAccount(args.account);
-      const recipient = ctx.resolveAccount(args.recipient);
+      const recipient = transferRecipient(args.recipient);
       const route = findRoute(cfg, args.token, args.to_chain);
       const raw = parseAmount(args.amount, route.decimals);
       const chain = REMOTE_CHAINS[route.chain];

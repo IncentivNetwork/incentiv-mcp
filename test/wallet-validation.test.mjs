@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { encodeFunctionData, encodeFunctionResult } from "viem";
+import { encodeFunctionData, encodeFunctionResult, zeroAddress } from "viem";
 import { MAINNET } from "../src/config.ts";
 import { Ctx } from "../src/context.ts";
 import { erc20Abi, quoterAbi } from "../src/abi.ts";
@@ -112,4 +112,11 @@ test("policy covers aggregate daily gas/input, exposure, expiry, gas caps and co
   assert.ok(policyViolations(limits, { ...input, gasCharge: 10001n }).includes("gas_payment_limit"));
   assert.ok(policyViolations(limits, { ...input, calls: [{ to: recipient, data: "0xdeadbeef" }] }).includes("target_or_selector_not_allowed"));
   assert.ok(policyViolations({ ...limits, swaps: true }, { ...input, swap: true, tokenOut: recipient }).includes("swap_not_allowed"));
+});
+
+test("a zero recipient is refused at normalization and when validating a saved transfer", async () => {
+  const chain = new WalletChain(new Ctx(MAINNET));
+  await assert.rejects(chain.normalize("transfer", { token: "native", amount: "1", to: zeroAddress }), { code: "validation_failed" });
+  const saved = { ...intent, to: zeroAddress };
+  assert.throws(() => validate(unsigned(wallet, saved, state).op, undefined, saved), { code: "validation_failed" });
 });
