@@ -2591,3 +2591,18 @@ test("network status rejects failed and unrelated bundler replies and cancels un
   reply = Response.json({ id: 1, result });
   assert.equal(await healthy(), true);
 });
+
+test("transfer and bridge builders refuse zero recipients before network reads", async t => {
+  const { ctx, reads } = context();
+  const client = await connect(t, ctx);
+  for (const [name, args] of [
+    ["build_transfer", { account, token: "CENT", to: zeroAddress }],
+    ["build_bridge_transfer", { sender: account, token: "USDC", from_chain: "ethereum", recipient: zeroAddress }],
+    ["build_bridge_transfer_out", { account, token: "USDC", to_chain: "ethereum", recipient: zeroAddress }],
+  ]) {
+    const reply = await client.callTool({ name, arguments: { ...args, amount: "1" } });
+    assert.equal(reply.isError, true);
+    assert.match(reply.content[0].text, /zero address/);
+  }
+  assert.deepEqual(reads, []);
+});

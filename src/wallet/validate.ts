@@ -1,5 +1,5 @@
 import { assertRegistryApproved, isRegistryIntent, registryCall } from "../agent-registry.js";
-import { decodeFunctionData, encodeFunctionData, type Address, type Hex } from "viem";
+import { decodeFunctionData, encodeFunctionData, zeroAddress, type Address, type Hex } from "viem";
 import { z } from "zod";
 import type { Config } from "../config.js";
 import { accountAbi, accountFactoryAbi, erc20Abi, swapRouterAbi, wcentAbi } from "../abi.js";
@@ -68,7 +68,7 @@ export function validateOperation(cfg: Config, wallet: WalletEnvelope, intent: I
       if (intent.kind === "link_agent") requireValue(expected.deadline === Number(intent.registryApproval!.parent_deadline));
     } else if (intent.kind === "transfer" || intent.kind === "x402_payment") {
       // An x402 payment has exactly a token transfer's calls (the incentiv-userop scheme, SPEC 4.3); only its nonce lane differs.
-      requireValue(business.length === 1 && intent.to && (intent.kind === "transfer" || intent.token !== "native"));
+      requireValue(business.length === 1 && intent.to && intent.to !== zeroAddress && (intent.kind === "transfer" || intent.token !== "native"));
       const call = business[0];
       if (intent.token === "native") requireValue(equal(call.to, intent.to) && call.value === amount && call.data === "0x");
       else {
