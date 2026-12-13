@@ -190,11 +190,19 @@ interface SwapArgs {
   salt?: string;
 }
 
+// BigInt treats an empty or whitespace-only string as zero, selecting the default account.
+function accountSalt(value: string): bigint {
+  if (!value.trim()) throw new Error("Provide a CREATE2 salt or omit it to use zero");
+  const salt = BigInt(value);
+  if (salt < 0n || salt >= 2n ** 256n) throw new Error("CREATE2 salt must fit in uint256");
+  return salt;
+}
+
 /** Parse the optional owner and salt used to deploy an account. */
 function deployArgs(ctx: Ctx, args: { owner?: string; salt?: string }): { owner?: Address; salt?: bigint } {
   return {
     owner: args.owner ? ctx.resolveAccount(args.owner) : undefined,
-    salt: args.salt !== undefined ? BigInt(args.salt) : undefined,
+    salt: args.salt !== undefined ? accountSalt(args.salt) : undefined,
   };
 }
 
@@ -351,7 +359,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     },
     wrap(async (args: { owner: string; salt?: string }) => {
       const owner = ctx.resolveAccount(args.owner);
-      const salt = args.salt !== undefined ? BigInt(args.salt) : 0n;
+      const salt = args.salt !== undefined ? accountSalt(args.salt) : 0n;
       const account = await ctx.deriveSmartAccount(owner, salt);
       const [deployed, balance] = await Promise.all([
         ctx.isDeployed(account),
@@ -1356,8 +1364,9 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const from = ctx.resolveAccount(args.from);
       if (!isAddress(args.to)) throw new Error(`Not a valid address: ${args.to}`);
       const value = parseAmount(args.value ?? "0", 18, true);
-      const data = (args.data ?? "0x") as Hex;
-      const tx = await buildUnsignedTx(ctx, from, { to: getAddress(args.to), value, data });
+      const data = args.data ?? "0x";
+      if (!/^0x(?:[0-9a-fA-F]{2})*$/.test(data)) throw new Error("Calldata must be 0x-prefixed hex with two digits per byte");
+      const tx = await buildUnsignedTx(ctx, from, { to: getAddress(args.to), value, data: data as Hex });
       return ok({
         action: "TRANSACTION",
         unsigned_transaction: tx,

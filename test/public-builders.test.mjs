@@ -1430,6 +1430,24 @@ test("unsigned transfers and swaps refresh units and enforce slippage down to on
   }
 });
 
+test("build_transaction requires whole calldata bytes before estimating gas", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  const estimated = [];
+  ctx.client.estimateGas = async ({ data }) => { estimated.push(data); return 21000n; };
+  const build = data => client.callTool({ name: "build_transaction", arguments: { from: account, to: recipient, data } });
+  for (const value of ["", "abcd", "0x1", "0xZZ", "0x00 "]) assert.equal((await build(value)).isError, true);
+  for (const value of ["0x", "0x00aB"]) assert.equal(data(await build(value)).unsigned_transaction.data, value);
+  assert.deepEqual(estimated, ["0x", "0x00aB"]);
+});
+
+test("get_smart_account distinguishes omitted and blank CREATE2 salts", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  const derive = salt => client.callTool({ name: "get_smart_account", arguments: { owner: account, salt } });
+  for (const salt of ["", "  ", "-1", (max + 1n).toString()]) assert.equal((await derive(salt)).isError, true);
+  assert.equal(data(await derive()).account, data(await derive("0x0")).account);
+  assert.equal(data(await derive("0x10")).account, data(await derive("16")).account);
+});
+
 test("build_transaction selects the nonce after pending transactions", async t => {
   const { ctx } = context(), client = await connect(t, ctx);
   ctx.client.getTransactionCount = async ({ blockTag }) => blockTag === "pending" ? 8 : 7;
