@@ -27,7 +27,16 @@ The default wrapping-key backend is the native OS credential store through the
 exact dependency `@napi-rs/keyring@2.1.2`: Windows Credential Manager, macOS
 Keychain, or Linux Secret Service. Linux explicitly requests Secret Service;
 there is no implicit fallback to the transient kernel keyring or a file.
-An unavailable or locked service returns `wallet_locked`.
+An unavailable or locked service returns `wallet_locked`. Each credential
+request times out after 20 seconds, for example when a Keychain prompt goes
+unanswered, so it cannot hold the wallet lock indefinitely. The exception is
+the first credential writes while a new or restored wallet is created: they
+wait for the prompt to be answered, since a timeout after the binding file is
+written would leave a binding without its keystore, which every retry refuses.
+Setup's own credential check waits as well, since it holds no wallet lock.
+In file-key mode, an unanswered prompt does not count as an unavailable
+service: creation stops with `wallet_locked` instead of skipping the OS
+binding check.
 
 Setting `INCENTIV_ALLOW_FILE_KEY=1` explicitly selects file-key mode for a new
 wallet. An existing wallet keeps its recorded backend; this flag never migrates
@@ -226,6 +235,7 @@ the earlier review, including a pending first setup.
 | --- | --- |
 | `wallet_locked` | Credential service unavailable or another creator/recovery lock owns the wallet. |
 | `wallet_permissions_invalid` | Permission/ACL verification or Windows helper execution failed. |
+| `host_identity_unavailable` | The computer identity that wallet locks record could not be read (Linux: `/etc/machine-id` or `/var/lib/dbus/machine-id`). No wallet data changed; retry. |
 | `wallet_path_unsafe` | Symlink, reparse point, hard link, or wrong filesystem object type. |
 | `file_key_not_allowed` | Existing file-key wallet lacks explicit opt-in. |
 | `keystore_missing` | Creation evidence exists but the encrypted wallet is missing. |
@@ -371,7 +381,11 @@ until a day after it was first recorded or ten minutes after it was cancelled,
 whichever is later. A lapsed request is evaluated afresh on retry. Replacement
 review builds a zero-value self-transfer at the original nonce using the original operation’s gas token,
 or native gas with `--native-gas` when the token balance or paymaster cannot cover it;
-either original or replacement may win. For each asset, the wallet reserves the
+either original or replacement may win. Because you review it locally, a replacement is
+exempt from the policy gas caps (`maxGasCostWei`, `maxFeePerGas`, `maxGasUnits`,
+`gasPayment`) and daily budgets. Its fee is the current network fee or 120% of the
+highest fee already signed for that nonce, whichever is higher. The review prompt
+shows its maximum gas cost before you approve. For each asset, the wallet reserves the
 largest amount one candidate can spend until a verified receipt resolves the nonce. When the bundler no longer reports a receipt and the nonce
 has been used, the wallet searches EntryPoint events starting up to 128 blocks
 before the signing block. Disabling prevents either from being rebroadcast by this wallet; an x402 payment the seller holds can still settle after its seller deadline if its nonce has yet to be consumed.
@@ -450,9 +464,24 @@ file. Restore reads the backup as any regular file of at most 24 MiB, whatever
 its owner or permissions, since a copy from another computer rarely keeps them;
 its encryption protects it. Restore refuses any existing wallet evidence, rechecks the network, uses
 new local wrapping custody and the atomic creation protocol, and starts disabled.
-Restore writes the stop marker and authenticated history before the staged keystore.
-If an interrupted restore left a keystore without valid history, the wallet keeps
-the staged files for recovery. Use the original backup in an empty profile.
+Restore writes the stop marker and authenticated history before the staged keystore,
+so a staged restore without its history is never committed. If a restore was
+interrupted before the keystore was staged, loading reports `keystore_missing`;
+run the same `wallet restore` again. Under the creation lock, the retry discards
+the uncommitted staging only if the backup matches the bound wallet ID and
+there is no recovery protocol or staged keystore. A backup for another wallet
+leaves the interrupted restore intact. It removes the pending credential, the staged
+files, the matching `wallet-binding-v1` anchor, the binding and then the empty
+staging directory, in that order. A
+file-mode binding without its staging directory is kept, since a committed file-mode
+wallet whose `wallet` directory is missing looks the same. The retry then refuses and
+says so: put the missing `wallet` directory back or, if this profile never committed a
+wallet, move `wallet.binding.json` out of the profile's wallet folder and restore again.
+If a valid keystore was already staged, the restore is complete but uncommitted:
+`wallet restore` refuses and leaves it in place, since its history may be newer
+than the backup in hand, and the `create_agent_wallet` tool commits it with its
+stop marker and history. Committed wallets, commit evidence, initializations with
+orphan recovery, staged keystores and unknown files are never discarded.
 Unsigned approvals are cancelled while preserving request IDs. Re-enable requires
 acknowledging that source copies are disabled or destroyed and reconciling history
 and the on-chain nonce. Cross-machine duplicate use cannot be prevented.

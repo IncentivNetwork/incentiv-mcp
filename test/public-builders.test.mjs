@@ -61,6 +61,70 @@ async function connect(t, ctx, screening) {
   return client;
 }
 
+test("get_block distinguishes complete, capped and unavailable transaction lists on the requested block", async t => {
+  const { ctx } = context();
+  const hash = "0x" + "ab".repeat(32);
+  ctx.indexer = new IndexerClient("https://explorer.example.test");
+  let next = null, count = 50;
+  const paths = [];
+  t.mock.method(globalThis, "fetch", async url => {
+    paths.push(url.pathname);
+    if (url.pathname === "/blocks/123") return Response.json({ height: 123, hash });
+    if (url.search) return Response.json({ items: [{ hash }], next_page_params: null });
+    return Response.json({ items: Array.from({ length: count }, () => ({ hash })), next_page_params: next });
+  });
+  const client = await connect(t, ctx);
+  const lookup = async include_transactions => data(await client.callTool({ name: "get_block", arguments: { block: "123", include_transactions } }));
+  assert.equal((await lookup(false)).transactions_available, undefined);
+  assert.deepEqual(paths, ["/blocks/123"]);
+  assert.equal((await lookup(true)).transactions_truncated, false);
+  assert.equal(paths.at(-1), `/blocks/${hash}/transactions`);
+  next = { index: 50 };
+  const capped = await lookup(true);
+  assert.equal(capped.transactions_available, true);
+  assert.equal(capped.transactions_truncated, true);
+  assert.equal(capped.transactions.length, 50);
+  // A full page with a malformed cursor keeps its entries, and more may exist.
+  next = undefined;
+  const unchecked = await lookup(true);
+  assert.equal(unchecked.transactions_available, true);
+  assert.equal(unchecked.transactions_truncated, true);
+  assert.equal(unchecked.transactions.length, 50);
+  // A short page with a malformed cursor could pass for a complete list, so it is unavailable.
+  count = 49;
+  const incomplete = await lookup(true);
+  assert.equal(incomplete.block.hash, hash);
+  assert.equal(incomplete.transactions_available, false);
+  assert.equal(incomplete.transactions_truncated, undefined);
+});
+
+test("get_block keeps a full first page as capped when the page that checks for more fails", async t => {
+  const { ctx } = context();
+  const hash = "0x" + "cd".repeat(32);
+  ctx.indexer = new IndexerClient("https://explorer.example.test");
+  let second = () => new Response("unavailable", { status: 503 });
+  t.mock.method(globalThis, "fetch", async url => {
+    if (url.pathname === "/blocks/7") return Response.json({ height: 7, hash });
+    if (url.search) return second();
+    return Response.json({ items: Array.from({ length: 50 }, () => ({ hash })), next_page_params: { index: 50 } });
+  });
+  const client = await connect(t, ctx);
+  const lookup = async () => data(await client.callTool({ name: "get_block", arguments: { block: "7", include_transactions: true } }));
+  let result = await lookup();
+  assert.equal(result.transactions_available, true);
+  assert.equal(result.transactions_truncated, true);
+  assert.equal(result.transactions.length, 50);
+  // A failure before a full page still reports the list as unavailable rather than as a short complete list.
+  second = () => Response.json({ items: [{ hash }], next_page_params: [] });
+  result = await lookup();
+  assert.equal(result.transactions_truncated, true);
+  t.mock.method(globalThis, "fetch", async url => url.pathname === "/blocks/7" ? Response.json({ height: 7, hash })
+    : Response.json({ items: [{ hash }], next_page_params: { index: 1 } }, { status: url.search ? 503 : 200 }));
+  result = await lookup();
+  assert.equal(result.transactions_available, false);
+  assert.deepEqual(result.transactions, []);
+});
+
 test("get_portfolio still reports canonical tokens, and says discovery failed, when the explorer is down", async t => {
   const { ctx } = context();
   const weth = MAINNET.manifest.canonicalTokens.WETH.address;
@@ -1366,6 +1430,24 @@ test("unsigned transfers and swaps refresh units and enforce slippage down to on
   }
 });
 
+test("build_transaction requires whole calldata bytes before estimating gas", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  const estimated = [];
+  ctx.client.estimateGas = async ({ data }) => { estimated.push(data); return 21000n; };
+  const build = data => client.callTool({ name: "build_transaction", arguments: { from: account, to: recipient, data } });
+  for (const value of ["", "abcd", "0x1", "0xZZ", "0x00 "]) assert.equal((await build(value)).isError, true);
+  for (const value of ["0x", "0x00aB"]) assert.equal(data(await build(value)).unsigned_transaction.data, value);
+  assert.deepEqual(estimated, ["0x", "0x00aB"]);
+});
+
+test("get_smart_account distinguishes omitted and blank CREATE2 salts", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  const derive = salt => client.callTool({ name: "get_smart_account", arguments: { owner: account, salt } });
+  for (const salt of ["", "  ", "-1", (max + 1n).toString()]) assert.equal((await derive(salt)).isError, true);
+  assert.equal(data(await derive()).account, data(await derive("0x0")).account);
+  assert.equal(data(await derive("0x10")).account, data(await derive("16")).account);
+});
+
 test("build_transaction selects the nonce after pending transactions", async t => {
   const { ctx } = context(), client = await connect(t, ctx);
   ctx.client.getTransactionCount = async ({ blockTag }) => blockTag === "pending" ? 8 : 7;
@@ -1386,7 +1468,13 @@ test("public transfers, swaps and portfolio use authoritative units instead of e
   assert.match(transfer.amount, /^1 USDC /);
   const swap = data(await client.callTool({ name: "build_swap", arguments: { account, token_in: "USDC", token_out: "CENT", amount_in: "1" } }));
   const swapBatch = decodeFunctionData({ abi: accountAbi, data: swap.user_operation.callData });
-  assert.equal(decodeFunctionData({ abi: swapRouterAbi, data: swapBatch.args[2][1] }).args[0].amountIn, 1000000n);
+  const routerSwap = decodeFunctionData({ abi: swapRouterAbi, data: swapBatch.args[2][1] }).args[0];
+  assert.equal(routerSwap.amountIn, 1000000n);
+  // The router deadline embedded in the calls is disclosed, with when it must be broadcast by.
+  assert.equal(BigInt(swap.swap_deadline), routerSwap.deadline);
+  assert.ok(Math.abs(swap.swap_deadline - Date.now() / 1000 - 900) < 5);
+  assert.equal(swap.swap_deadline_utc, new Date(swap.swap_deadline * 1000).toISOString());
+  assert.ok(swap.next_step.includes(`swap_deadline (${swap.swap_deadline_utc}`), swap.next_step);
   const portfolio = data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }));
   const usdcPosition = portfolio.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase());
   assert.equal(usdcPosition.balance, "1");
@@ -1534,10 +1622,93 @@ test("public broadcast treats uncorrelated and ambiguous replies as uncertain", 
     assert.match(response.content[0].text, /may already have been submitted/);
     assert.ok(response.content[0].text.includes(expected));
   }
-  assert.match((await call()).content[0].text, /Bundler rejected the operation.*AA24/);
-  assert.match((await call()).content[0].text, /Bundler rejected the operation.*invalid params/);
-  assert.match((await call()).content[0].text, /Bundler rejected the operation.*-32603/);
+  for (const reason of [/AA24/, /invalid params/, /-32603/]) {
+    const response = await call();
+    assert.equal(response.isError, true);
+    const refused = JSON.parse(response.content[0].text);
+    assert.equal(refused.status, "Bundler rejected the operation");
+    assert.match(refused.bundler_error, reason);
+    assert.equal(refused.user_op_hash, expected);
+  }
   assert.equal(data(await call()).user_op_hash, expected);
+});
+
+test("a bundler refusal of a retried operation keeps the hash and the earlier-send caveat, even when screening withholds its text", async t => {
+  const { ctx } = context();
+  // Screening is on but unavailable, so the bundler's own text is withheld.
+  const client = await connect(t, ctx, new WormholeScreening({ mode: "on", warn: () => {} }));
+  const expected = computeUserOpHash(signedUserOp, entryPoint, MAINNET.identity.chainId);
+  const replies = [
+    // The connection drops after the bundler may have accepted the operation.
+    async () => { throw new Error("socket hang up"); },
+    // The retry of the same signed bytes finds the nonce already used by the first send.
+    async () => Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32500, message: "AA25 invalid account nonce" } }),
+  ];
+  t.mock.method(globalThis, "fetch", async () => replies.shift()());
+  const call = () => client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: userOpToJson(signedUserOp), wait: false } });
+  assert.match((await call()).content[0].text, /may already have been submitted/);
+  const retry = await call();
+  assert.equal(retry.isError, true);
+  const refused = JSON.parse(retry.content[0].text);
+  assert.equal(refused.status, "Bundler rejected the operation");
+  assert.equal(refused.user_op_hash, expected);
+  assert.match(refused.next_step, /earlier send may already be pending or included/);
+  assert.match(refused.next_step, /get_user_operation before rebuilding/);
+  assert.match(refused.bundler_error, /withheld/);
+  // An unsigned operation is refused locally, without contacting the bundler or claiming a bundler refusal.
+  t.mock.method(globalThis, "fetch", async () => { throw new Error("bundler contacted"); });
+  const unsigned = await client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: { ...userOpToJson(signedUserOp), signature: "0x" }, wait: false } });
+  assert.equal(unsigned.isError, true);
+  assert.match(unsigned.content[0].text, /has no signature/);
+  assert.doesNotMatch(unsigned.content[0].text, /Bundler rejected/);
+});
+
+test("get_account_activity describes the sender-only operations it queries", async t => {
+  const ctx = new Ctx(MAINNET);
+  const paths = [];
+  t.mock.method(globalThis, "fetch", async url => { paths.push(String(url)); return Response.json({ items: [], next_page_params: null }); });
+  const client = await connect(t, ctx);
+  const { description } = (await client.listTools()).tools.find(tool => tool.name === "get_account_activity");
+  assert.doesNotMatch(description, /incoming and outgoing/);
+  assert.match(description, /sent by/);
+  assert.match(description, /get_transfers/);
+  await client.callTool({ name: "get_account_activity", arguments: { address: account } });
+  assert.equal(paths.length, 1);
+  assert.match(paths[0], /operations\?sender=/);
+});
+
+test("explorer and bundler bodies are read up to a byte limit", async t => {
+  const indexer = new IndexerClient("https://explorer.example.test/api/v2");
+  let streamed = 0;
+  const endless = (prefix, status = 200) => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode(prefix)); },
+    // 16 MiB, then the stream ends, so an unbounded reader finishes (and fails the assertions) instead of hanging.
+    pull(controller) { if (streamed++ < 16) controller.enqueue(new TextEncoder().encode(" ".repeat(1024 * 1024))); else controller.close(); },
+  }), { status, headers: { "content-type": "application/json" } });
+  let reply = () => endless('{"hash":"0x1"');
+  t.mock.method(globalThis, "fetch", async () => reply());
+  // A single lookup stops at its limit instead of buffering the stream until the timeout.
+  await assert.rejects(indexer.getTransaction(hash("11")), /exceeds the byte limit/);
+  assert.ok(streamed <= 9, String(streamed));
+  // An oversized error body is dropped, keeping the status.
+  streamed = 0;
+  reply = () => endless("boom", 502);
+  await assert.rejects(indexer.getTransaction(hash("11")), error => error.message === `Explorer API /transactions/${hash("11")} returned HTTP 502`);
+  assert.ok(streamed <= 2, String(streamed));
+  // A page well above the paged-list limit still fits the default.
+  reply = () => Response.json({ hash: "0x2", padding: "x".repeat(3 * 1024 * 1024) });
+  assert.equal((await indexer.getTransaction(hash("11"))).hash, "0x2");
+  // Response.json() accepted a leading UTF-8 BOM before the bounded reader was introduced.
+  reply = () => new Response('\uFEFF{"hash":"0x3"}');
+  assert.equal((await indexer.getTransaction(hash("11"))).hash, "0x3");
+  // An oversized bundler answer to a send says nothing about the operation, so submission stays uncertain.
+  const { ctx } = context(), client = await connect(t, ctx);
+  streamed = 0;
+  reply = () => endless('{"jsonrpc":"2.0","id":1,"result":"');
+  const response = await client.callTool({ name: "broadcast_user_operation", arguments: { user_operation: userOpToJson(signedUserOp), wait: false } });
+  assert.equal(response.isError, true);
+  assert.match(response.content[0].text, /may already have been submitted/);
+  assert.ok(streamed <= 3, String(streamed));
 });
 
 test("public confirmation times out during receipt verification", { timeout: 2_000 }, async t => {
@@ -2483,4 +2654,79 @@ test("get_transaction distinguishes empty, capped and unavailable explorer lists
   const malformed = await get();
   assert.equal(malformed.user_operations_available, false);
   assert.equal(malformed.transfers_truncated, false);
+});
+
+test("network status rejects failed and unrelated bundler replies and cancels unused bodies", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  ctx.indexer.listBlocks = async () => ({ items: [{ number: 12 }] });
+  let reply, cancelled = false;
+  t.mock.method(globalThis, "fetch", async () => reply);
+  const healthy = async () => data(await client.callTool({ name: "get_network_status", arguments: {} })).services.bundler.ok;
+  const result = [MAINNET.identity.entryPoint.address];
+  reply = Response.json({ id: 1, result }, { status: 503 });
+  assert.equal(await healthy(), false);
+  reply = Response.json({ id: 2, result });
+  assert.equal(await healthy(), false);
+  reply = new Response(new ReadableStream({ cancel() { cancelled = true; } }), { status: 401 });
+  assert.equal(await healthy(), false);
+  assert.equal(cancelled, true);
+  reply = Response.json({ id: 1, result });
+  assert.equal(await healthy(), true);
+});
+
+test("transfer and bridge builders refuse zero recipients before network reads", async t => {
+  const { ctx, reads } = context();
+  const client = await connect(t, ctx);
+  for (const [name, args] of [
+    ["build_transfer", { account, token: "CENT", to: zeroAddress }],
+    ["build_bridge_transfer", { sender: account, token: "USDC", from_chain: "ethereum", recipient: zeroAddress }],
+    ["build_bridge_transfer_out", { account, token: "USDC", to_chain: "ethereum", recipient: zeroAddress }],
+  ]) {
+    const reply = await client.callTool({ name, arguments: { ...args, amount: "1" } });
+    assert.equal(reply.isError, true);
+    assert.match(reply.content[0].text, /zero address/);
+  }
+  assert.deepEqual(reads, []);
+});
+
+test("failed code reads cannot classify an address as an EOA or undeployed", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  ctx.client.getCode = async () => { throw new Error("RPC offline"); };
+  for (const [name, args] of [["get_account", { address: account }], ["search", { query: account }]]) {
+    assert.equal((await client.callTool({ name, arguments: args })).isError, true);
+  }
+  ctx.client.getCode = async () => undefined;
+  assert.equal(data(await client.callTool({ name: "get_account", arguments: { address: account } })).deployed, false);
+});
+
+test("search distinguishes missing records from outages and still finds a later match", async t => {
+  const ctx = new Ctx(MAINNET), client = await connect(t, ctx);
+  const query = "0x" + "ab".repeat(32);
+  let response = () => new Response(null, { status: 404 });
+  t.mock.method(globalThis, "fetch", async url => response(url.pathname));
+  const search = (q = query, type) => client.callTool({ name: "search", arguments: { query: q, type } });
+  assert.equal(data(await search()).kind, "none");
+  assert.equal(data(await search("42")).kind, "none");
+  for (const reply of [() => new Response(null, { status: 503 }), () => Response.json({}), () => { throw new Error("offline"); }]) {
+    response = reply;
+    assert.equal((await search()).isError, true);
+    assert.equal((await search("42")).isError, true);
+  }
+  response = path => path.includes("/transactions/") ? Response.json({ hash: query }) : new Response(null, { status: 503 });
+  assert.equal(data(await search()).kind, "transaction");
+  assert.equal((await search(query, "userOperation")).isError, true);
+  assert.equal((await search(account, "transaction")).isError, true);
+  response = () => Response.json({ hash: query, height: 42 });
+  assert.equal(data(await search("042", "block")).kind, "block");
+  assert.equal((await search("43", "block")).isError, true);
+  response = () => Response.json({ hash: "0x" + "cd".repeat(32) });
+  assert.equal((await search()).isError, true);
+});
+
+test("invalid account history pages cannot appear as empty histories", async t => {
+  const client = await connect(t, new Ctx(MAINNET));
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error: "unavailable" }));
+  for (const name of ["get_account_activity", "get_transactions", "get_transfers"]) {
+    assert.equal((await client.callTool({ name, arguments: { address: account } })).isError, true);
+  }
 });

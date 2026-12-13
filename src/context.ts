@@ -257,13 +257,13 @@ export class Ctx {
   }
 
   explorerTx(hash: string): string {
-    return `${this.config.endpoints.explorerUrl}/tx/${hash}`;
+    return `${this.config.endpoints.explorerUrl.replace(/\/$/, "")}/tx/${hash}`;
   }
   explorerOp(hash: string): string {
-    return `${this.config.endpoints.explorerUrl}/op/${hash}`;
+    return `${this.config.endpoints.explorerUrl.replace(/\/$/, "")}/op/${hash}`;
   }
   explorerAddress(addr: string): string {
-    return `${this.config.endpoints.explorerUrl}/address/${addr}`;
+    return `${this.config.endpoints.explorerUrl.replace(/\/$/, "")}/address/${addr}`;
   }
 }
 

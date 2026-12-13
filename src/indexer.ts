@@ -1,6 +1,8 @@
 import { isAddress, zeroAddress, type Address } from "viem";
 import type { Config } from "./config.js";
 
+export class ExplorerNotFound extends Error {}
+
 type Rec = Record<string, unknown>;
 
 /** Blockscout returns addresses as objects. */
@@ -35,6 +37,43 @@ function toBsType(v?: string): string | undefined {
   return m ? `ERC-${m[1]}` : v;
 }
 
+/** Default for explorer JSON: a page of 50 transactions can carry a block's worth of calldata, several MB as hex. */
+const MAX_EXPLORER_BYTES = 8 * 1024 * 1024;
+/** Error bodies are only quoted in part. */
+export const MAX_ERROR_BODY_BYTES = 16 * 1024;
+
+/**
+ * Read a response body of at most `maxBytes`, so a broken or hostile endpoint cannot make the server buffer an
+ * unbounded body until its timeout. Cancels the body when the limit is passed or the signal aborts.
+ */
+export async function readBoundedBody(res: Response, maxBytes: number, signal?: AbortSignal, label = "Response"): Promise<string> {
+  const reader = res.body?.getReader();
+  if (!reader) throw new Error(`${label} has no body`);
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  const cancelBody = () => { void reader.cancel().catch(() => {}); };
+  signal?.addEventListener("abort", cancelBody, { once: true });
+  try {
+    signal?.throwIfAborted();
+    for (;;) {
+      const { done, value } = await reader.read();
+      signal?.throwIfAborted();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > maxBytes) throw new Error(`${label} exceeds the byte limit`);
+      chunks.push(value);
+    }
+  } catch (error) {
+    cancelBody();
+    throw error;
+  } finally {
+    signal?.removeEventListener("abort", cancelBody);
+    reader.releaseLock();
+  }
+  // Match Response.json() and Response.text() when a UTF-8 byte order mark is present.
+  return new TextDecoder().decode(Buffer.concat(chunks, bytes));
+}
+
 /**
  * Read client for the Blockscout v2 API, including its account-abstraction
  * service. Balances returned here are display-only; callers re-read them
@@ -60,45 +99,28 @@ export class IndexerClient {
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     const res = await fetch(url, { redirect: "error", headers: { accept: "application/json" }, signal: requestSignal });
     if (!res.ok) {
+      if (res.status === 404) {
+        void res.body?.cancel().catch(() => {});
+        throw new ExplorerNotFound(`Explorer API ${path} returned HTTP 404`);
+      }
       if (maxBytes !== undefined) {
         void res.body?.cancel().catch(() => {});
         throw new Error(`Explorer API ${path} returned HTTP ${res.status}`);
       }
-      throw new Error(`Explorer API ${path} returned HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
+      // Only the start of an error body is shown, so a larger one is dropped rather than buffered.
+      const detail = await readBoundedBody(res, MAX_ERROR_BODY_BYTES, requestSignal).then(b => `: ${b.slice(0, 300)}`, () => "");
+      throw new Error(`Explorer API ${path} returned HTTP ${res.status}${detail}`);
     }
-    if (maxBytes === undefined) return (await res.json()) as Rec;
-    const reader = res.body?.getReader();
-    if (!reader) throw new Error("Explorer response has no body");
-    const chunks: Uint8Array[] = [];
-    let bytes = 0;
-    const cancelBody = () => { void reader.cancel().catch(() => {}); };
-    requestSignal.addEventListener("abort", cancelBody, { once: true });
-    try {
-      requestSignal.throwIfAborted();
-      for (;;) {
-        const { done, value } = await reader.read();
-        requestSignal.throwIfAborted();
-        if (done) break;
-        bytes += value.byteLength;
-        if (bytes > maxBytes) throw new Error("Explorer response exceeds the byte limit");
-        chunks.push(value);
-      }
-    } catch (error) {
-      cancelBody();
-      throw error;
-    } finally {
-      requestSignal.removeEventListener("abort", cancelBody);
-      reader.releaseLock();
-    }
-    return JSON.parse(Buffer.concat(chunks, bytes).toString("utf8")) as Rec;
+    const body = await readBoundedBody(res, maxBytes ?? MAX_EXPLORER_BYTES, requestSignal, "Explorer response");
+    return JSON.parse(body) as Rec;
   }
 
   /** Follow cursor pagination up to `max` items. */
-  private async getPaged(path: string, params: Rec, max: number, requireCompletePages = false, signal?: AbortSignal, onPage?: (items: Rec[]) => void): Promise<Rec[]> {
+  private async getPaged(path: string, params: Rec, max: number, requireCompletePages = false, signal?: AbortSignal, onPage?: (items: Rec[]) => void, pageBytes = 1024 * 1024): Promise<Rec[]> {
     const out: Rec[] = [];
     let cursor: Rec | undefined;
     const filters = Object.fromEntries(Object.entries(params).filter(([, value]) => value !== undefined));
-    const maxBytes = requireCompletePages || signal ? 1024 * 1024 : undefined;
+    const maxBytes = requireCompletePages || signal ? pageBytes : undefined;
     const visited = new Set<string>();
     for (let page = 0; page < 200 && out.length < max; page++) {
       const params = { ...cursor, ...filters };
@@ -199,19 +221,19 @@ export class IndexerClient {
   }
 
   async accountTransfers(address: string, max = 25) {
-    const raw = await this.getPaged(`/addresses/${address}/token-transfers`, {}, max);
+    const raw = await this.getPaged(`/addresses/${address}/token-transfers`, {}, max, true, undefined, undefined, MAX_EXPLORER_BYTES);
     return { total: undefined as number | undefined, items: raw.map(mapTransfer) };
   }
 
   /** User operations sent by this account. */
   async accountUserOpActivity(address: string, _direction?: string, max = 10) {
-    const raw = await this.getPaged("/proxy/account-abstraction/operations", { sender: address }, max);
+    const raw = await this.getPaged("/proxy/account-abstraction/operations", { sender: address }, max, true, undefined, undefined, MAX_EXPLORER_BYTES);
     return { total: undefined as number | undefined, items: raw.map(mapOpSummary) };
   }
 
   /** Plain transactions, where EOA activity appears. */
   async accountTransactions(address: string, _direction?: string, max = 10) {
-    const raw = await this.getPaged(`/addresses/${address}/transactions`, {}, max);
+    const raw = await this.getPaged(`/addresses/${address}/transactions`, {}, max, true, undefined, undefined, MAX_EXPLORER_BYTES);
     return { total: undefined as number | undefined, items: raw.map(mapTx) };
   }
 
@@ -261,8 +283,18 @@ export class IndexerClient {
   }
 
   async blockTransactions(hashOrNumber: string, max = 50) {
-    const raw = await this.getPaged(`/blocks/${hashOrNumber}/transactions`, {}, max);
-    return { total: undefined as number | undefined, items: raw.map(mapTx) };
+    // One extra entry shows whether the block has more. Once `max` entries have arrived, a failure while
+    // looking for it (a failed next page or a bad cursor) keeps them, reported as capped: more may exist.
+    // Fewer entries stay an error, since they could pass for a complete list.
+    const arrived: Rec[] = [];
+    let raw: Rec[];
+    try {
+      raw = await this.getPaged(`/blocks/${hashOrNumber}/transactions`, {}, max + 1, true, undefined, items => arrived.push(...items), MAX_EXPLORER_BYTES);
+    } catch (error) {
+      if (arrived.length < max) throw error;
+      return { truncated: true, items: arrived.slice(0, max).map(mapTx) };
+    }
+    return { truncated: raw.length > max, items: raw.slice(0, max).map(mapTx) };
   }
 
   async listBlocks(params: { max?: number } = {}) {

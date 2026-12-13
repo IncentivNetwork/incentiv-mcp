@@ -97,11 +97,11 @@ Replace the capitalized placeholders with your own choices. These prompts author
 
 > Send AMOUNT USDC to RECIPIENT and pay gas in USDC. Use a new request ID and check its status.
 
-Token-paid gas needs a nonzero gas allowance and sufficient daily budget in that token. Ask for `get_gas_payment_options` for a typical transfer estimate. For wallet transfers, swaps and agent links, choose an option with `wallet_supported: true`. Check your policy, balance and the live operation quote before proceeding. For `gas_token_unavailable`, choose a different gas token for a fresh operation. To replace a signed operation that still holds a nonce, follow [same-nonce recovery](wallet-storage.md#policy-and-recovery-commands) with the original request ID. Swaps need approved RPC trust, and both assets in your policy to run without exact-operation approval. Your AI app may ask for its own confirmation in addition to the wallet policy.
+Token-paid gas needs a nonzero gas allowance and sufficient daily budget in that token. Ask for `get_gas_payment_options` for a typical transfer estimate. For wallet transfers, swaps and agent links, choose an option with `wallet_supported: true`. Check your policy, balance and the live operation quote before proceeding. For `gas_token_unavailable`, choose a different gas token for a fresh operation. To replace a signed operation that still holds a nonce, follow [same-nonce recovery](wallet-storage.md#policy-and-recovery-commands) with the original request ID. Policy gas caps and daily budgets do not apply to a replacement you approve locally, so check the maximum gas cost it shows. Swaps need approved RPC trust, and both assets in your policy to run without exact-operation approval. Your AI app may ask for its own confirmation in addition to the wallet policy.
 
 #### Expired policy
 
-Check `reason` and `next_action` in `get_agent_wallet`. An enabled wallet with an expired policy reports `policy_expired`. If signing is also disabled, `wallet_disabled` takes priority and `next_action` still explains how to renew.
+Check `reason` and `next_action` in `get_agent_wallet`. An enabled wallet with an expired policy reports `policy_expired`. If signing is also disabled, `wallet_disabled` takes priority. `next_action` then says that signing is stopped and that renewing the policy re-enables signing.
 
 If a transfer or swap returns `policy_expired`, the wallet stops approval, signing and submission of the original operation. `wallet approve` cannot override expiry. For x402 payments, policy expiry is reported as `policy_denied`.
 
@@ -142,7 +142,7 @@ incentiv-mcp wallet restore --in /absolute/path/to/backup.json
 
 On Windows, use an absolute path such as `C:\Users\YOU\Documents\incentiv-backup.json`. Quote any path containing spaces. Disable works without network access or the administration password; it stops new signing and rebroadcast, but cannot revoke a transaction already submitted.
 
-Restore requires an empty wallet profile and starts disabled. The backup file itself needs no particular owner or permissions, so a copy from another computer, a USB drive or a sync folder restores as it is; its encryption and the recovery password protect it. Re-enable through setup only after disabling source copies. Never delete wallet files or credentials to force a restore or a new account. For a deliberately separate wallet, use the same profile on every command:
+Backup checks the written bytes and reads them back as restore would, including on USB drives or network shares that ignore file permissions on macOS and Linux. If verification fails, cleanup checks the file identity before attempting removal. A different file found at that path is left in place. On Windows, writing the backup still sets an owner-only ACL, which such drives can refuse; write it to an NTFS folder, then copy it. Restore requires an empty wallet profile and starts disabled. The backup file itself needs no particular owner or permissions, so a copy from another computer, a USB drive or a sync folder restores as it is; its encryption and the recovery password protect it. Re-enable through setup only after disabling source copies. Never delete wallet files or credentials to force a restore or a new account. For a deliberately separate wallet, use the same profile on every command:
 
 ```sh
 incentiv-mcp --wallet-profile second setup
@@ -157,7 +157,8 @@ The separate profile gets its own app connection. Default setup retains the orig
 | --- | --- |
 | `incentiv-mcp` is not found | Reopen the terminal after installation. Check `node --version` and your npm global executable path. |
 | Node certificate error | Use `node --use-system-ca /absolute/path/to/dist/index.js setup`. Never disable certificate verification. |
-| OS credentials unavailable | Unlock Keychain/Credential Manager or start an unlocked Linux Secret Service session, then rerun setup. |
+| OS credentials unavailable | Unlock Keychain/Credential Manager or start an unlocked Linux Secret Service session, then rerun setup. A prompt left unanswered for 20 seconds also returns `wallet_locked`; answer it and retry. |
+| `host_identity_unavailable` | Retry. In a Linux container, provide `/etc/machine-id` (or `/var/lib/dbus/machine-id`). Wallet files are unchanged. |
 | Network or bundler check failed | Run `incentiv-mcp wallet doctor`. Fix connectivity; never bypass an identity mismatch. |
 | Backup failed or setup stopped | Keep all wallet files. Rerun setup, choose to finish permissions/backup, and use a new backup filename. |
 | App cannot see the server | Restart it, check its MCP logs and generated absolute paths, then rerun setup to reconnect. |

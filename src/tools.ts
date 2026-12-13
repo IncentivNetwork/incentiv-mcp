@@ -1,3 +1,4 @@
+import { ExplorerNotFound } from "./indexer.js";
 import { operationLogRange } from "./userop-receipt.js";
 import { z } from "zod";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -13,6 +14,7 @@ import {
   formatUnits,
   http,
   isAddress,
+  zeroAddress,
   numberToHex,
   getAddress,
   parseUnits,
@@ -48,11 +50,12 @@ import {
   userOpFromJson,
   userOpToJson,
   BROADCAST_TIMEOUT_MS,
+  bundlerRpc,
   withBroadcastDeadline,
   waitForUserOp,
   type Call,
 } from "./userop.js";
-import { buildSwapCalls, planRoute, quoteRoute, DEFAULT_FEE_TIER } from "./swap.js";
+import { buildSwapCalls, planRoute, quoteRoute, DEFAULT_FEE_TIER, SWAP_DEADLINE_SECONDS } from "./swap.js";
 import { buildUnsignedTx, broadcastRawTx, isRawTransactionHex, signedTransactionDetails } from "./eoa.js";
 import {
   assertBridgeChainNames,
@@ -152,10 +155,15 @@ interface TransferArgs {
   salt?: string;
 }
 
+function transferRecipient(address: string): Address {
+  if (!isAddress(address)) throw new Error(`Recipient is not a valid address: ${address}`);
+  if (address === zeroAddress) throw new Error("Recipient cannot be the zero address");
+  return getAddress(address);
+}
+
 async function buildTransferCalls(ctx: Ctx, args: TransferArgs) {
   const account = ctx.resolveAccount(args.account);
-  if (!isAddress(args.to)) throw new Error(`Recipient is not a valid address: ${args.to}`);
-  const to = getAddress(args.to);
+  const to = transferRecipient(args.to);
   const { token, raw } = await parseTokenAmount(ctx, args.token, args.amount);
   const calls: Call[] =
     token.address === NATIVE
@@ -183,11 +191,19 @@ interface SwapArgs {
   salt?: string;
 }
 
+// BigInt treats an empty or whitespace-only string as zero, selecting the default account.
+function accountSalt(value: string): bigint {
+  if (!value.trim()) throw new Error("Provide a CREATE2 salt or omit it to use zero");
+  const salt = BigInt(value);
+  if (salt < 0n || salt >= 2n ** 256n) throw new Error("CREATE2 salt must fit in uint256");
+  return salt;
+}
+
 /** Parse the optional owner and salt used to deploy an account. */
 function deployArgs(ctx: Ctx, args: { owner?: string; salt?: string }): { owner?: Address; salt?: bigint } {
   return {
     owner: args.owner ? ctx.resolveAccount(args.owner) : undefined,
-    salt: args.salt !== undefined ? BigInt(args.salt) : undefined,
+    salt: args.salt !== undefined ? accountSalt(args.salt) : undefined,
   };
 }
 
@@ -207,8 +223,10 @@ async function buildSwapPlan(ctx: Ctx, args: SwapArgs, routeSymbol: (token: Toke
   const minOut = route.kind === "wrap" || route.kind === "unwrap" ? amountOut
     : (amountOut * (10_000n - slippageBps) + 9_999n) / 10_000n;
   const gasToken = args.gas_token ? await ctx.resolveToken(args.gas_token) : undefined;
-  const calls = buildSwapCalls(ctx, tokenIn, tokenOut, route, amountIn, minOut, account, true);
-  return { account, tokenIn, tokenOut, amountIn, amountOut, minOut, route, slippageBps, gasToken, calls };
+  // Router swaps revert after this deadline, still charging gas; wrapping and unwrapping have none.
+  const deadline = route.kind === "wrap" || route.kind === "unwrap" ? undefined : Math.floor(Date.now() / 1000) + SWAP_DEADLINE_SECONDS;
+  const calls = buildSwapCalls(ctx, tokenIn, tokenOut, route, amountIn, minOut, account, true, deadline === undefined ? undefined : BigInt(deadline));
+  return { account, tokenIn, tokenOut, amountIn, amountOut, minOut, route, slippageBps, gasToken, calls, deadline };
 }
 
 function describeEstimationError(e: unknown): string {
@@ -314,7 +332,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const address = ctx.resolveAccount(args.address);
       const [balance, code] = await Promise.all([
         ctx.client.getBalance({ address }),
-        ctx.client.getCode({ address }).catch(() => undefined),
+        ctx.client.getCode({ address }),
       ]);
       const hasCode = !!code && code !== "0x";
       return ok({
@@ -342,7 +360,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     },
     wrap(async (args: { owner: string; salt?: string }) => {
       const owner = ctx.resolveAccount(args.owner);
-      const salt = args.salt !== undefined ? BigInt(args.salt) : 0n;
+      const salt = args.salt !== undefined ? accountSalt(args.salt) : 0n;
       const account = await ctx.deriveSmartAccount(owner, salt);
       const [deployed, balance] = await Promise.all([
         ctx.isDeployed(account),
@@ -580,7 +598,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     "get_account_activity",
     {
       title: "Get account activity",
-      description: "Recent user operations (transactions) for the agent account or a given address, incoming and outgoing.",
+      description: "Recent user operations sent by the agent account or a given address (it is the operation sender). Incoming funds do not appear here; use get_transfers for tokens received and get_transactions for plain transactions.",
       inputSchema: {
         address: z.string().describe("Account address (0x...)"),
         limit: z.number().int().min(1).max(100).optional().describe("Max results (default 10)"),
@@ -902,15 +920,9 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const [block, fees] = await Promise.all([ctx.client.getBlock(), getFees(ctx)]);
       let bundlerOk = false;
       try {
-        const r = await fetch(cfg.endpoints.bundlerUrl, {
-          method: "POST",
-          redirect: "error",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_supportedEntryPoints", params: [] }),
-          signal: AbortSignal.timeout(8000),
-        });
-        const j = (await r.json()) as { result?: string[] };
-        bundlerOk = Array.isArray(j.result) && j.result.some((e) => e.toLowerCase() === cfg.identity.entryPoint.address.toLowerCase());
+        const entries = await bundlerRpc(ctx, "eth_supportedEntryPoints", [], AbortSignal.timeout(8000));
+        bundlerOk = Array.isArray(entries) && entries.some(e =>
+          typeof e === "string" && e.toLowerCase() === cfg.identity.entryPoint.address.toLowerCase());
       } catch {
         /* bundler unreachable */
       }
@@ -1008,7 +1020,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     "get_block",
     {
       title: "Get block",
-      description: "Look up a block by number or hash; optionally include its transactions.",
+      description: "Look up a block by number or hash; optionally include up to 50 transactions. Check transactions_available and transactions_truncated.",
       inputSchema: {
         block: z.string().describe("Block number or 0x hash (or 'latest')"),
         include_transactions: z.boolean().optional(),
@@ -1022,8 +1034,13 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         id = String((items[0] as Record<string, unknown>)?.number ?? "");
       }
       const block = await ctx.indexer.getBlock(id);
-      const txs = args.include_transactions ? (await ctx.indexer.blockTransactions(id)).items.map(screenTx) : undefined;
-      return ok({ block, transactions: txs });
+      if (!args.include_transactions) return ok({ block });
+      // Keep the list on the same block even if the canonical chain changes between reads.
+      const page = await ctx.indexer.blockTransactions(typeof block.hash === "string" && /^0x[0-9a-f]{64}$/i.test(block.hash) ? block.hash : id).catch(() => undefined);
+      return ok({
+        block, transactions: page?.items.map(screenTx) ?? [],
+        transactions_available: !!page, transactions_truncated: page?.truncated,
+      });
     }),
   );
 
@@ -1042,10 +1059,14 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const q = args.query.trim();
       const want = (k: string) => !args.type || args.type === k;
 
+      if (args.type && !/^0x[0-9a-fA-F]{64}$/.test(q) && !(args.type === "block" && /^\d+$/.test(q))) {
+        return err("A restricted search requires a 32-byte hash or, for a block, a block number.");
+      }
+
       // Classify an address by its code and the token registry.
       if (isAddress(q)) {
         const [code, token] = await Promise.all([
-          ctx.client.getCode({ address: getAddress(q) }).catch(() => undefined),
+          ctx.client.getCode({ address: getAddress(q) }),
           ctx.resolveToken(q).catch(() => undefined),
         ]);
         return ok({
@@ -1056,28 +1077,49 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         });
       }
 
+      // A failed lookup does not rule out a match. Still try the remaining kinds, since
+      // the account abstraction service and the main explorer can fail independently.
+      let incomplete = false;
+      async function lookup<T extends { hash: unknown }>(read: () => Promise<T>): Promise<T | undefined> {
+        try {
+          const result = await read();
+          if (/^\d+$/.test(q) && (!("number" in result) || String(result.number) !== q.replace(/^0+(?=\d)/, ""))) {
+            incomplete = true;
+            return;
+          }
+          if (typeof result.hash === "string" && /^0x[0-9a-f]{64}$/i.test(result.hash)
+            && (!q.startsWith("0x") || result.hash.toLowerCase() === q.toLowerCase())) return result;
+          incomplete = true;
+        } catch (error) {
+          if (!(error instanceof ExplorerNotFound)) incomplete = true;
+        }
+      }
+      const noMatch = () => incomplete
+        ? err("Explorer search was incomplete. Retry before assuming there is no match.")
+        : ok({ kind: "none", note: "No match in the requested explorer categories." });
+
       // A 32-byte hash may be a user operation, transaction, or block hash.
       if (/^0x[0-9a-fA-F]{64}$/.test(q)) {
         if (want("userOperation")) {
-          const op = await ctx.indexer.getUserOperation(q).catch(() => undefined);
+          const op = await lookup(() => ctx.indexer.getUserOperation(q));
           if (op?.hash) return ok({ kind: "userOperation", user_operation: screenOp(op), explorer: ctx.explorerOp(q) });
         }
         if (want("transaction")) {
-          const tx = await ctx.indexer.getTransaction(q).catch(() => undefined);
+          const tx = await lookup(() => ctx.indexer.getTransaction(q));
           if (tx?.hash) return ok({ kind: "transaction", transaction: screenTx(tx), explorer: ctx.explorerTx(q) });
         }
         if (want("block")) {
-          const block = await ctx.indexer.getBlock(q).catch(() => undefined);
+          const block = await lookup(() => ctx.indexer.getBlock(q));
           if (block?.hash) return ok({ kind: "block", block });
         }
-        return ok({ kind: "none", note: "No user operation, transaction, or block on Incentiv matches this hash." });
+        return noMatch();
       }
 
       // All digits: a block number.
       if (/^\d+$/.test(q) && want("block")) {
-        const block = await ctx.indexer.getBlock(q).catch(() => undefined);
+        const block = await lookup(() => ctx.indexer.getBlock(q));
         if (block?.hash) return ok({ kind: "block", block });
-        return ok({ kind: "none", note: `No block ${q} on Incentiv.` });
+        return noMatch();
       }
 
       // Otherwise a token symbol.
@@ -1151,6 +1193,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     extra: Record<string, unknown>,
     report: WormholeReport,
     deploy?: { owner?: Address; salt?: bigint },
+    nextStep = SIGNING_NOTE,
   ): Promise<ToolResult> => {
     let prepared;
     try {
@@ -1176,7 +1219,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       user_operation: userOpToJson(prepared.op),
       sign_hash: prepared.userOpHash,
       signing_scheme: "EIP-191 personal_sign over sign_hash by the account owner key",
-      next_step: SIGNING_NOTE,
+      next_step: nextStep,
     }));
   };
 
@@ -1261,10 +1304,13 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           receive_estimate: `${formatUnits(s.amountOut, s.tokenOut.decimals)} ${tokenLabel(s.tokenOut, displaySymbol(s.tokenOut, report, "receive_estimate"))}`,
           minimum_received: `${formatUnits(s.minOut, s.tokenOut.decimals)} ${displaySymbol(s.tokenOut, report, "minimum_received")} (slippage ${Number(s.slippageBps) / 100}%)`,
           route: s.route.description,
+          swap_deadline: s.deadline,
+          swap_deadline_utc: s.deadline === undefined ? undefined : new Date(s.deadline * 1000).toISOString(),
           warnings: warnings.length ? warnings : undefined,
         },
         report,
         deployArgs(ctx, args),
+        s.deadline === undefined ? SIGNING_NOTE : `${SIGNING_NOTE} The swap must be included before swap_deadline (${new Date(s.deadline * 1000).toISOString()}, ${SWAP_DEADLINE_SECONDS / 60} minutes after this build): after it the router reverts the swap ("Transaction too old") and the gas is still charged. If it has passed, build the swap again.`,
       );
     }),
   );
@@ -1287,6 +1333,8 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const raw = { ...args.user_operation };
       if (args.signature) raw.signature = args.signature;
       const op = userOpFromJson(raw);
+      // Refused locally before the bundler is contacted, so it is not reported as a bundler refusal of a possible retry.
+      if (!op.signature || op.signature === "0x") return { ...ok("user_operation has no signature. Sign sign_hash client-side first."), isError: true };
       const userOpHash = computeUserOpHash(op, cfg.identity.entryPoint.address, cfg.identity.chainId);
       let returnedHash;
       try {
@@ -1296,7 +1344,16 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           // The warning and hash are local. Only the bundler's own error text below needs screening.
           return { ...ok(`The bundler did not confirm submission. The operation may already have been submitted. Check ${userOpHash} before retrying.`), isError: true };
         }
-        return err(`Bundler rejected the operation: ${describeEstimationError(e)}`);
+        // A retry of an operation whose earlier send landed or is pending is refused too (AA25 invalid nonce, or a
+        // replacement refusal for the same sender and nonce). The hash and caveat are local, so they stay visible
+        // when screening withholds the bundler's text, and the agent checks before rebuilding with a new nonce.
+        return { ...ok(screening.fields({
+          status: "Bundler rejected the operation",
+          user_op_hash: userOpHash,
+          explorer: ctx.explorerOp(userOpHash),
+          bundler_error: describeEstimationError(e),
+          next_step: "The bundler refused this attempt. If this same signed operation was sent before, that earlier send may already be pending or included, which is why a retry is refused (for example AA25 invalid account nonce, or replacement underpriced). Check user_op_hash with get_user_operation before rebuilding: a rebuilt operation takes a new nonce and would execute as well. Otherwise fix the cause and build the operation again.",
+        }, ["bundler_error"])), isError: true };
       }
       if (returnedHash === undefined) {
         return { ...ok(`Submission was not acknowledged. Check ${userOpHash} before retrying.`), isError: true };
@@ -1333,8 +1390,9 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const from = ctx.resolveAccount(args.from);
       if (!isAddress(args.to)) throw new Error(`Not a valid address: ${args.to}`);
       const value = parseAmount(args.value ?? "0", 18, true);
-      const data = (args.data ?? "0x") as Hex;
-      const tx = await buildUnsignedTx(ctx, from, { to: getAddress(args.to), value, data });
+      const data = args.data ?? "0x";
+      if (!/^0x(?:[0-9a-fA-F]{2})*$/.test(data)) throw new Error("Calldata must be 0x-prefixed hex with two digits per byte");
+      const tx = await buildUnsignedTx(ctx, from, { to: getAddress(args.to), value, data: data as Hex });
       return ok({
         action: "TRANSACTION",
         unsigned_transaction: tx,
@@ -1435,7 +1493,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     },
     wrap(async (args: { token: string; from_chain: string; amount: string; sender: string; recipient?: string }) => {
       const sender = ctx.resolveAccount(args.sender);
-      const recipient = ctx.resolveAccount(args.recipient ?? args.sender);
+      const recipient = transferRecipient(args.recipient ?? args.sender);
       const from = args.from_chain.trim().toLowerCase();
       if (from === "incentiv") {
         return err(
@@ -1495,7 +1553,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       recipient: string; gas_token?: string; owner?: string; salt?: string;
     }) => {
       const account = ctx.resolveAccount(args.account);
-      const recipient = ctx.resolveAccount(args.recipient);
+      const recipient = transferRecipient(args.recipient);
       const route = findRoute(cfg, args.token, args.to_chain);
       const raw = parseAmount(args.amount, route.decimals);
       const chain = REMOTE_CHAINS[route.chain];

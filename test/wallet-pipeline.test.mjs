@@ -10,6 +10,7 @@ import { readBackupFile } from "../src/wallet/files.ts";
 import { Journal, digest } from "../src/wallet/journal.ts";
 import { backupWallet, restoreWallet, migrateWallet } from "../src/wallet/backup.ts";
 import { WalletStore } from "../src/wallet/store.ts";
+import { replacementNotice } from "../src/wallet/cli.ts";
 import { MAINNET } from "../src/config.ts";
 import { unlockWallet } from "../src/wallet/keystore.ts";
 import { RpcDisagreementError, WalletError } from "../src/wallet/errors.ts";
@@ -985,6 +986,24 @@ test("journal tampering and missing history fail closed without overwriting evid
   const corrupt = JSON.stringify(data); await writeFile(path, corrupt);
   await assert.rejects(f.service.send("transfer", args(randomUUID())), { code: "wallet_recovery_required" });
   assert.equal(await readFile(path, "utf8"), corrupt);
+});
+
+// Documented exemption: a locally reviewed replacement is a rescue path, so policy gas caps and daily budgets do not
+// block it, and the review prompt says so and shows its maximum gas cost.
+test("a reviewed replacement is exempt from policy gas caps and daily budgets and the prompt says so", async t => {
+  const f = await fixture(t), id = randomUUID();
+  await f.service.send("transfer", args(id));
+  const tight = { ...structuredClone(limits), maxGasCostWei: "1", maxFeePerGas: "1",
+    tokens: { native: { perTransaction: "1", daily: "1", exposure: "10000000", gasPayment: "1" } } };
+  delete tight.gasPayment;
+  await f.store.session(async s => { await s.savePolicy({ ...s.envelope.policy, limits: tight }); });
+  const record = (await f.service.reviewReplacement(id)).records[0];
+  assert.ok(BigInt(record.replacement.maxGasCost) > 1n);
+  const notice = replacementNotice(record);
+  assert.match(notice, /maxGasCostWei, maxFeePerGas, maxGasUnits, gasPayment\) and daily budgets do not apply/);
+  assert.ok(notice.includes(`up to ${record.replacement.maxGasCost} wei of gas`));
+  assert.equal((await f.service.replace(id, password, digest(record))).status, "superseding");
+  assert.equal(f.submissions.length, 2);
 });
 
 test("reviewed same-nonce replacement retains reservations until its receipt and cannot resend the original", async t => {

@@ -1,3 +1,4 @@
+import { readBoundedBody } from "./indexer.js";
 import { agentRegistryAbi, registryPinsMatch, REGISTRY_IMPLEMENTATION_SLOT } from "./agent-registry.js";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -54,6 +55,10 @@ export function deriveSmartAccount(cfg: Config, owner: Address, salt = 0n): Addr
 
 export type RpcRequest = (url: string, method: string, params: unknown[]) => Promise<unknown>;
 
+// Verification reads one value at a time (bytecode, genesis block without full transactions,
+// or a small scalar/ABI result). Bound decoded bytes even when an endpoint streams or compresses them.
+const MAX_VERIFICATION_RESPONSE_BYTES = 1024 * 1024;
+
 class RpcUnavailable extends Error {}
 async function rpcRequest(url: string, method: string, params: unknown[], signal?: AbortSignal): Promise<unknown> {
   // These are verification reads only. Retry transient transport failures, never
@@ -63,16 +68,17 @@ async function rpcRequest(url: string, method: string, params: unknown[], signal
     let reason = "invalid RPC response", retry = false;
     try {
       const timeout = AbortSignal.timeout(20_000);
+      const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
       const response = await fetch(url, {
         redirect: "error", method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: requestSignal,
       });
       if (!response.ok) {
         reason = `HTTP ${response.status}`;
         retry = [408, 429, 500, 502, 503, 504].includes(response.status);
         await response.body?.cancel().catch(() => {});
       } else {
-        const body = await response.json() as { result?: unknown; error?: { code?: number } } | null;
+        const body = JSON.parse(await readBoundedBody(response, MAX_VERIFICATION_RESPONSE_BYTES, requestSignal)) as { result?: unknown; error?: { code?: number } } | null;
         if (body && !body.error && body.result !== undefined) return body.result;
         const code = body?.error?.code;
         if (typeof code === "number" && Number.isSafeInteger(code)) {

@@ -8,7 +8,7 @@ import { authenticateWallet, manifestApproval, parseEnvelope, sealWallet, unlock
 import { authorize, scrypt, type Limits } from "./policy.js";
 import { digest, Journal, journalApprovesManifest, journalApprovesNetwork, journalSchema, ownsNonce, type JournalData } from "./journal.js";
 import { implementationReview, prepareImplementationUpgrade } from "./implementation.js";
-import { readBackupFile, readPrivate, writeNew } from "./files.js";
+import { readBackupFile, writeNew } from "./files.js";
 import { assertPortablePolicy, type WalletStore, type WalletSession } from "./store.js";
 
 const b64 = (size: number) => z.string().refine(s => Buffer.from(s, "base64").length === size && Buffer.from(s, "base64").toString("base64") === s);
@@ -70,18 +70,23 @@ export async function backupWallet(config: Config, store: WalletStore, out: stri
       cipher.setAAD(Buffer.from(canonicalJson(header)));
       const bundle = { header, ciphertext: Buffer.concat([cipher.update(plaintext), cipher.final()]).toString("base64"), tag: cipher.getAuthTag().toString("base64") };
       const verified = await decrypt(config, bundle, recovery); verified.wrappingKey.fill(0);
-      await s.assertOwned(); await writeNew(out, canonicalJson(bundle));
-      // Verify the committed bytes, not merely the in-memory bundle.
-      const written = await readPrivate(out, 24 * 1024 * 1024);
-      try { const reloaded = await decrypt(config, JSON.parse(written.toString("utf8")), recovery); reloaded.wrappingKey.fill(0); }
-      finally { written.fill(0); }
+      const serialized = canonicalJson(bundle);
+      await s.assertOwned();
+      await writeNew(out, serialized, {
+        discardOnError: true,
+        // An older backup can decrypt with the same password. Require the exact bytes we wrote.
+        verify: async () => { (await readBackup(config, out, recovery, serialized)).wrappingKey.fill(0); },
+      });
     } finally { key.fill(0); plaintext.fill(0); }
   });
 }
 
-async function readBackup(config: Config, input: string, recovery: Buffer) {
+async function readBackup(config: Config, input: string, recovery: Buffer, expected?: string) {
   const bytes = await readBackupFile(input, 24 * 1024 * 1024);
   try {
+    if (expected !== undefined && !bytes.equals(Buffer.from(expected))) {
+      throw new WalletError("backup_authentication_failed", "Backup contents changed during verification");
+    }
     let bundle: unknown;
     try { bundle = JSON.parse(bytes.toString("utf8")); } catch { throw new WalletError("backup_authentication_failed", "Invalid encrypted backup"); }
     return await decrypt(config, bundle, recovery);

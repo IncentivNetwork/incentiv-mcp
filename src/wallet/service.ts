@@ -20,7 +20,7 @@ import { MIN_SWAP_REMAINING_SECONDS, REORG_MARGIN_BLOCKS, SWAP_DEADLINE_SECONDS,
 import { hostIdentity, isCommittedWriteError } from "./files.js";
 import type { JournalData, Probe } from "./journal.js";
 import { validateOperation } from "./validate.js";
-import { httpsTransport, sentNothing, X402RequestCancelled, type HttpRequest, type HttpResponse, type HttpTransport } from "../x402/http.js";
+import { httpsTransport, unsentError, sentNothing, X402RequestCancelled, type HttpRequest, type HttpResponse, type HttpTransport } from "../x402/http.js";
 import { incentivX402, listingExtensions, listingToSend, parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, PAYMENT_SIGNATURE_TEMPLATE, sizeRequirements, settlement, x402Config, X402_NETWORK, X402_SCHEME, type PaymentExtensions, type PaymentRequirements, type SettleResponse } from "../x402/protocol.js";
 import { MAX_RESPONSE_BYTES, recordedUrl, responseContent, unpaidContent, usdcAmount, USDC_DECIMALS, x402Request, type X402Request } from "../x402/request.js";
 
@@ -650,7 +650,8 @@ export class WalletService {
         if (!record.deadline || record.deadline > now + MIN_SWAP_REMAINING_SECONDS) return;
         if (record.intent.kind === "link_agent") throw new WalletError("registry_approval_expired", "Portal approval expired or is too close to expiry. Obtain a fresh Portal approval and use a new request ID");
         if (retryingReview) await requireFreshReview(record, "The swap deadline passed or is too close");
-        throw new WalletError("validation_failed", "Operation deadline is too close. Nothing was signed");
+        // Also reached after signRaw: the signature is discarded before it is journaled or relayed.
+        throw new WalletError("validation_failed", "Operation deadline is too close. No signature was sent or recorded");
       };
       const refuseChangedAccount = async (record: OperationRecord): Promise<never> => {
         if (!retryingReview) throw new WalletError("validation_failed", journal.saved(record)
@@ -1094,7 +1095,7 @@ export class WalletService {
       if (x402Violations(policy.limits, req.origin, ZERO_ADDRESS, "0").includes("x402_origin_not_allowed")) throw new WalletError("policy_denied", "Local wallet policy does not allow this site for x402, so nothing was sent");
       return siteListed(policy.limits);
     };
-    let listedAtSend = false;
+    let listedAtSend = false, wrote = false;
     let writeSession: Promise<void> | undefined;
     // Start connecting under the initial policy. Release that session before taking the short write-time lock.
     const authorized = this.store.session(async s => {
@@ -1105,7 +1106,7 @@ export class WalletService {
         assertX402Active(signal);
         writeSession = this.store.session(async current => {
           listedAtSend = await checkPolicy(current);
-          write();
+          wrote = true; write();
         });
         await writeSession;
       };
@@ -1114,9 +1115,11 @@ export class WalletService {
       return { pending };
     });
     const { pending } = await authorized;
-    const result = await pending;
+    const answer = await pending;
     // An answer can arrive while the write-time session still holds the wallet lock, so let it release first.
-    await writeSession?.catch(() => undefined);
+    // A refusal before the write is the outcome, whatever the transport returned.
+    const refusal = await writeSession?.then(() => undefined, (error: unknown) => ({ error: unsentError(error) }));
+    const result = refusal && !wrote ? refusal : answer;
     if ("error" in result && result.error instanceof WalletError) throw result.error;
     const postActed = req.method === "POST" ? " The resource may already have acted on the POST. Check before sending it again." : "";
     // Only a valid x402 challenge shows the resource did not act on a POST; a plain or cut-off 402 does not.
@@ -1237,8 +1240,8 @@ export class WalletService {
           continue;
         }
         const { request, authorize, complete, busy } = phase.dispatch as X402Dispatch;
-        let writeSession: Promise<void> | undefined;
-        const outcome = await this.http({
+        let writeSession: Promise<void> | undefined, wrote = false;
+        const answer = await this.http({
           ...request, authorizeWrite: write => {
             let entered = false;
             writeSession = authenticated(async (s, journal) => {
@@ -1250,7 +1253,7 @@ export class WalletService {
               if (flightExpired(flight)) throw claimLost();
               assertX402Active(request.signal);
               checkDeadline();
-              write();
+              wrote = true; write();
             }).catch((error: unknown) => {
               // A lock held elsewhere stopped only this send. Earlier phases may already have signed a payment.
               if (!entered && error instanceof WalletLockBusyError) throw new WalletLockBusyError(X402_WRITE_BUSY);
@@ -1259,8 +1262,10 @@ export class WalletService {
             return writeSession;
           },
         }).then(response => ({ response }), (error: unknown) => ({ error }));
-        // A fast seller can answer before the write-time session has released its lock.
-        await writeSession?.catch(() => undefined);
+        // A fast seller can answer before the write-time session has released its lock. If that session refused
+        // before writing, its refusal is the outcome whatever the transport returned: the seller never got the payment.
+        const refusal = await writeSession?.then(() => undefined, (error: unknown) => ({ error: unsentError(error) }));
+        const outcome: HttpOutcome = refusal && !wrote ? refusal : answer;
         phase = await this.completeX402Dispatch(() => {
           let entered = false;
           return authenticated((s, journal) => {
@@ -1917,6 +1922,8 @@ export class WalletService {
       const reason = !policy.configured ? "policy_not_configured" : disabled ? "wallet_disabled"
         : expired ? "policy_expired" : "operation_required_for_gas_estimate";
       const nextAction = !policy.configured ? "Run incentiv-mcp setup in your own terminal"
+        // A stop outranks expiry in reason, so guidance names it rather than steering the user into clearing it silently.
+        : disabled && expired ? "Signing is stopped (emergency stop or disabled) and the policy has expired. Renewing the expired policy in your terminal with incentiv-mcp wallet policy configure or incentiv-mcp setup re-enables signing, so do it only if you mean to resume signing."
         : expired ? "Renew the expired policy in your terminal with incentiv-mcp wallet policy configure or rebuild permissions with incentiv-mcp setup. Saving the renewed policy enables signing."
         : disabled ? "Run incentiv-mcp setup to review permissions, back up and re-enable"
         : "Provide a transfer or swap intent to check exact transfer-plus-gas readiness";

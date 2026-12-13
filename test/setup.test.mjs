@@ -68,14 +68,14 @@ test("generated permissions match real transfer, paymaster, wrap and swap select
 });
 
 test("guided policy requires RPC trust, corrects invalid input and includes gas in user-entered daily budgets", async () => {
-  const replies = ["", "bad-address", recipient, "y", "y", "1", "0.5", "100", "1000", "20", "10.1234567", "10", "11", "100", "1", "20", "n", "n", "n"];
+  const replies = ["", "bad-address", "0x" + "0".repeat(40), recipient, "y", "y", "1", "0.5", "100", "1000", "20", "10.1234567", "10", "11", "100", "1", "20", "n", "n", "n"];
   const messages = [];
   const { limits: policy } = await promptPolicy(MAINNET, async ref => ref === "CENT" ? native : usdc, async () => { assert.ok(replies.length); return replies.shift(); }, message => messages.push(message));
   assert.equal(policy.tokens[usdc.address].daily, "11000000");
   assert.equal(policy.tokens[usdc.address].perTransaction, "10000000");
   assert.equal(policy.tokens[usdc.address].gasPayment, "1000000");
   assert.deepEqual(policy.trustedRpcOrigins, ["https://rpc.incentiv.io"]);
-  assert.equal(policy.recipients.mode, "allowlist");
+  assert.deepEqual(policy.recipients, { mode: "allowlist", addresses: [recipient] });
   assert.ok(messages.some(message => message.includes("Daily budget must cover")));
   const rejected = ["", "", "y", "n"];
   await assert.rejects(promptPolicy(MAINNET, async ref => ref === "CENT" ? native : usdc, async () => rejected.shift(), () => {}), { code: "policy_denied" });
@@ -577,7 +577,7 @@ test("registry setup deduplicates parent addresses after case normalization", as
 
 test("guided policy offers x402 only with USDC, and records its cap, sites and sellers", async () => {
   const seller = "0x16e43840d8D79896A389a3De85aB0B0210C05685";
-  const replies = ["", recipient, "y", "y", "1", "100", "1000", "20", "10", "100", "1000", "20", "20", "n", "n", "y", "0", "20", "0.05", "http://api.example.com", "https://api.example.com/path", "https://API.Example.com:443, https://data.example.org/", seller.toLowerCase()];
+  const replies = ["", recipient, "y", "y", "1", "100", "1000", "20", "10", "100", "1000", "20", "20", "n", "n", "y", "0", "20", "0.05", "http://api.example.com", "https://api.example.com/path", "https://API.Example.com:443, https://data.example.org/", "0x" + "0".repeat(40), seller.toLowerCase()];
   const messages = [];
   const { limits: policy } = await promptPolicy(MAINNET, async ref => ref === "CENT" ? native : usdc, async () => { assert.ok(replies.length); return replies.shift(); }, message => messages.push(message));
   assert.deepEqual(policy.x402, { origins: { mode: "allowlist", origins: ["https://api.example.com", "https://data.example.org"] }, payTo: { mode: "allowlist", addresses: [seller] }, maxPerPayment: "50000" });
@@ -646,11 +646,20 @@ test("setup says why x402 stays off instead of skipping it silently", async () =
 test("setup keeps x402 off when its limits would refuse every payment, and warns when only native gas can pay", async () => {
   const told = [], tell = text => told.push(text), refuse = async () => { throw new Error("must not ask"); };
   const usdc = MAINNET.manifest.canonicalTokens.USDC.address;
-  const limits = (u, native) => ({ tokens: { [usdc]: { perTransaction: "50000", daily: "1000000", exposure: "1000000", gasPayment: String(X402_MIN_USDC_GAS), ...u }, ...(native ? { native: { perTransaction: "0", daily: "0", exposure: "0", gasPayment: native } } : {}) } });
+  const limits = (u, native) => ({ maxBatchCalls: 2, tokens: { [usdc]: { perTransaction: "50000", daily: "1000000", exposure: "1000000", gasPayment: String(X402_MIN_USDC_GAS), ...u }, ...(native ? { native: { perTransaction: "0", daily: native, exposure: native, gasPayment: native } } : {}) } });
   for (const u of [{ gasPayment: "20000" }, { perTransaction: "10000", daily: "20000" }]) {
     assert.equal(await promptX402(MAINNET, limits(u, "0"), refuse, tell), undefined, JSON.stringify(u));
     assert.match(told.pop(), /Every x402 payment would be refused/);
   }
+  for (const field of ["daily", "exposure"]) {
+    const blocked = limits({ gasPayment: "0" }, "1000000000000000000");
+    blocked.tokens.native[field] = "0";
+    assert.equal(await promptX402(MAINNET, blocked, refuse, tell), undefined);
+    assert.match(told.pop(), /Every x402 payment would be refused/);
+  }
+  await promptX402(MAINNET, { ...limits({}, "0"), maxBatchCalls: 1 }, refuse, tell);
+  await promptX402(MAINNET, limits({ exposure: String(X402_MIN_USDC_GAS) }, "0"), refuse, tell);
+  await promptX402(MAINNET, limits({ exposure: "0" }, "100"), refuse, tell);
   // With a native gas allowance, x402 is still offered, with a warning that USDC can't pay its gas.
   const answers = ["n"], ask = async () => answers.shift();
   assert.equal(await promptX402(MAINNET, limits({ gasPayment: "20000" }, "1000000000000000000"), ask, tell), undefined);
@@ -661,7 +670,7 @@ test("setup asks again when a list is longer than the policy allows, instead of 
   const many = n => Array.from({ length: n }, (_, i) => `0x${(i + 1).toString(16).padStart(40, "0")}`);
   const sites = n => Array.from({ length: n }, (_, i) => `https://s${i}.example.com`);
   const usdc = MAINNET.manifest.canonicalTokens.USDC.address;
-  const limits = { tokens: { [usdc]: { perTransaction: "1000000", daily: "10000000", exposure: "10000000", gasPayment: "1000000" } } };
+  const limits = { maxBatchCalls: 2, tokens: { [usdc]: { perTransaction: "1000000", daily: "10000000", exposure: "10000000", gasPayment: "1000000" } } };
   const told = [], tell = text => told.push(text);
   const replies = ["y", "", sites(MAX_POLICY_LIST + 1).join(","), sites(2).join(","), many(MAX_POLICY_LIST + 1).join(","), many(MAX_POLICY_LIST).join(",")];
   const x402 = await promptX402(MAINNET, limits, async () => { assert.ok(replies.length); return replies.shift(); }, tell);
@@ -695,7 +704,7 @@ test("setup refuses the agent's own account as its Portal parent", async () => {
 test("setup asks again for an origin longer than the policy allows, instead of failing after every answer", async () => {
   const told = [], tell = text => told.push(text);
   const usdc = MAINNET.manifest.canonicalTokens.USDC.address;
-  const limits = { tokens: { [usdc]: { perTransaction: "50000", daily: "1000000", exposure: "1000000", gasPayment: String(X402_MIN_USDC_GAS) } } };
+  const limits = { maxBatchCalls: 2, tokens: { [usdc]: { perTransaction: "50000", daily: "1000000", exposure: "1000000", gasPayment: String(X402_MIN_USDC_GAS) } } };
   const long = `https://${`${"a".repeat(60)}.`.repeat(5)}com`;
   const answers = ["y", "0.05", long, "https://api.example.com", ""], ask = async () => answers.shift();
   const x402 = await promptX402(MAINNET, limits, ask, tell);
@@ -761,6 +770,10 @@ test("an expired, emergency-disabled wallet reports the stop and requires review
   await f.store.disable();
   const status = await f.service.get();
   assert.equal(status.reason, "wallet_disabled");
+  // Renewal clears the stop, so the guidance must say so rather than read like plain expiry.
+  assert.match(status.next_action, /Signing is stopped/);
+  assert.match(status.next_action, /wallet policy configure.*incentiv-mcp setup re-enables signing.*only if you mean to resume/);
+  assert.doesNotMatch(status.next_action, /Saving the renewed policy enables signing/);
   const reconnect = interaction(["1"], "unused");
   await setupWallet(f.service, f.root, reconnect.io);
   assert.match(reconnect.output.join(" "), /Signing is disabled/);

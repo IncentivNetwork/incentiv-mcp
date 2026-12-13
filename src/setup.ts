@@ -35,7 +35,9 @@ async function checkCredentials() {
   const name = `probe-${randomUUID()}`, value = randomBytes(32);
   let created = false;
   try {
-    await credentials.create(name, value); created = true;
+    // No wallet lock is held here, so wait for an unlock prompt as before. A timed-out probe write could still land
+    // later and leave the probe credential behind.
+    await credentials.create(name, value, { wait: true }); created = true;
   } finally {
     value.fill(0);
     if (created) await credentials.remove(name);

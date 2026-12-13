@@ -1,5 +1,5 @@
 import { agentRegistryAbi, AGENT_LINK_MIN_SECONDS, AGENT_LINK_REQUEST_SECONDS, assertAgentSignature, assertNotUnlink, assertRegistryApproved, freshBlockTime, hasRegistryEvent, linkBlocker, parentBlocker, readAgentLinkDigest, isContractRejection, isRegistryIntent, isTransportFailure, registryApprovalSchema, registryCall, registryCapability, registryRevertCode, registryStatus, verifyRegistryDeployment, verifyRegistryIntent } from "../agent-registry.js";
-import { BaseError, createPublicClient, decodeEventLog, decodeFunctionData, encodeFunctionData, getAddress, http, isAddress, keccak256, parseAbiItem, parseUnits, type Address, type Hex, type PublicClient } from "viem";
+import { BaseError, createPublicClient, decodeEventLog, decodeFunctionData, encodeFunctionData, getAddress, http, isAddress, zeroAddress, keccak256, parseAbiItem, parseUnits, type Address, type Hex, type PublicClient } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { Ctx, type TokenInfo } from "../context.js";
 import { accountAbi, accountFactoryAbi, dexFactoryAbi, dexPoolAbi, entryPointAbi, erc20Abi, quoterAbi, swapRouterAbi, transferGateAbi } from "../abi.js";
@@ -126,7 +126,7 @@ export class WalletChain {
     const amount = exactAmount(String(kind === "transfer" ? args.amount : args.amount_in), token.decimals);
     const base = { intentSchemaVersion: 1 as const, kind, token: token.address, amount: amount.toString(), gasToken: gas.address, slippageBps: kind === "swap" ? Number(args.slippage_bps ?? 50) : 0, feeTier: kind === "swap" ? Number(args.fee_tier ?? 3000) : 3000 };
     if (kind === "transfer") {
-      if (!isAddress(String(args.to))) throw new WalletError("validation_failed", "Invalid recipient");
+      if (!isAddress(String(args.to)) || String(args.to) === zeroAddress) throw new WalletError("validation_failed", "Invalid recipient");
       return { ...base, to: getAddress(String(args.to)).toLowerCase() };
     }
     const output = await this.token(String(args.token_out));

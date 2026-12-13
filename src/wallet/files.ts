@@ -1,4 +1,4 @@
-import { constants } from "node:fs";
+import { constants, type BigIntStats } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rename, stat, unlink } from "node:fs/promises";
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -141,16 +141,25 @@ export async function syncDirectory(path: string): Promise<void> {
   } finally { await handle.close(); }
 }
 
-export async function writeNew(path: string, bytes: Buffer | string, { discardOnError = false } = {}): Promise<void> {
+export async function writeNew(path: string, bytes: Buffer | string, { discardOnError = false, verify }: { discardOnError?: boolean; verify?: () => Promise<void> } = {}): Promise<void> {
   const handle = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW), 0o600);
+  let created: BigIntStats | undefined;
   try {
     try {
+      if (discardOnError) created = await handle.stat({ bigint: true });
       if (process.platform === "win32") await windows("protect", [path]);
       await handle.writeFile(bytes); await handle.sync();
     } finally { await handle.close(); }
     await syncDirectory(dirname(path));
+    await verify?.();
   } catch (error) {
-    if (discardOnError) await unlink(path).catch(() => {});
+    // A sync client may have replaced the destination while verification was in progress.
+    if (created) {
+      const current = await lstat(path, { bigint: true }).catch(() => undefined);
+      if (current?.isFile() && current.dev === created.dev && current.ino === created.ino) {
+        await unlink(path).catch(() => {});
+      }
+    }
     throw error;
   }
 }
@@ -279,21 +288,29 @@ export async function removeOwned(path: string): Promise<void> {
 }
 
 let hostPromise: Promise<string> | undefined;
+/**
+ * Part of every lock and flight owner record, so the value for a machine must never change. Only a success is
+ * cached: one slow or failed lookup must not keep every later session from taking the lock.
+ */
 export function hostIdentity(): Promise<string> {
+  const unavailable = () => new WalletError("host_identity_unavailable", "Cannot read this computer's identity, which wallet locks use. No wallet data was changed; retry, and on Linux make sure /etc/machine-id exists");
   return hostPromise ??= (async () => {
-    if (process.platform === "win32") return windows("host");
-    if (process.platform === "linux") {
-      const { readFile } = await import("node:fs/promises");
-      return (await readFile("/etc/machine-id", "utf8")).trim();
-    }
-    if (process.platform === "darwin") {
-      const { stdout } = await promisify(execFile)("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], { timeout: 10_000 });
-      const id = stdout.match(/"IOPlatformUUID"\s*=\s*"([^"]+)"/)?.[1];
-      if (id) return id;
-    }
-    throw new WalletError("wallet_recovery_required", "Cannot establish the local host identity");
-  })().then((id) => {
-    if (!id || id.length > 256) throw new WalletError("wallet_recovery_required", "Invalid local host identity");
+    let id: string | undefined;
+    try {
+      if (process.platform === "win32") id = await windows("host");
+      else if (process.platform === "linux") {
+        const { readFile } = await import("node:fs/promises");
+        // Slim containers often lack /etc/machine-id but keep the D-Bus copy; systemd links the two.
+        for (const path of ["/etc/machine-id", "/var/lib/dbus/machine-id"]) {
+          id = await readFile(path, "utf8").then(text => text.trim(), error => { if (isMissing(error)) return undefined; throw error; });
+          if (id) break;
+        }
+      } else if (process.platform === "darwin") {
+        const { stdout } = await promisify(execFile)("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], { timeout: 10_000 });
+        id = stdout.match(/"IOPlatformUUID"\s*=\s*"([^"]+)"/)?.[1];
+      }
+    } catch { throw unavailable(); }
+    if (!id || id.length > 256) throw unavailable();
     return `${process.platform}:${id}`;
-  });
+  })().catch(error => { hostPromise = undefined; throw error; });
 }

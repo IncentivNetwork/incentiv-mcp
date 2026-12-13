@@ -44,7 +44,16 @@ export const NOT_SENT = Symbol("x402.notSent");
 export class X402RequestCancelled extends WalletError {
   constructor() { super("x402_request_failed", "The caller cancelled before the request was sent"); }
 }
-export const sentNothing = (error: unknown) => typeof error === "object" && error !== null && (error as { [NOT_SENT]?: boolean })[NOT_SENT] === true;
+// An authorization callback can reject with a frozen error. Preserve typed refusals without
+// throwing from the request error handler when the error cannot carry a symbol.
+const immutableUnsent = new WeakSet<object>();
+export function unsentError(error: unknown) {
+  const failure = typeof error === "object" && error !== null ? error : new Error("Request authorization failed");
+  try { Object.defineProperty(failure, NOT_SENT, { value: true }); }
+  catch { immutableUnsent.add(failure); }
+  return failure;
+}
+export const sentNothing = (error: unknown) => typeof error === "object" && error !== null && (immutableUnsent.has(error) || (error as { [NOT_SENT]?: boolean })[NOT_SENT] === true);
 
 const v4 = new BlockList();
 for (const [net, prefix] of [["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24], ["192.88.99.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["198.51.100.0", 24], ["203.0.113.0", 24], ["224.0.0.0", 4], ["240.0.0.0", 4]] as const) v4.addSubnet(net, prefix, "ipv4");
@@ -138,6 +147,9 @@ export const httpsTransport: HttpTransport = (req) => new Promise((resolve, reje
   const timeout = req.timeoutMs ?? 60_000;
   let finishInterrupted: (() => void) | undefined;
   const call = httpsRequest(url, { method: req.method, headers, agent: directAgent, lookup: publicLookup, timeout }, res => {
+    // Node parses a response as soon as the socket exists. One that comes before the write answers a request the
+    // server never received, so its settlement claims are not evidence; the request counts as never sent.
+    if (!writing) { res.destroy(); return failUnsent(new Error("The resource answered before the request was sent")); }
     const chunks: Buffer[] = [];
     let size = 0, truncated = false;
     res.on("data", (chunk: Buffer) => {
@@ -190,10 +202,17 @@ export const httpsTransport: HttpTransport = (req) => new Promise((resolve, reje
   const deadline = setTimeout(() => call.destroy(new Error("The resource did not answer in time")), timeout);
   call.on("close", () => { clearTimeout(deadline); req.signal?.removeEventListener("abort", cancel); });
   call.on("timeout", () => call.destroy(new Error("The resource did not answer in time")));
+  // Stops a request that cannot be written any more, and rejects once write-time authorization has finished.
+  const failUnsent = (error: Error) => {
+    unsentError(error);
+    call.destroy();
+    if (authorizing) void authorizing.then(() => reject(error));
+    else reject(error);
+  };
   call.on("error", error => {
     if (finishInterrupted) return finishInterrupted();
     if ((error as { code?: string }).code === "EX402PRIVATE") return reject(new WalletError("validation_failed", error.message));
-    if (!connected || !writing) Object.defineProperty(error, NOT_SENT, { value: true });
+    if (!connected || !writing) return failUnsent(error);
     if (authorizing) void authorizing.then(() => reject(error));
     else reject(error);
   });

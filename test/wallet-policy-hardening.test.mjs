@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { digest } from "../src/wallet/journal.ts";
 import { MAX_WALLET_JSON_BYTES, writeNew } from "../src/wallet/files.ts";
 import { fixture, args, password, limits } from "../scripts/wallet-pipeline-fixture.mjs";
+import { walletProfile } from "../src/wallet-profile.ts";
 import { canonicalJson, loadConfig, MAINNET, parseConfig } from "../src/config.ts";
 import { Ctx } from "../src/context.ts";
 import { verifyNetwork } from "../src/network.ts";
@@ -719,9 +720,27 @@ for (const written of [0, 1]) {
     if (written) await rm(join(f.root, "wallet", "disabled"));
     assert.equal(await session(async s => s.envelope.policy.enabled), false);
     await assert.rejects(activate(f.service, stale), { code: "approval_required" });
-    assert.match(output.mock.calls.flatMap(call => call.arguments).join(" "), /recorded in the wallet policy/i);
+    const shown = output.mock.calls.flatMap(call => call.arguments).join(" ");
+    assert.match(shown, /recorded in the wallet policy/i);
+    assert.ok(shown.includes(`Wallet profile: disable-test; directory: ${walletProfile("disable-test").root}`));
   });
 }
+
+test("CLI disable names the profile and wallet directory it stopped", async t => {
+  const { runWalletCli } = await import("../src/wallet/cli.ts");
+  const { WalletStore } = await import("../src/wallet/store.ts");
+  const f = await fixture(t);
+  // Route both CLI storage calls to the fixture. No user profile or RPC is accessed.
+  const session = f.store.session.bind(f.store), disable = f.store.disable.bind(f.store);
+  t.mock.method(WalletStore.prototype, "session", session);
+  t.mock.method(WalletStore.prototype, "disable", disable);
+  const output = t.mock.method(console, "error", () => {});
+  await runWalletCli(["disable"], "work");
+  const shown = output.mock.calls.flatMap(call => call.arguments).join(" ");
+  assert.ok(shown.includes(`Wallet profile: work; directory: ${walletProfile("work").root}`));
+  assert.match(shown, /Wallet disabled/);
+  assert.equal((await f.service.get()).reason, "wallet_disabled");
+});
 
 test("configuration uses the parsed policy snapshot through reconciliation and reload", async t => {
   const f = await fixture(t);
