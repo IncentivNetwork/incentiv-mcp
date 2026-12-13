@@ -20,7 +20,7 @@ import { MIN_SWAP_REMAINING_SECONDS, REORG_MARGIN_BLOCKS, SWAP_DEADLINE_SECONDS,
 import { hostIdentity, isCommittedWriteError } from "./files.js";
 import type { JournalData, Probe } from "./journal.js";
 import { validateOperation } from "./validate.js";
-import { httpsTransport, NOT_SENT, sentNothing, X402RequestCancelled, type HttpRequest, type HttpResponse, type HttpTransport } from "../x402/http.js";
+import { httpsTransport, unsentError, sentNothing, X402RequestCancelled, type HttpRequest, type HttpResponse, type HttpTransport } from "../x402/http.js";
 import { incentivX402, listingExtensions, listingToSend, parsePaymentRequired, paymentHeader, paymentHeadersFit, paymentNonceKey, PAYMENT_SIGNATURE_TEMPLATE, sizeRequirements, settlement, x402Config, X402_NETWORK, X402_SCHEME, type PaymentExtensions, type PaymentRequirements, type SettleResponse } from "../x402/protocol.js";
 import { MAX_RESPONSE_BYTES, recordedUrl, responseContent, unpaidContent, usdcAmount, USDC_DECIMALS, x402Request, type X402Request } from "../x402/request.js";
 
@@ -2853,11 +2853,6 @@ function transportDiagnostic(error: unknown, siteListed: boolean): string {
 }
 function assertX402Active(signal?: AbortSignal) {
   if (signal?.aborted) throw new X402RequestCancelled();
-}
-/** Marks a write-time refusal as never sent; a failure before write() runs cannot have transmitted anything. */
-function unsentError(error: unknown) {
-  if (typeof error === "object" && error !== null && Object.isExtensible(error) && !sentNothing(error)) Object.defineProperty(error, NOT_SENT, { value: true });
-  return error;
 }
 function neverSent(error: unknown) {
   return error instanceof WalletError || sentNothing(error) || NEVER_SENT_CODES.includes((error as { code?: string } | undefined)?.code ?? "");

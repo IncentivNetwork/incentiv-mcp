@@ -44,7 +44,16 @@ export const NOT_SENT = Symbol("x402.notSent");
 export class X402RequestCancelled extends WalletError {
   constructor() { super("x402_request_failed", "The caller cancelled before the request was sent"); }
 }
-export const sentNothing = (error: unknown) => typeof error === "object" && error !== null && (error as { [NOT_SENT]?: boolean })[NOT_SENT] === true;
+// An authorization callback can reject with a frozen error. Preserve typed refusals without
+// throwing from the request error handler when the error cannot carry a symbol.
+const immutableUnsent = new WeakSet<object>();
+export function unsentError(error: unknown) {
+  const failure = typeof error === "object" && error !== null ? error : new Error("Request authorization failed");
+  try { Object.defineProperty(failure, NOT_SENT, { value: true }); }
+  catch { immutableUnsent.add(failure); }
+  return failure;
+}
+export const sentNothing = (error: unknown) => typeof error === "object" && error !== null && (immutableUnsent.has(error) || (error as { [NOT_SENT]?: boolean })[NOT_SENT] === true);
 
 const v4 = new BlockList();
 for (const [net, prefix] of [["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24], ["192.88.99.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["198.51.100.0", 24], ["203.0.113.0", 24], ["224.0.0.0", 4], ["240.0.0.0", 4]] as const) v4.addSubnet(net, prefix, "ipv4");
@@ -195,7 +204,7 @@ export const httpsTransport: HttpTransport = (req) => new Promise((resolve, reje
   call.on("timeout", () => call.destroy(new Error("The resource did not answer in time")));
   // Stops a request that cannot be written any more, and rejects once write-time authorization has finished.
   const failUnsent = (error: Error) => {
-    Object.defineProperty(error, NOT_SENT, { value: true });
+    unsentError(error);
     call.destroy();
     if (authorizing) void authorizing.then(() => reject(error));
     else reject(error);

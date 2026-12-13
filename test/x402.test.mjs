@@ -5520,3 +5520,18 @@ test("discovery marks listings whose URL is a route template", async () => {
   assert.deepEqual(found.resources.map(resource => resource.url_template), [true, undefined, undefined, true, undefined, true]);
   assert.match(found.note, /url_template/);
 });
+
+test("a frozen authorization error rejects the HTTPS request as unsent", async t => {
+  const { Duplex } = await import("node:stream");
+  const { directAgent, httpsTransport, sentNothing } = await import("../src/x402/http.ts");
+  const socket = new Duplex({ read() {}, write() { assert.fail("unexpected write"); } });
+  socket.setTimeout = () => socket;
+  t.after(() => socket.destroy());
+  t.mock.method(directAgent, "createConnection", () => {
+    setImmediate(() => socket.emit("secureConnect"));
+    return socket;
+  });
+  const refusal = Object.freeze(new Error("authorization refused"));
+  await assert.rejects(httpsTransport({ url: URL_, method: "GET", maxBytes: 1024, timeoutMs: 250,
+    authorizeWrite: async () => { throw refusal; } }), error => sentNothing(error));
+});
