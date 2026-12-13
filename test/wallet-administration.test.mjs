@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
-import { readFile, rm } from "node:fs/promises";
+import fs, { readFile, rm } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { MAINNET, canonicalJson, configurationId, withoutAgentRegistry } from "../src/config.ts";
 import { WalletStore, credentialNames } from "../src/wallet/store.ts";
@@ -161,6 +162,37 @@ test("the largest accepted file-key policy can be backed up and restored into OS
   assert.equal((await destination.store.createOrLoad()).account, wallet.account);
 });
 
+test("a backup on media without owner-only permissions is verified like a restore", async t => {
+  const f = await fixture(t), out = join(f.parent, "backup.json");
+  // exFAT, FAT and SMB mounts report every file as 0777 and ignore chmod; restore accepts such a file.
+  const { lstat } = fs;
+  const mock = t.mock.method(fs, "lstat", async (path, ...rest) => {
+    const found = await lstat(path, ...rest);
+    if (path === out) found.mode |= 0o777;
+    return found;
+  });
+  syncBuiltinESMExports();
+  try { await backupWallet(MAINNET, f.store, out, password, password); }
+  finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  const destination = await fixture(t, { existing: true });
+  assert.equal((await restoreWallet(MAINNET, destination.store, out, password)).account, (await f.store.createOrLoad()).account);
+});
+
+test("a backup that fails verification after it is written is removed", async t => {
+  const f = await fixture(t), out = join(f.parent, "backup.json");
+  const { stat } = fs;
+  // Report the written file as oversized, so the restore read path rejects it.
+  const mock = t.mock.method(fs, "stat", async (path, ...rest) => {
+    const found = await stat(path, ...rest);
+    if (path === out) found.size = 25 * 1024 * 1024;
+    return found;
+  });
+  syncBuiltinESMExports();
+  try { await assert.rejects(backupWallet(MAINNET, f.store, out, password, password), { code: "backup_authentication_failed" }); }
+  finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(await exists(out), false);
+});
+
 test("a legacy wallet at the read limit cannot produce a verified but unrestorable backup", async t => {
   const f = await fixture(t), out = join(f.parent, "backup.json");
   await f.store.session(async s => {
@@ -288,4 +320,25 @@ test("a configured legacy wallet that fits but is not portable can still approve
   assert.equal(await size(), MAX_WALLET_JSON_BYTES - 5);
   // The approved wallet now opens, and backup still asks for a smaller policy rather than writing an unrestorable copy.
   await assert.rejects(backupWallet(config, store, join(f.parent, "large.json"), password, password), { code: "validation_failed", message: /64 KiB/ });
+});
+
+test("backup verification detects a different backup and preserves a replacement at the output path", async t => {
+  const f = await fixture(t), out = join(f.parent, "out.json"), earlier = join(f.parent, "earlier.json");
+  await backupWallet(MAINNET, f.store, earlier, password, password);
+  const { stat } = fs;
+  for (const replacement of [await readFile(earlier), Buffer.from("unrelated file")]) {
+    const mock = t.mock.method(fs, "stat", async (path, ...rest) => {
+      if (path === out) {
+        await fs.rename(out, out + ".moved");
+        await fs.writeFile(out, replacement);
+      }
+      return stat(path, ...rest);
+    });
+    syncBuiltinESMExports();
+    try { await assert.rejects(backupWallet(MAINNET, f.store, out, password, password), { code: "backup_authentication_failed" }); }
+    finally { mock.mock.restore(); syncBuiltinESMExports(); }
+    assert.deepEqual(await readFile(out), replacement);
+    await rm(out);
+    await rm(out + ".moved");
+  }
 });

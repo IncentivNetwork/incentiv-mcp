@@ -5,7 +5,7 @@ import { canonicalJson, parseConfig, type Config } from "../config.js";
 import { assertWalletNetwork, NetworkError, verifyWalletSession, type NetworkScope } from "../network.js";
 import { walletProfile } from "../wallet-profile.js";
 import { assertImplementationUpgrade } from "../account-upgrade.js";
-import { nativeCredentials, type CredentialStore } from "./credentials.js";
+import { CredentialUnansweredError, nativeCredentials, type CredentialStore } from "./credentials.js";
 import { MAX_WALLET_JSON_BYTES, exists, isExists, isMissing, prepareRoot, privateDirectory, readJson, readPrivate, renameWalletPath, replacePublic, syncDirectory, verifyPaths, verifyTree, writeNew } from "./files.js";
 import { creationLock } from "./lock.js";
 import { authenticateWallet, bindingSchema, generateOwnerKey, manifestApproval, parseEnvelope, publicWallet, sealWallet, unlockWallet, WalletError, type WalletBinding, type WalletEnvelope } from "./keystore.js";
@@ -364,7 +364,8 @@ export class WalletStore {
         catch (error) {
           // Explicit file mode can run without an available credential service.
           // It must still honor an OS binding whenever that service is readable.
-          if (!this.deps.allowFileKey || !(error instanceof WalletError) || error.code !== "wallet_locked") throw error;
+          // A prompt left unanswered means the service exists, so it is not a reason to skip the binding check.
+          if (!this.deps.allowFileKey || !(error instanceof WalletError) || error.code !== "wallet_locked" || error instanceof CredentialUnansweredError) throw error;
         }
         if (anchor) { anchor.fill(0); throw new WalletError("wallet_recovery_required", "OS wallet binding exists without its filesystem artifacts"); }
         await this.deps.verify(this.config);
@@ -385,12 +386,12 @@ export class WalletStore {
           await checkpoint("binding_written");
           if (binding.storage === "credential-store") {
             const bytes = Buffer.from(canonicalJson(binding));
-            try { await (await getCredentials()).create(ANCHOR, bytes); } finally { bytes.fill(0); }
+            try { await (await getCredentials()).create(ANCHOR, bytes, { wait: true }); } finally { bytes.fill(0); }
             await checkpoint("credential_anchor_written");
           }
           const staging = join(root, `wallet.tmp-${binding.walletId}`);
           if (binding.storage === "credential-store") {
-            await (await getCredentials()).create(credentialNames(binding).pending, wrappingKey);
+            await (await getCredentials()).create(credentialNames(binding).pending, wrappingKey, { wait: true });
             await checkpoint("pending_credential_written");
           }
           await privateDirectory(staging); await syncDirectory(root);

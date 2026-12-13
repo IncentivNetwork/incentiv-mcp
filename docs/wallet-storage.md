@@ -27,7 +27,16 @@ The default wrapping-key backend is the native OS credential store through the
 exact dependency `@napi-rs/keyring@2.1.0`: Windows Credential Manager, macOS
 Keychain, or Linux Secret Service. Linux explicitly requests Secret Service;
 there is no implicit fallback to the transient kernel keyring or a file.
-An unavailable or locked service returns `wallet_locked`.
+An unavailable or locked service returns `wallet_locked`. Each credential
+request times out after 20 seconds, for example when a Keychain prompt goes
+unanswered, so it cannot hold the wallet lock indefinitely. The exception is
+the first credential writes while a new or restored wallet is created: they
+wait for the prompt to be answered, since a timeout after the binding file is
+written would leave a binding without its keystore, which every retry refuses.
+Setup's own credential check waits as well, since it holds no wallet lock.
+In file-key mode, an unanswered prompt does not count as an unavailable
+service: creation stops with `wallet_locked` instead of skipping the OS
+binding check.
 
 Setting `INCENTIV_ALLOW_FILE_KEY=1` explicitly selects file-key mode for a new
 wallet. An existing wallet keeps its recorded backend; this flag never migrates
@@ -226,6 +235,7 @@ the earlier review, including a pending first setup.
 | --- | --- |
 | `wallet_locked` | Credential service unavailable or another creator/recovery lock owns the wallet. |
 | `wallet_permissions_invalid` | Permission/ACL verification or Windows helper execution failed. |
+| `host_identity_unavailable` | The computer identity that wallet locks record could not be read (Linux: `/etc/machine-id` or `/var/lib/dbus/machine-id`). No wallet data changed; retry. |
 | `wallet_path_unsafe` | Symlink, reparse point, hard link, or wrong filesystem object type. |
 | `file_key_not_allowed` | Existing file-key wallet lacks explicit opt-in. |
 | `keystore_missing` | Creation evidence exists but the encrypted wallet is missing. |
