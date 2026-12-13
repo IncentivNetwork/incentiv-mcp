@@ -21,8 +21,16 @@ const url = z.string().url().refine((value) => {
   const parsed = new URL(value);
   return (parsed.protocol === "https:" || (parsed.protocol === "http:" && isLoopbackHost(parsed.hostname))) && !parsed.username && !parsed.password && !parsed.hash;
 }, "Expected an HTTPS URL (plain HTTP only for localhost) without credentials or a fragment").transform(value => new URL(value).href);
+// These bases are published to MCP clients. Keep public path prefixes, but never forward
+// configured query values into a link or append a transaction hash inside a query.
+const publicLink = url.transform(value => {
+  const link = new URL(value);
+  link.search = "";
+  link.hash = "";
+  return link.href;
+});
 /** Agent links carry the agent's signed consent, so only an Incentiv HTTPS host may receive them. */
-const portalUrl = url.refine((value) => {
+const portalUrl = publicLink.refine((value) => {
   if (!URL.canParse(value)) return false;
   const { protocol, hostname, port } = new URL(value);
   return protocol === "https:" && !port && (hostname === "incentiv.io" || hostname.endsWith(".incentiv.io"));
@@ -66,10 +74,10 @@ const configSchema = z.strictObject({
   // constructor arguments are appended locally, never supplied by the host.
   accountCreationCode: z.custom<Hex>((v) => typeof v === "string" && /^0x(?:[0-9a-f]{2})+$/.test(v)),
   endpoints: z.strictObject({
-    rpcUrls, bundlerUrl: url, explorerApiUrl: url, explorerUrl: url,
+    rpcUrls, bundlerUrl: url, explorerApiUrl: url, explorerUrl: publicLink,
     // Where agent links open; required when the manifest enables the Agent Registry.
     portalUrl: portalUrl.optional(),
-    remoteChains: z.record(key, z.strictObject({ rpcUrls, explorerUrl: url })),
+    remoteChains: z.record(key, z.strictObject({ rpcUrls, explorerUrl: publicLink })),
   }),
 });
 

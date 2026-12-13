@@ -799,3 +799,21 @@ test("a verified factory beacon mismatch survives an implementation RPC outage",
     pinMismatch: true, message: /Factory beacon mismatch/,
   });
 });
+
+test("public links discard configured queries while transport URLs retain them", () => {
+  const cfg = loadConfig({
+    INCENTIV_EXPLORER_URL: "https://example.test/site/?key=private",
+    INCENTIV_PORTAL_URL: "https://portal.incentiv.io/agents?key=private",
+    INCENTIV_EXPLORER_API_URL: "https://example.test/api?key=private",
+    INCENTIV_RPC_URL: "https://rpc.example.test/?key=private",
+  });
+  cfg.endpoints.remoteChains.base.explorerUrl = "https://base.example.test/site/?key=private";
+  const parsed = parseConfig(cfg);
+  const ctx = new Ctx(parsed);
+  assert.equal(ctx.explorerTx("hash"), "https://example.test/site/tx/hash");
+  assert.equal(ctx.explorerOp("hash"), "https://example.test/site/op/hash");
+  assert.equal(getBridgeConfig(parsed).remoteChains.base.explorerTx("hash"), "https://base.example.test/site/tx/hash");
+  assert.equal(parsed.endpoints.portalUrl, "https://portal.incentiv.io/agents");
+  assert.equal(parsed.endpoints.explorerApiUrl, "https://example.test/api?key=private");
+  assert.equal(parsed.endpoints.rpcUrls[0], "https://rpc.example.test/?key=private");
+});
