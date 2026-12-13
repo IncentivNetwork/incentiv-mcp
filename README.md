@@ -61,6 +61,8 @@ Notable behaviors:
 - Gas is estimated without a key. The server signs the estimation call with a throwaway ephemeral key that is never returned. The real owner signature is produced only on the client.
 - `get_bridge_routes` lists configured routes offline. Set `include_gas: true` for live interchain fee quotes.
 
+`get_transaction` returns up to 100 user operations and 100 transfers. Check `user_operations_available` and `transfers_available` before interpreting an empty list. For available lists, `user_operations_truncated` and `transfers_truncated` indicate whether more results exist.
+
 EOAs appear only where raw EVM data does (balances, and the plain-transaction history behind `get_transactions`). `get_account_activity` covers user-operation history and is empty for EOAs.
 
 ## Connect an agent to Portal

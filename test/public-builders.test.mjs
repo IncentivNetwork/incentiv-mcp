@@ -2422,17 +2422,21 @@ test("get_user_operation separates same-sender executions and marks uncertain tr
   }) };
   const logs = [boundary, { ...operationLog(first), logIndex: 6 }, { ...operationLog(second), logIndex: 8 }];
   ctx.client.getTransactionReceipt = async () => bundleReceipt(tx, logs);
-  let missing = false;
+  let missing = false, blockHash;
   t.mock.method(globalThis, "fetch", async url => {
     if (url.pathname.endsWith("/token-transfers")) return Response.json({
       items: [3, 5, 7].map(i => ({ transaction_hash: tx, from: account, to: recipient, value: String(i),
-        log_index: missing ? undefined : String(i), block_number: 8 })), next_page_params: null,
+        log_index: missing ? undefined : String(i), block_number: 8, block_hash: blockHash })), next_page_params: null,
     });
     return Response.json({ sender: account, hash: url.pathname.split("/").at(-1), transaction_hash: tx });
   });
   const get = async hash => data(await client.callTool({ name: "get_user_operation", arguments: { hash } }));
   assert.deepEqual((await get(first)).transfers.map(t => t.amount), ["5"]);
   assert.deepEqual((await get(second)).transfers.map(t => t.amount), ["7"]);
+  blockHash = hash("44");
+  assert.equal((await get(second)).transfer_scope, "bundle");
+  blockHash = hash("33");
+  assert.equal((await get(second)).transfer_scope, "operation");
   for (const noIndex of [true, false]) {
     missing = noIndex;
     if (!missing) logs.shift();
@@ -2441,4 +2445,42 @@ test("get_user_operation separates same-sender executions and marks uncertain tr
     assert.equal(uncertain.transfers, undefined);
     assert.equal(uncertain.bundle_transfers.length, 3);
   }
+});
+
+test("get_transaction distinguishes empty, capped and unavailable explorer lists independently", async t => {
+  const client = await connect(t, new Ctx(MAINNET));
+  const tx = hash("ab");
+  let operations, transfers;
+  t.mock.method(globalThis, "fetch", async url => {
+    if (url.pathname.endsWith(tx)) return Response.json({ hash: tx });
+    const list = url.pathname.endsWith("/operations") ? operations : transfers;
+    if (!list) return new Response(null, { status: 503 });
+    return Response.json(list);
+  });
+  const get = async () => data(await client.callTool({ name: "get_transaction", arguments: { hash: tx } }));
+  const page = n => ({ items: Array.from({ length: n }, () => ({ transaction_hash: tx })), next_page_params: null });
+  operations = page(0);
+  transfers = page(101);
+  const capped = await get();
+  assert.equal(capped.transfers.length, 100);
+  assert.equal(capped.transfers_truncated, true);
+  assert.equal(capped.transfers_available, true);
+  assert.deepEqual(capped.user_operations, []);
+  assert.equal(capped.user_operations_available, true);
+  assert.equal(capped.user_operations_truncated, false);
+
+  operations = page(101);
+  transfers = undefined;
+  const outage = await get();
+  assert.equal(outage.user_operations.length, 100);
+  assert.equal(outage.user_operations_truncated, true);
+  assert.equal(outage.transfers_available, false);
+  assert.deepEqual(outage.transfers, []);
+  assert.equal(outage.transfers_truncated, undefined);
+
+  operations = { items: [] };
+  transfers = page(100);
+  const malformed = await get();
+  assert.equal(malformed.user_operations_available, false);
+  assert.equal(malformed.transfers_truncated, false);
 });

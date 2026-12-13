@@ -946,20 +946,24 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     "get_transaction",
     {
       title: "Get transaction",
-      description: "Look up a transaction by hash, including its user operations and token transfers.",
+      description: "Look up a transaction by hash, including up to 100 user operations and 100 token transfers. Check user_operations_available and transfers_available before interpreting empty lists, and user_operations_truncated and transfers_truncated for additional results.",
       inputSchema: { hash: z.string().describe("Transaction hash (0x...)") },
       annotations: { readOnlyHint: true },
     },
     wrap(async (args: { hash: string }) => {
       const [tx, userops, transfers] = await Promise.all([
         ctx.indexer.getTransaction(args.hash),
-        ctx.indexer.transactionUserOperations(args.hash).catch(() => ({ items: [] })),
-        ctx.indexer.transactionTransfers(args.hash).catch(() => ({ items: [] })),
+        ctx.indexer.transactionUserOperations(args.hash).catch(() => undefined),
+        ctx.indexer.transactionTransfers(args.hash).catch(() => undefined),
       ]);
       return ok({
         transaction: screenTx(tx),
-        user_operations: userops.items.map(screenOpSummary),
-        transfers: transfers.items.map(screenTransfer),
+        user_operations: userops?.items.map(screenOpSummary) ?? [],
+        user_operations_available: !!userops,
+        user_operations_truncated: userops?.truncated,
+        transfers: transfers?.items.map(screenTransfer) ?? [],
+        transfers_available: !!transfers,
+        transfers_truncated: transfers?.truncated,
         explorer: ctx.explorerTx(args.hash),
       });
     }),
@@ -989,6 +993,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const result = { ...summary, transfers_truncated: page.truncated };
       if (!range || page.items.some(item => item.logIndex === undefined ||
         typeof item.transactionHash !== "string" || item.transactionHash.toLowerCase() !== tx.toLowerCase() ||
+        (item.blockHash != null && (typeof item.blockHash !== "string" || item.blockHash.toLowerCase() !== receipt?.blockHash?.toLowerCase())) ||
         (item.blockNumber !== undefined && String(item.blockNumber) !== String(receipt?.blockNumber)))) {
         return ok({ ...result, transfer_scope: "bundle", bundle_transfers: transfers });
       }
