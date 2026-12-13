@@ -41,9 +41,7 @@ export function approveCapabilities(store: WalletStore, previous: Config, propos
     }
     journal.data.approvedManifestIds = [...new Set([...(journal.data.approvedManifestIds ?? []), proposed.manifest.manifestId])];
     journal.data.sequence++;
-    await journal.save();
-    await session.checkpoint?.("capability_journal_committed");
-    await session.savePolicy({ ...policy, enabled: false });
+    await session.savePolicy({ ...policy, enabled: false }, { journal, checkpoint: "capability_journal_committed" });
     await session.checkpoint?.("capability_envelope_committed");
     await Journal.open(session);
     return { ...publicWallet(session.envelope), approval: "updated_policy_review_required" };

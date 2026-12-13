@@ -29,7 +29,7 @@ export async function buildUnsignedTx(ctx: Ctx, from: Address, call: Call): Prom
   const maxFeePerGas = base * 2n + tip;
 
   const [nonce, gas] = await Promise.all([
-    ctx.client.getTransactionCount({ address: from }),
+    ctx.client.getTransactionCount({ address: from, blockTag: "pending" }),
     ctx.client.estimateGas({ account: from, to: call.to, value: call.value, data: call.data }),
   ]);
 

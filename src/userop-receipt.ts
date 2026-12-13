@@ -1,4 +1,4 @@
-import { decodeEventLog, parseAbiItem, zeroAddress, type Address, type Hex, type PublicClient } from "viem";
+import { decodeEventLog, parseAbiItem, toEventSelector, type TransactionReceipt, zeroAddress, type Address, type Hex, type PublicClient } from "viem";
 
 export const operationEvent = parseAbiItem("event UserOperationEvent(bytes32 indexed userOpHash, address indexed sender, address indexed paymaster, uint256 nonce, bool success, uint256 actualGasCost, uint256 actualGasUsed)");
 
@@ -44,4 +44,23 @@ export async function verifiedUserOperationReceipt(clients: readonly PublicClien
     throw new Error("Receipt event mismatch");
   }
   return { ...event, transactionHash: first.transactionHash, blockNumber: first.blockNumber, blockHash: first.blockHash, receipts };
+}
+
+const beforeExecution = toEventSelector("BeforeExecution()");
+const operationEnd = toEventSelector(operationEvent);
+
+/** Bound the execution by EntryPoint events. Validation logs precede BeforeExecution. */
+export function operationLogRange(receipt: TransactionReceipt, entryPoint: Address, hash: string) {
+  let start: number | undefined;
+  for (const log of receipt.logs) {
+    if (log.address.toLowerCase() !== entryPoint.toLowerCase()) continue;
+    const topic = log.topics[0]?.toLowerCase();
+    if (topic !== beforeExecution && topic !== operationEnd) continue;
+    if (!Number.isSafeInteger(log.logIndex) || log.logIndex < 0 || log.removed) return;
+    if (topic === operationEnd) {
+      if (start === undefined || log.logIndex <= start) return;
+      if (log.topics[1]?.toLowerCase() === hash.toLowerCase()) return { start, end: log.logIndex };
+    }
+    start = log.logIndex;
+  }
 }

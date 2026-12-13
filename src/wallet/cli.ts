@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { fileURLToPath } from "node:url";
 import { timingSafeEqual } from "node:crypto";
 import { formatUnits } from "viem";
 import { z } from "zod";
@@ -16,7 +17,7 @@ import { backupWallet, migrateWallet, restoreWallet, reviewImplementationBackup 
 import { approveCapabilities, reviewCapabilities } from "./capabilities.js";
 import { approveImplementation, reviewImplementation, type implementationReview } from "./implementation.js";
 import { localWalletStore, type WalletStore } from "./store.js";
-import { walletProfile } from "../wallet-profile.js";
+import { profileGuidance, walletProfile, walletResultJson } from "../wallet-profile.js";
 
 /** What the wallet policy cannot stop, shown before signing is enabled. Terminal only: never part of MCP output. */
 export const SAME_USER_LIMIT = "Keep in mind: this is a hot wallet on your computer. Policy limits apply to what AI apps ask it to do through MCP. Programs running as your OS user, including an AI app with shell access, can access the wallet's stored secret and sign anything the wallet can sign outside the MCP spending limits, including spending its full balance. Fund it with amounts you are comfortable keeping on this computer, and to keep the wallet out of reach of AI apps with shell access, run them as another OS user or in a sandbox.";
@@ -47,6 +48,13 @@ export async function textPrompt(question: string): Promise<string> {
   requireTerminal(); const input = createInterface({ input: process.stdin, output: process.stderr });
   try { return (await input.question(question)).trim(); } finally { input.close(); }
 }
+export async function confirmSingleInstance(ask = textPrompt): Promise<true> {
+  if (await ask("Type SINGLE ACTIVE INSTANCE to confirm every source/restored copy is disabled or destroyed: ") !== "SINGLE ACTIVE INSTANCE") {
+    throw new WalletError("policy_denied", "Activation cancelled. Confirm a single active wallet before enabling signing.");
+  }
+  return true;
+}
+
 export async function confirmedSecret(label: string): Promise<Buffer> {
   const first = await secretPrompt(label);
   try {
@@ -57,8 +65,13 @@ export async function confirmedSecret(label: string): Promise<Buffer> {
     return first;
   } catch (error) { first.fill(0); throw error; }
 }
-async function policyPrompt() {
-  const path = await textPrompt("Policy JSON path (see docs/wallet-policy.example.json; amounts are raw token units): ");
+/** The example ships in the package next to dist/, so print where it is rather than a path relative to the package root. */
+const EXAMPLE_POLICY = fileURLToPath(new URL("../../docs/wallet-policy.example.json", import.meta.url));
+async function policyPrompt(configured = false) {
+  console.error(configured
+    ? "The file replaces all limits and permissions. To keep existing settings, copy the wallet.policy.limits object shown above and edit only the fields you want to change."
+    : `For an initial policy, copy ${EXAMPLE_POLICY} and adjust the limits.`);
+  const path = await textPrompt("Policy JSON path (amounts in raw token units): ");
   try { return limitsSchema.parse(JSON.parse(await readFile(resolve(path), "utf8"))); }
   catch { throw new WalletError("policy_denied", "Invalid policy JSON; no policy changed"); }
 }
@@ -88,7 +101,7 @@ function displayImplementationReview(review: ReturnType<typeof implementationRev
   console.error("This local upgrade preserves the wallet address, keys, history and pending signed operations. It cancels unsigned approvals and disables sending until policy review. It sends no transaction.");
 }
 
-async function testTransfer(service: WalletService, path: string) {
+async function testTransfer(service: WalletService, path: string, profile: string) {
   const request = z.strictObject({
     account: address, network_id: z.string().regex(/^0x[0-9a-f]{64}$/), request_id: z.string().uuid(),
     token: z.string().max(64), to: address, amount: z.string().max(100).regex(/^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/),
@@ -105,12 +118,12 @@ async function testTransfer(service: WalletService, path: string) {
       console.error("Initial policy (raw token units):\n" + JSON.stringify(request.policy, null, 2));
       if (await textPrompt("Type SETUP to establish this policy; the transfer requires a separate gas review below: ") !== "SETUP") throw new WalletError("policy_denied", "Action cancelled");
       administration = await confirmedSecret("Choose administration passphrase (at least 12 bytes): ");
-      await service.configure(request.policy, administration, false, digest(initial.records));
+      await service.configure(request.policy, administration, false, digest(initial.records), true, [], initial.activationDigest);
     }
     // Preparation never signs or rebroadcasts, even if a previous approval is still valid.
     const input = { request_id: request.request_id, token: request.token, to: request.to, amount: request.amount, gas_token: "native" };
     const prepared = await service.send("transfer", input, true);
-    if (terminal(prepared.status)) { console.error(JSON.stringify(prepared, null, 2)); return; }
+    if (terminal(prepared.status)) { console.error(walletResultJson(prepared, profile, 2)); return; }
     const review = await service.review(request.request_id), record = review.records[0];
     if (!record?.operation) throw new WalletError("approval_required", "No current operation is ready for review");
     const token = await service.chain.token(record.intent.token);
@@ -125,7 +138,7 @@ async function testTransfer(service: WalletService, path: string) {
     if (await textPrompt("Type SEND TEST to authorize this exact transfer and maximum gas: ") !== "SEND TEST") throw new WalletError("policy_denied", "Action cancelled");
     administration ??= await secretPrompt("Administration passphrase: ");
     await service.approve(record.requestId, administration, digest(record), true);
-    console.error(JSON.stringify(await service.send("transfer", { ...input, wait_for_confirmation: true }), null, 2));
+    console.error(walletResultJson(await service.send("transfer", { ...input, wait_for_confirmation: true }), profile, 2));
     console.error("Retain this request file and UUID. For pending/unknown results, reconcile with get_agent_operation; once recorded, rerunning this command can only retry this same intent.");
   } finally { administration?.fill(0); }
 }
@@ -168,16 +181,27 @@ async function disableWallet(profile: string): Promise<void> {
   let config: Config | undefined;
   try { config = loadConfig(); } catch { /* reported below, without echoing configuration contents */ }
   const store = localWalletStore(config ?? MAINNET, profile);
-  await store.disable();
-  console.error("Wallet disabled. Already-submitted signatures cannot be revoked.");
-  if (!config) { console.error("The network configuration did not load, so the disable is not yet recorded in the wallet policy. Keep the disabled marker; fix the configuration and run this command again."); return; }
+  // A busy marker destination need not prevent a verified policy write.
+  // Still report a failed publication: an in-flight signer may have missed it.
+  let publicationFailure: { error: unknown } | undefined;
+  try { await store.disable(); }
+  catch (error) { publicationFailure = { error }; }
+  if (!publicationFailure) console.error("Wallet disabled. Already-submitted signatures cannot be revoked.");
+  if (!config && publicationFailure) throw publicationFailure.error;
+  if (!config) { console.error("The network configuration did not load, so the disable is not yet recorded in the wallet policy. Keep both stop files. Fix the configuration and run this command again."); return; }
   let latched: boolean | undefined, code: string | undefined;
   try { latched = await new WalletService(new Ctx(config), store).latchDisable(); }
   catch (error) { code = error instanceof WalletError || error instanceof NetworkError ? error.code : undefined; }
+  if (publicationFailure) {
+    console.error(profileGuidance(latched !== undefined
+      ? "Disable recorded in the wallet policy, but writing the stop files failed. An in-flight request may have missed the stop. Keep any stop files and retry wallet disable."
+      : "Could not confirm the disable. Keep any stop files and retry wallet disable immediately.", profile));
+    throw publicationFailure.error;
+  }
   console.error(latched ? "Recorded in the wallet policy: re-enabling requires the administration passphrase."
     : latched === false ? "No wallet policy is configured, so nothing can be signed until setup."
-    : code === "wallet_recovery_required" ? "The wallet needs recovery, so the disable could not be recorded in its policy. Keep the disabled marker; nothing is signed until the wallet is recovered."
-    : `Could not record it in the wallet policy now (${code ?? "unexpected error"}). Keep the disabled marker: the next wallet check that sees it records the disable, or run this command again.`);
+    : code === "wallet_recovery_required" ? "The wallet needs recovery, so the disable could not be recorded in its policy. Keep both stop files during recovery."
+    : `Could not record it in the wallet policy now (${code ?? "unexpected error"}). Keep both stop files. Run this command again when the wallet is available.`);
 }
 
 export async function runWalletCli(args: string[], profile = "default"): Promise<void> {
@@ -191,7 +215,7 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
     if (checks.some(check => check.status === "rejected")) process.exitCode = 1;
     return;
   }
-  if (args.length === 3 && args[0] === "test-transfer" && args[1] === "--request") { requireTerminal(); await testTransfer(service, args[2]); return; }
+  if (args.length === 3 && args[0] === "test-transfer" && args[1] === "--request") { requireTerminal(); await testTransfer(service, args[2], profile); return; }
   if (args[0] === "x402" && (args[1] === "clear-bindings" || args[1] === "clear-archive") && (args.length === 2 || (args.length === 4 && args[2] === "--older-than-days"))) {
     requireTerminal();
     await (args[1] === "clear-bindings" ? clearX402Bindings : clearX402Archive)(service, args[3]); return;
@@ -204,7 +228,7 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
     if (review.unblocks.length) console.error(`This revocation uses the unused nonce below ${review.unblocks.map(o => `${o.kind} ${o.request_id} (${o.status})`).join(", ")}. Once every earlier nonce is used, a waiting request may go through, or the agent may retry it unless it is a swap past its deadline.`);
     if (await textPrompt("Type REVOKE to authorize this registry operation: ") !== "REVOKE") throw new WalletError("policy_denied", "Revocation cancelled");
     const administration = await secretPrompt("Existing wallet administration passphrase: ");
-    try { console.error(JSON.stringify(await service.revokeAgentConsent(review, administration), null, 2)); }
+    try { console.error(walletResultJson(await service.revokeAgentConsent(review, administration), profile, 2)); }
     finally { administration.fill(0); }
     return;
   }
@@ -234,7 +258,7 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
     return;
   }
   if (recover) {
-    const review = await service.store.reviewOrphan(); console.error(JSON.stringify(review, null, 2));
+    const review = await service.store.reviewOrphan(); console.error(walletResultJson(review, profile, 2));
     if (await textPrompt("Type DISCARD UNCOMMITTED to discard this incomplete creation attempt: ") !== "DISCARD UNCOMMITTED") throw new WalletError("policy_denied", "Action cancelled");
     const administration = await secretPrompt("Creation administration passphrase: ");
     try { console.error(JSON.stringify(await service.store.recoverOrphan(administration, review.review_digest), null, 2)); }
@@ -251,7 +275,7 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
       try { previous = parseConfig(JSON.parse(await readFile(resolve(args[3]), "utf8"))); }
       catch { throw new WalletError("validation_failed", "Previous configuration must be a complete valid configuration file"); }
     }
-    const review = await reviewCapabilities(service.store, previous, config); console.error(JSON.stringify(review, null, 2));
+    const review = await reviewCapabilities(service.store, previous, config); console.error(walletResultJson(review, profile, 2));
     if (await textPrompt("Type APPROVE CAPABILITIES to preserve this account, approve the displayed manifest and disable signing until policy review: ") !== "APPROVE CAPABILITIES") throw new WalletError("policy_denied", "Action cancelled");
     const administration = await secretPrompt("Administration passphrase: ");
     try { console.error(JSON.stringify(await approveCapabilities(service.store, previous, config, administration, digest(review)), null, 2)); }
@@ -261,7 +285,7 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
   if (implementation) {
     const { target, store, review, registryPending } = await reviewUpgrade(service.store, config);
     if (!review || review.wallet.network_id === config.identity.networkId) {
-      console.error(`This wallet already uses the current implementation. Use setup to review its policy.${registryPending ? " To use the Agent Registry, run wallet capabilities approve first." : ""}`);
+      console.error(profileGuidance(`This wallet already uses the current implementation. Use incentiv-mcp setup to review its policy.${registryPending ? " To use the Agent Registry, run wallet capabilities approve first." : ""}`, profile));
       return;
     }
     displayImplementationReview(review);
@@ -271,7 +295,7 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
     const administration = review.wallet.policy.configured ? await secretPrompt("Existing administration passphrase: ") : await confirmedSecret("Choose administration passphrase (at least 12 bytes): ");
     try { console.error(JSON.stringify(await approveImplementation(store, target, administration, digest(review), initialLimits), null, 2)); }
     finally { administration.fill(0); }
-    if (config.manifest.agentRegistry) console.error("To use the Agent Registry, run wallet capabilities approve next.");
+    if (config.manifest.agentRegistry) console.error(profileGuidance("To use the Agent Registry, run wallet capabilities approve next.", profile));
     console.error("Review wallet policy before enabling sending. Pending operations can be checked without enabling sending.");
     return;
   }
@@ -294,25 +318,25 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
   const id = approve ? args[1].toLowerCase() : resolveOperation ? args[2].toLowerCase() : undefined;
   const review = resolveOperation && replacing ? await service.reviewReplacement(id!, nativeGas) : await service.review(id, { forApproval: approve });
   if (replacing) console.error("The displayed replacement sends zero value to this account at the SAME nonce and uses the displayed gas token and payment (native gas up to maxGasCost, or gasToken/gasCharge for token gas). The original and every signed replacement can win. Until a receipt is verified, the wallet reserves, for each asset, the most any one candidate can spend.");
-  console.error(JSON.stringify(review, null, 2));
+  console.error(walletResultJson(review, profile, 2));
   if (configure) console.error(SAME_USER_LIMIT);
   let limits;
   let outstanding: string[] = [];
   if (configure) {
-    limits = await policyPrompt();
+    limits = await policyPrompt(review.wallet.policy.configured);
     console.error(JSON.stringify(limits, null, 2));
     outstanding = await service.agentConsentsRemovedBy(limits);
-    if (outstanding.length) console.error(`Outstanding consent for ${outstanding.join(", ")} may remain usable until it expires or you run wallet agent-consent revoke.`);
+    if (outstanding.length) console.error(profileGuidance(`Outstanding consent for ${outstanding.join(", ")} may remain usable until it expires or you run wallet agent-consent revoke.`, profile));
   }
   if (await textPrompt("Type APPROVE to authorize the displayed policy/operation or encrypted backup: ") !== "APPROVE") throw new WalletError("policy_denied", "Action cancelled");
   const administration = review.wallet.policy.configured ? await secretPrompt("Existing wallet administration passphrase: ") : await confirmedSecret("Choose administration passphrase (at least 12 bytes): ");
   try {
     if (configure) {
-      const acknowledged = await textPrompt("Type SINGLE ACTIVE INSTANCE to confirm every source/restored copy is disabled or destroyed: ") === "SINGLE ACTIVE INSTANCE";
-      await service.configure(limits!, administration, acknowledged, digest(review.records), true, outstanding);
+      const acknowledged = await confirmSingleInstance();
+      await service.configure(limits!, administration, acknowledged, digest(review.records), true, outstanding, "activationDigest" in review && typeof review.activationDigest === "string" ? review.activationDigest : undefined);
       console.error(WALLET_CANDIDATE_SIGNING_ENABLED ? "Policy saved. Permitted MCP transfers and swaps execute automatically within these limits." : "Policy saved. Candidate signing is disabled in this build.");
     } else if (approve) { await service.approve(id!, administration, digest(review.records[0])); console.error("Exact operation approved for at most five minutes. Retry the same request ID."); }
-    else if (resolveOperation) console.error(JSON.stringify(replacing ? await service.replace(id!, administration, digest(review.records[0])) : await service.resolve(id!, administration), null, 2));
+    else if (resolveOperation) console.error(walletResultJson(replacing ? await service.replace(id!, administration, digest(review.records[0])) : await service.resolve(id!, administration), profile, 2));
     else if (backup) {
       // Fail before asking for a new recovery secret when administration does not
       // match. backupWallet repeats authorization under its own lock before writing.

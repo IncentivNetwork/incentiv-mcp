@@ -59,7 +59,7 @@ An identity mismatch still blocks wallet access; do not bypass that check.
 5. Enter your limits in ordinary amounts: `10` means ten tokens. Choose per-transfer/swap input, total daily budget **including gas**, maximum holdings, and maximum gas payment for each asset. Zero blocks that use; setup never chooses a spending allowance for you.
 6. Choose whether to enable swaps and explicitly approve the displayed RPC sources. Review the gas ceiling and optional advanced settings. Default slippage and quote-deviation limits are 0.5%.
 7. Choose and save an **administration password**, then a different **backup recovery password**. Each must be at least 12 bytes. The prompts show no characters while you type. Keep both passwords outside chat; there is no administration-password reset.
-8. Choose a new backup filename in an existing directory. Setup encrypts, reloads and verifies the backup. Keep a copy away from this computer and store the passwords separately.
+8. Choose a new backup filename in an existing directory. Setup encrypts, reloads and verifies the backup. It contains the permissions you just reviewed, even if you skip activation. Restoring it starts with signing disabled. Keep a copy away from this computer and store the passwords separately.
 9. Review the permissions and confirm this is the only active wallet copy. Type `ENABLE` to allow requests within the policy. New wallets stay disabled if backup or activation is interrupted. Setup itself never sends funds.
 10. Review the app connection and allow setup to save it. Conflicting entries require confirmation; other servers and settings are preserved. A protected configuration backup is created before changes to an existing file.
 
@@ -97,9 +97,29 @@ Replace the capitalized placeholders with your own choices. These prompts author
 
 > Send AMOUNT USDC to RECIPIENT and pay gas in USDC. Use a new request ID and check its status.
 
-Token-paid gas needs a nonzero gas allowance and sufficient daily budget in that token. Ask for `get_gas_payment_options` for a typical transfer estimate, then check the live operation quote. For `gas_token_unavailable`, choose a different gas token for a fresh operation. To replace a signed operation that still holds a nonce, follow [same-nonce recovery](wallet-storage.md#policy-and-recovery-commands) with the original request ID. Swaps need approved RPC trust, and both assets in your policy to run without exact-operation approval. Your AI app may ask for its own confirmation in addition to the wallet policy.
+Token-paid gas needs a nonzero gas allowance and sufficient daily budget in that token. Ask for `get_gas_payment_options` for a typical transfer estimate. For wallet transfers, swaps and agent links, choose an option with `wallet_supported: true`. Check your policy, balance and the live operation quote before proceeding. For `gas_token_unavailable`, choose a different gas token for a fresh operation. To replace a signed operation that still holds a nonce, follow [same-nonce recovery](wallet-storage.md#policy-and-recovery-commands) with the original request ID. Swaps need approved RPC trust, and both assets in your policy to run without exact-operation approval. Your AI app may ask for its own confirmation in addition to the wallet policy.
 
-**Pending operation**
+#### Expired policy
+
+Check `reason` and `next_action` in `get_agent_wallet`. An enabled wallet with an expired policy reports `policy_expired`. If signing is also disabled, `wallet_disabled` takes priority and `next_action` still explains how to renew.
+
+If a transfer or swap returns `policy_expired`, the wallet stops approval, signing and submission of the original operation. `wallet approve` cannot override expiry. For x402 payments, policy expiry is reported as `policy_denied`.
+
+If the operation was signed or you are unsure, check `get_agent_operation` with the original ID first. An operation already sent can still settle. Never start a new request to retry an uncertain send.
+
+**Saving the renewed policy enables signing, even if you previously disabled the wallet.** If you need to keep signing disabled, stop before approving the change. For a named profile, put `--wallet-profile NAME` immediately after `incentiv-mcp` in either command below. Verify the wallet address and pending operations before approving.
+
+To **change only the deadline**, or if a pending operation blocks the backup required by setup, run [`incentiv-mcp wallet policy configure`](wallet-storage.md#policy-and-recovery-commands) in your local terminal.
+
+1. Copy only the `wallet.policy.limits` object from the printed review into a local JSON file. The file replaces all limits and permissions. Omitting `x402` or `agentRegistry` removes that permission.
+2. Set `expiresAt` to a future Unix timestamp in **milliseconds**, or remove that field to keep the other settings without a deadline.
+3. Enter the file path at the prompt. Compare the proposed limits with the original before approving.
+
+To **rebuild permissions without a deadline**, run `incentiv-mcp setup`. For an expired policy, press Enter at both prompts to accept the defaults of **2** (review permissions) and **no** to “Keep the current permissions?” Answering **yes** stops setup with `policy_expired` before it asks for a password or backup. Review all permissions and limits in the summary, including the expiry.
+
+After renewal, retry an unsigned transfer or swap with the same request ID and arguments. Review any new approval request. A signed but unsent operation can be retried only if it needed no exception approval and the renewed policy permits it. Otherwise, review [same-nonce cancellation](wallet-storage.md#policy-and-recovery-commands), which is also available before renewal.
+
+#### Pending operation
 
 > Check Incentiv request REQUEST_ID. If it is still pending, keep the same request ID and arguments.
 

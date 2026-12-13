@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rename, stat, unlink } from "node:fs/promises";
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -93,12 +93,22 @@ export async function verifyPaths(paths: string[]): Promise<void> {
 
 export async function verifyTree(root: string): Promise<void> {
   const paths: string[] = [];
+  const temporary = (path: string) => path !== root && /^\.commit-[0-9a-f-]{36}\.tmp$/.test(basename(path));
   async function visit(path: string): Promise<void> {
+    let directory: boolean;
+    // A lock-free emergency disable can rename its temporary file away after readdir lists it.
+    try { directory = await inspect(path); } catch (error) { if (temporary(path) && isMissing(error)) return; throw error; }
     paths.push(path);
-    if (await inspect(path)) for (const name of await readdir(path)) await visit(join(path, name));
+    if (directory) for (const name of await readdir(path)) await visit(join(path, name));
   }
   await visit(root);
-  if (process.platform === "win32") await windows("verify", paths);
+  if (process.platform !== "win32") return;
+  try { await windows("verify", paths); } catch (error) {
+    const present = [];
+    for (const path of paths) if (!temporary(path) || await exists(path)) present.push(path);
+    if (present.length === paths.length) throw error;
+    await windows("verify", present);
+  }
 }
 
 export async function privateDirectory(path: string): Promise<void> {
@@ -197,8 +207,10 @@ export async function readBackupFile(path: string, maxBytes: number): Promise<Bu
   }
 }
 
+export const MAX_WALLET_JSON_BYTES = 65_536;
+
 export async function readJson(path: string, permissionsChecked = false): Promise<unknown> {
-  const bytes = await readPrivate(path, 65_536, permissionsChecked);
+  const bytes = await readPrivate(path, MAX_WALLET_JSON_BYTES, permissionsChecked);
   try { return JSON.parse(bytes.toString("utf8")); } catch {
     throw new WalletError("wallet_recovery_required", "Invalid wallet JSON; original file preserved");
   } finally { bytes.fill(0); }

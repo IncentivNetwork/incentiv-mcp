@@ -48,7 +48,8 @@ export class IndexerClient {
     params?: Rec,
     { maxBytes, signal }: { maxBytes?: number; signal?: AbortSignal } = {},
   ): Promise<Rec> {
-    const url = new URL(this.apiBase.replace(/\/$/, "") + path);
+    const url = new URL(this.apiBase);
+    url.pathname = url.pathname.replace(/\/$/, "") + path;
     for (const [k, v] of Object.entries(params ?? {})) {
       // next_page_params includes null-valued keys. Dropping them makes the
       // server ignore the cursor and repeat the first page.
@@ -239,36 +240,19 @@ export class IndexerClient {
     };
   }
 
-  /** Token transfers from one user operation. */
-  async userOperationTransfers(hash: string) {
-    const op = await this.get(`/proxy/account-abstraction/operations/${hash}`);
-    const txHash = op.transaction_hash as string | undefined;
-    const sender = addr(op.sender)?.toLowerCase();
-    if (!txHash) return { total: undefined as number | undefined, items: [] as Rec[] };
-    const { items } = await this.transactionTransfers(txHash);
-    const filtered = sender
-      ? items.filter((t) => {
-          const f = String((t as Rec).from ?? "").toLowerCase();
-          const to = String((t as Rec).to ?? "").toLowerCase();
-          return f === sender || to === sender;
-        })
-      : items;
-    return { total: undefined as number | undefined, items: filtered };
-  }
-
   // Transactions
   async getTransaction(hash: string) {
     return mapTx(await this.get(`/transactions/${hash}`));
   }
 
   async transactionUserOperations(hash: string) {
-    const raw = await this.getPaged("/proxy/account-abstraction/operations", { transaction_hash: hash }, 100);
-    return { total: undefined as number | undefined, items: raw.map(mapOpSummary) };
+    const raw = await this.getPaged("/proxy/account-abstraction/operations", { transaction_hash: hash }, 101, true);
+    return { total: undefined as number | undefined, items: raw.slice(0, 100).map(mapOpSummary), truncated: raw.length > 100 };
   }
 
   async transactionTransfers(hash: string) {
-    const raw = await this.getPaged(`/transactions/${hash}/token-transfers`, {}, 100);
-    return { total: undefined as number | undefined, items: raw.map(mapTransfer) };
+    const raw = await this.getPaged(`/transactions/${hash}/token-transfers`, {}, 101, true);
+    return { total: undefined as number | undefined, items: raw.slice(0, 100).map(mapTransfer), truncated: raw.length > 100 };
   }
 
   // Blocks
@@ -305,6 +289,7 @@ function mapToken(t: Rec) {
 function mapTransfer(r: Rec) {
   const token = (r.token ?? {}) as Rec;
   const total = (r.total ?? {}) as Rec;
+  const index = typeof r.log_index === "string" && /^\d+$/.test(r.log_index) ? Number(r.log_index) : r.log_index;
   return {
     from: addr(r.from),
     to: addr(r.to),
@@ -313,7 +298,9 @@ function mapTransfer(r: Rec) {
     decimals: num(total.decimals ?? token.decimals),
     amount: total.value ?? r.value,
     tokenId: total.token_id,
+    logIndex: typeof index === "number" && Number.isSafeInteger(index) && index >= 0 ? index : undefined,
     transactionHash: r.transaction_hash,
+    blockHash: r.block_hash,
     blockNumber: r.block_number, // present on both list variants; timestamp/method are only on the address-scoped one
     timestamp: r.timestamp ?? undefined,
     method: r.method ?? undefined,

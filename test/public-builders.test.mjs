@@ -163,12 +163,13 @@ test("get_portfolio keeps completed pages when explorer discovery is interrupted
   assert.equal(observedAbort, true);
 });
 
-test("get_portfolio reads decimals at the snapshot even when other units are cached", async t => {
+test("get_portfolio keeps snapshot decimals separate from the latest units", async t => {
   const { ctx } = context();
   assert.equal((await ctx.resolveToken(usdc)).decimals, 6);
   const read = ctx.client.readContract;
   ctx.client.readContract = async call => {
     if (call.functionName !== "decimals") return read(call);
+    if (call.blockNumber === undefined) return 6;
     assert.equal(call.blockNumber, 42n);
     return 3;
   };
@@ -427,6 +428,74 @@ test("get_portfolio isolates tokens whose balance cannot be read", async t => {
   assert.ok(Date.now() - started < 1_000, `${Date.now() - started} ms`);
   assert.equal(late.unreadable_tokens.length, 200);
   assert.equal(late.positions.find(p => p.address?.toLowerCase() === usdc.toLowerCase()).balance, "1");
+});
+
+test("portfolio prices respect current holdings and expire when the catalog is unavailable", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  await ctx.knownTokens();
+  const portfolio = async () => data(await client.callTool({ name: "get_portfolio", arguments: { address: account } }));
+  ctx.indexer.accountAssets = async () => ({ items: [{ assetId: usdc, price: 0 }] });
+  assert.equal((await portfolio()).total_value_usd_excl_native, 0);
+  ctx.indexer.accountAssets = async () => ({ items: [{ assetId: usdc }] });
+  assert.equal((await portfolio()).total_value_usd_excl_native, undefined);
+  ctx.indexer.accountAssets = ctx.indexer.listAssets = async () => { throw new Error("offline"); };
+  const recent = await portfolio();
+  assert.equal(recent.total_value_usd_excl_native, 2);
+  assert.equal(recent.positions[1].catalog_price_fetched_at_ms, now);
+  now += 300_001;
+  assert.equal((await portfolio()).total_value_usd_excl_native, undefined);
+  ctx.indexer.listAssets = async () => ({ items: [] });
+  now += 20_001;
+  assert.equal((await portfolio()).total_value_usd_excl_native, undefined);
+});
+
+test("search and get_asset cannot return an expired catalog price through cached labels", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  ctx.indexer.getAsset = async () => { throw new Error("offline"); };
+  const asset = async () => data(await client.callTool({ name: "get_asset", arguments: { asset: "USDC" } }));
+  const search = async () => data(await client.callTool({ name: "search", arguments: { query: usdc } })).token;
+  assert.equal((await asset()).price, 2);
+  assert.equal((await search()).price, 2);
+  ctx.indexer.listAssets = async () => { throw new Error("offline"); };
+  now += 300_000;
+  assert.equal((await asset()).price, undefined);
+  assert.equal((await search()).price, undefined);
+  assert.equal(ctx.cachedTokens().find(token => token.address.toLowerCase() === usdc.toLowerCase()).price, undefined);
+});
+
+test("search refreshes an expired catalog price when the explorer is reachable", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  let now = Date.now(), loads = 0, price = 2;
+  t.mock.method(Date, "now", () => now);
+  ctx.indexer.listAssets = async () => {
+    loads++;
+    return { items: [{ contract: usdc, symbol: "USDC", name: "USD Coin", type: "ERC20", decimals: 18, price }] };
+  };
+  const search = async () => data(await client.callTool({ name: "search", arguments: { query: usdc } })).token;
+  assert.equal((await search()).price, 2);
+  price = 3;
+  now += 300_000;
+  await search();
+  assert.equal((await search()).price, 3);
+  assert.equal(loads, 2);
+});
+
+test("a clock that moves backwards refreshes the catalog instead of hiding prices", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  let now = Date.now(), loads = 0;
+  t.mock.method(Date, "now", () => now);
+  const listAssets = ctx.indexer.listAssets;
+  ctx.indexer.listAssets = async (...args) => { loads++; return listAssets(...args); };
+  const search = async () => data(await client.callTool({ name: "search", arguments: { query: usdc } })).token;
+  assert.equal((await search()).price, 2);
+  now -= 60_000;
+  await search();
+  assert.equal((await search()).price, 2);
+  assert.equal(loads, 2);
 });
 
 test("get_portfolio preserves finite valuations when explorer prices overflow", async t => {
@@ -894,6 +963,9 @@ test("stalled token reads leave or release queue slots for explorer tokens", { t
       mode === "all-price" ? ["CENT", "OPTIONAL"] : mode === "price" ? ["CENT", "WCENT", "OPTIONAL"]
       : mode === "all-balance" ? ["CENT", "USDC", "WCENT", "OPTIONAL", "OPTIONAL", "OPTIONAL"]
         : ["CENT", "USDC", "WCENT", mode === "symbol" ? "?" : "OPTIONAL"]);
+    for (const option of result.options) {
+      assert.equal(option.wallet_supported, ["CENT", "USDC", "WCENT"].includes(option.token));
+    }
     if (mode === "all-price") {
       const seeds = Object.values(ctx.config.manifest.canonicalTokens).map(pin => getAddress(pin.address));
       assert.deepEqual(new Set(result.temporarily_unavailable), new Set([getAddress(usdc), getAddress(wcent), ...seeds, ...slowTokens]));
@@ -1221,7 +1293,7 @@ test("explorer token sampling reports a cut page or a following page as truncate
   }
 });
 
-test("temporary token metadata failures are retried without changing cached units", async t => {
+test("temporary metadata failures are retried and token units are refreshed", async t => {
   const ctx = new Ctx(MAINNET);
   let down = true, decimalsReads = 0;
   t.mock.method(ctx.indexer, "listAssets", async () => ({ items: [] }));
@@ -1237,7 +1309,7 @@ test("temporary token metadata failures are retried without changing cached unit
   const second = await ctx.resolveToken(usdc);
   assert.equal(second.symbol, "USDC");
   assert.equal(second.name, "USD Coin");
-  assert.equal(decimalsReads, 1);
+  assert.equal(decimalsReads, 2);
 });
 
 test("resolved token units come from chain and survive explorer refreshes, including zero decimals", async t => {
@@ -1250,7 +1322,7 @@ test("resolved token units come from chain and survive explorer refreshes, inclu
   now += 300001;
   assert.equal((await ctx.resolveToken("USDC")).decimals, 6);
   assert.equal((await ctx.resolveToken("WHOLE")).decimals, 0);
-  assert.equal(reads.filter(r => r.functionName === "decimals").length, 2);
+  assert.equal(reads.filter(r => r.functionName === "decimals").length, 6);
   assert.equal((await ctx.resolveToken("CENT")).decimals, 18);
 });
 
@@ -1263,6 +1335,42 @@ test("explorer metadata cannot bypass failed or invalid on-chain decimal reads",
   const { ctx } = context();
   ctx.client.readContract = async () => { throw new Error("RPC unavailable"); };
   await assert.rejects(ctx.resolveToken(usdc), /RPC unavailable/);
+});
+
+test("unsigned transfers and swaps refresh units and enforce slippage down to one base unit", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    result: { callGasLimit: "0x100", verificationGasLimit: "0x100", preVerificationGas: "0x100" },
+  }));
+  assert.equal((await ctx.resolveToken(usdc)).decimals, 6);
+  let quote = 1n;
+  const read = ctx.client.readContract;
+  ctx.client.readContract = async call => {
+    if (call.functionName === "decimals") return 3;
+    if (call.functionName === "quoteExactInputSingle") return [quote, 0n, 0, 100000n];
+    return read(call);
+  };
+  const batch = async (name, args) => {
+    const result = data(await client.callTool({ name, arguments: { account, ...args } }));
+    return decodeFunctionData({ abi: accountAbi, data: result.user_operation.callData }).args[2];
+  };
+  const transfer = await batch("build_transfer", { to: recipient, token: "USDC", amount: "1" });
+  assert.equal(decodeFunctionData({ abi: erc20Abi, data: transfer[0] }).args[1], 1000n);
+  for (const [out, expected] of [[1n, 1n], [10n, 10n], [100n, 99n], [101n, 100n]]) {
+    quote = out;
+    const swap = await batch("build_swap", { token_in: "USDC", token_out: "CENT", amount_in: "1", slippage_bps: 100 });
+    const trade = decodeFunctionData({ abi: swapRouterAbi, data: swap[1] }).args[0];
+    assert.equal(trade.amountIn, 1000n);
+    assert.equal(trade.amountOutMinimum, expected);
+    assert.equal(decodeFunctionData({ abi: swapRouterAbi, data: swap[2] }).args[0], expected);
+  }
+});
+
+test("build_transaction selects the nonce after pending transactions", async t => {
+  const { ctx } = context(), client = await connect(t, ctx);
+  ctx.client.getTransactionCount = async ({ blockTag }) => blockTag === "pending" ? 8 : 7;
+  const tx = data(await client.callTool({ name: "build_transaction", arguments: { from: account, to: recipient } }));
+  assert.equal(tx.unsigned_transaction.nonce, "0x8");
 });
 
 test("public transfers, swaps and portfolio use authoritative units instead of explorer decimals", async t => {
@@ -2261,4 +2369,118 @@ test("public broadcast confirms the explorer bundle when the bundler points to a
   assert.equal(response.status, "confirmed");
   assert.equal(response.user_op_hash, expected);
   assert.equal(response.transaction_hash, indexed);
+});
+
+test("TransferGate checks every final call as the sender, including USDC gas", async t => {
+  const { ctx } = context(), checks = [];
+  const read = ctx.client.readContract;
+  ctx.client.readContract = async call => {
+    if (call.functionName === "checkApproval") {
+      checks.push(call);
+      return { reject: checks.length === 1 ? 1 : 0 };
+    }
+    const values = { usdcToken: usdc, usdcPoolFee: 3000, overheadGas: 100n, maxVerificationGas: 1000000n,
+      requiredPaymentUsdc: call.args?.[0] === 100n ? 26000n : 30000n };
+    return values[call.functionName] ?? read(call);
+  };
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    result: { callGasLimit: "0x100", verificationGasLimit: "0x100", preVerificationGas: "0x100" },
+  }));
+  const client = await connect(t, ctx);
+  const result = data(await client.callTool({ name: "build_transfer", arguments: {
+    account, token: "CENT", amount: "1", to: recipient, gas_token: "USDC",
+  } }));
+  const [targets, values, payloads] = decodeFunctionData({ abi: accountAbi, data: result.user_operation.callData }).args;
+  assert.equal(checks.length, 2);
+  assert.deepEqual(checks.map(c => c.account), [account, account]);
+  assert.deepEqual(checks.map(c => c.args), targets.map((target, i) => [target, values[i], payloads[i]]));
+  assert.deepEqual(result.transfer_gate.map(c => c.result), ["PENDING", "APPROVED"]);
+});
+
+test("explorer API paths preserve the configured query on every page", async t => {
+  const indexer = new IndexerClient("https://explorer.example/api/v2/?key=example%2Btoken");
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async url => {
+    requests.push(url);
+    return Response.json({ items: [{}], next_page_params: requests.length === 1 ? { id: 9 } : null });
+  });
+  await indexer.listAssets({ type: "ERC20" });
+  assert.equal(requests.length, 2);
+  for (const url of requests) {
+    assert.equal(url.pathname, "/api/v2/tokens");
+    assert.equal(url.searchParams.get("key"), "example+token");
+    assert.equal(url.searchParams.get("type"), "ERC-20");
+  }
+  assert.equal(requests[1].searchParams.get("id"), "9");
+});
+
+test("get_user_operation separates same-sender executions and marks uncertain transfers as bundle data", async t => {
+  const ctx = new Ctx(MAINNET), client = await connect(t, ctx);
+  const tx = hash("ab"), first = hash("11"), second = hash("22");
+  const boundary = { address: entryPoint, logIndex: 4, topics: encodeEventTopics({
+    abi: [{ type: "event", name: "BeforeExecution", inputs: [] }], eventName: "BeforeExecution",
+  }) };
+  const logs = [boundary, { ...operationLog(first), logIndex: 6 }, { ...operationLog(second), logIndex: 8 }];
+  ctx.client.getTransactionReceipt = async () => bundleReceipt(tx, logs);
+  let missing = false, blockHash;
+  t.mock.method(globalThis, "fetch", async url => {
+    if (url.pathname.endsWith("/token-transfers")) return Response.json({
+      items: [3, 5, 7].map(i => ({ transaction_hash: tx, from: account, to: recipient, value: String(i),
+        log_index: missing ? undefined : String(i), block_number: 8, block_hash: blockHash })), next_page_params: null,
+    });
+    return Response.json({ sender: account, hash: url.pathname.split("/").at(-1), transaction_hash: tx });
+  });
+  const get = async hash => data(await client.callTool({ name: "get_user_operation", arguments: { hash } }));
+  assert.deepEqual((await get(first)).transfers.map(t => t.amount), ["5"]);
+  assert.deepEqual((await get(second)).transfers.map(t => t.amount), ["7"]);
+  blockHash = hash("44");
+  assert.equal((await get(second)).transfer_scope, "bundle");
+  blockHash = hash("33");
+  assert.equal((await get(second)).transfer_scope, "operation");
+  for (const noIndex of [true, false]) {
+    missing = noIndex;
+    if (!missing) logs.shift();
+    const uncertain = await get(second);
+    assert.equal(uncertain.transfer_scope, "bundle");
+    assert.equal(uncertain.transfers, undefined);
+    assert.equal(uncertain.bundle_transfers.length, 3);
+  }
+});
+
+test("get_transaction distinguishes empty, capped and unavailable explorer lists independently", async t => {
+  const client = await connect(t, new Ctx(MAINNET));
+  const tx = hash("ab");
+  let operations, transfers;
+  t.mock.method(globalThis, "fetch", async url => {
+    if (url.pathname.endsWith(tx)) return Response.json({ hash: tx });
+    const list = url.pathname.endsWith("/operations") ? operations : transfers;
+    if (!list) return new Response(null, { status: 503 });
+    return Response.json(list);
+  });
+  const get = async () => data(await client.callTool({ name: "get_transaction", arguments: { hash: tx } }));
+  const page = n => ({ items: Array.from({ length: n }, () => ({ transaction_hash: tx })), next_page_params: null });
+  operations = page(0);
+  transfers = page(101);
+  const capped = await get();
+  assert.equal(capped.transfers.length, 100);
+  assert.equal(capped.transfers_truncated, true);
+  assert.equal(capped.transfers_available, true);
+  assert.deepEqual(capped.user_operations, []);
+  assert.equal(capped.user_operations_available, true);
+  assert.equal(capped.user_operations_truncated, false);
+
+  operations = page(101);
+  transfers = undefined;
+  const outage = await get();
+  assert.equal(outage.user_operations.length, 100);
+  assert.equal(outage.user_operations_truncated, true);
+  assert.equal(outage.transfers_available, false);
+  assert.deepEqual(outage.transfers, []);
+  assert.equal(outage.transfers_truncated, undefined);
+
+  operations = { items: [] };
+  transfers = page(100);
+  const malformed = await get();
+  assert.equal(malformed.user_operations_available, false);
+  assert.equal(malformed.transfers_truncated, false);
 });

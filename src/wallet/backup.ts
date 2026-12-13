@@ -1,14 +1,15 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { join } from "node:path";
+import { stat } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { canonicalJson, type Config } from "../config.js";
 import { previousImplementationConfig } from "../account-upgrade.js";
-import { authenticateWallet, parseEnvelope, sealWallet, unlockWallet, WalletError } from "./keystore.js";
-import { authorize, scrypt } from "./policy.js";
+import { authenticateWallet, manifestApproval, parseEnvelope, sealWallet, unlockWallet, WalletError } from "./keystore.js";
+import { authorize, scrypt, type Limits } from "./policy.js";
 import { digest, Journal, journalApprovesManifest, journalApprovesNetwork, journalSchema, ownsNonce, type JournalData } from "./journal.js";
 import { implementationReview, prepareImplementationUpgrade } from "./implementation.js";
 import { readBackupFile, readPrivate, writeNew } from "./files.js";
-import type { WalletStore, WalletSession } from "./store.js";
+import { assertPortablePolicy, type WalletStore, type WalletSession } from "./store.js";
 
 const b64 = (size: number) => z.string().refine(s => Buffer.from(s, "base64").length === size && Buffer.from(s, "base64").toString("base64") === s);
 const headerSchema = z.strictObject({ schemaVersion: z.literal(1), kdf: z.strictObject({ name: z.literal("scrypt"), N: z.literal(131072), r: z.literal(8), p: z.literal(1), dkLen: z.literal(32), salt: b64(16) }), cipher: z.strictObject({ name: z.literal("AES-256-GCM"), nonce: b64(12) }) });
@@ -32,17 +33,38 @@ async function decrypt(config: Config, bundle: unknown, passphrase: Buffer) {
   finally { key?.fill(0); plaintext?.fill(0); wrappingKey?.fill(0); }
 }
 
-export async function backupWallet(config: Config, store: WalletStore, out: string, administration: Buffer, recovery: Buffer): Promise<void> {
+export async function backupWallet(config: Config, store: WalletStore, out: string, administration: Buffer, recovery: Buffer, reviewedLimits?: Limits): Promise<void> {
   if (recovery.length < 12) throw new WalletError("policy_denied", "Use a recovery passphrase of at least 12 bytes");
   await store.session(async s => {
     await authorize(s.envelope.policy, administration);
+    // Stop files may be absent when the backup is written, then replaced or
+    // removed during recovery. Compare directory identities to cover aliases.
+    const name = process.platform === "win32" ? basename(out).replace(/[. ]+$/, "") : basename(out);
+    if (/^disabled(?:\.(?:pending|observed|claimed))?$/i.test(name)) {
+      const [parent, wallet] = await Promise.all([dirname(out), s.directory].map(path => stat(path, { bigint: true })));
+      if (parent.dev === wallet.dev && parent.ino === wallet.ino) {
+        throw new WalletError("validation_failed", "This backup path is reserved for emergency stops. Choose a file outside the wallet directory.");
+      }
+    }
     const journal = await Journal.open(s);
     if (journal.data.records.some(r => ownsNonce(r.status))) throw new WalletError("operation_pending", "Reconcile all nonce-owning operations before backup");
+    // Setup backs up the reviewed limits before ENABLE. Reseal a disabled copy
+    // without changing live permissions or approving a new manifest.
+    let envelope = s.envelope;
+    if (reviewedLimits && envelope.policy.configured) {
+      const owner = unlockWallet(config, envelope, s.wrappingKey);
+      try {
+        const { walletId, keyStorage: { creationToken, kind: storage } } = envelope;
+        envelope = sealWallet(config, { schemaVersion: 1, walletId, creationToken, storage }, owner, s.wrappingKey,
+          { ...envelope.policy, enabled: false, limits: reviewedLimits, restored: true }, manifestApproval(envelope));
+      } finally { owner.fill(0); }
+    }
+    assertPortablePolicy(envelope);
     const header = headerSchema.parse({ schemaVersion: 1, kdf: { name: "scrypt", N: 131072, r: 8, p: 1, dkLen: 32, salt: randomBytes(16).toString("base64") }, cipher: { name: "AES-256-GCM", nonce: randomBytes(12).toString("base64") } });
     const key = await scrypt(recovery, Buffer.from(header.kdf.salt, "base64"));
     // Process ownership is local to this running wallet. Keep durable POST evidence, but never export an active claim.
     const { x402Flights: _flights, ...portable } = journal.data;
-    const plaintext = Buffer.from(canonicalJson({ envelope: s.envelope, wrappingKey: s.wrappingKey.toString("base64"), journal: portable }));
+    const plaintext = Buffer.from(canonicalJson({ envelope, wrappingKey: s.wrappingKey.toString("base64"), journal: portable }));
     try {
       const cipher = createCipheriv("aes-256-gcm", key, Buffer.from(header.cipher.nonce, "base64"));
       cipher.setAAD(Buffer.from(canonicalJson(header)));

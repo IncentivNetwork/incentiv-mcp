@@ -129,6 +129,9 @@ and native credential APIs do not guarantee complete memory zeroization.
     public.json                 # replaceable display cache
     master.key                  # explicit file-key mode only
     disabled                    # emergency-stop marker, when present
+    disabled.pending            # second stop file until reviewed reactivation
+    disabled.observed           # optional receipt for the last recorded stop
+    disabled.claimed            # interrupted stop removal or upgrade
     operations/
       journal.json              # authenticated atomic history and spend ledger
 ```
@@ -166,13 +169,56 @@ Unverifiable ownership or an abandoned recovery lock requires inspection, not
 automatic deletion. Contention is bounded and can return `wallet_locked`; retrying
 uses the same wallet. The same root lock now serializes wallet sessions, policy
 updates, backup snapshots and transaction/nonce handling. Sends reconcile pending
-records before allocating a nonce. Emergency disable creates its marker without
-waiting for this lock. Sign and relay paths recheck it. The `disable` command
-then saves the authenticated policy as disabled when it can open a verified
-wallet session. Keep the marker if the command reports that it could not save
-the policy. A later status check, x402 check or signing attempt that sees the
-marker in a verified session tries again. After the policy is saved as disabled,
-re-enabling requires the administration passphrase.
+records before allocating a nonce. Emergency disable writes two private files
+without waiting for this lock. Either file blocks signing and relay. This also
+supports older wallets and restored copies that have only `disabled`. The
+command checks the destination paths without walking the changing journal.
+It attempts both writes even if one fails. If the network configuration loads,
+the CLI also tries to record the stop in the wallet policy even when both
+writes fail. Any marker failure still reports an error because an in-flight
+request may have missed the stop. Keep any stop files and retry the command.
+
+Keep encrypted backups outside the wallet directory. The backup command
+reserves `disabled`, `disabled.pending`, `disabled.observed` and `disabled.claimed`
+there because stop handling can replace or remove those files.
+
+**Keep both stop files.** If the CLI cannot open a verified session, losing both files
+before the policy is saved can undo the stop. The same applies if a later
+session sees the stop but cannot write the policy. A later status check, policy
+review, activation check, x402 check or signing attempt that sees a new stop
+tries to record it, even before first setup or when signing is already disabled.
+
+Recording a stop reseals the wallet with a fresh nonce. This invalidates earlier
+activation reviews even if both stop files later disappear. After that write,
+`disabled.observed` caches a digest of the nonce and the stop files so repeated
+checks of the same stop can preserve a fresh review. The receipt may remain
+after reactivation. It cannot enable or disable signing on its own. If it is
+missing or damaged while a stop is present, the next check records the stop
+again and replaces it, and the user may need to repeat the review. If a
+verified session cannot read a stop file, it tries to save a disabled policy
+and invalidate prior reviews before reporting the read error.
+
+Each disable writes a random identifier. Older clients and restore write fixed
+text, so a stop they write after a loss would look like one already recorded.
+A session that sees fixed text saves a disabled policy before moving the file,
+checks that it still contains the observed text and creates a fresh identifier
+only if the original path is free. It leaves other stop files alone, so an older
+client can still clear a stop that an older client wrote. If interrupted, leave
+`disabled.claimed` in place. The next stop check restores the primary marker
+without overwriting a newer stop. If the replacement
+fails, the session still refuses, and activation stays refused until the
+replacement succeeds and the wallet is reviewed again. An older client still
+skips its disable when `disabled` already exists.
+
+Re-enable with this version after it writes a stop. An older client sees only
+`disabled`. Its re-enable leaves `disabled.pending`, so an older MCP server may
+sign while a newer session disables the wallet again.
+
+To re-enable, review the wallet again and supply the administration passphrase.
+The review identifies the encrypted policy version and the exact set of stop
+files. Activation saves a disabled policy before removing those files, so an
+interruption during removal leaves signing blocked. A new disable invalidates
+the earlier review, including a pending first setup.
 
 ## Error codes
 
@@ -216,11 +262,22 @@ incentiv-mcp wallet x402 clear-archive [--older-than-days <n>]
 incentiv-mcp wallet migrate [1]
 ```
 
-`policy configure` reads a policy JSON path interactively, displays its contents
-and pending operations, asks for explicit confirmation, and requires the existing
-administration passphrase (or establishes it on first setup). Copy and adjust
-[wallet-policy.example.json](wallet-policy.example.json). Its empty recipient
-allowlist permits no autonomous recipient; replace sample amounts with your explicit limits.
+`wallet policy configure` displays the wallet and pending operations before
+asking for a JSON file path. **The file replaces all limits and permissions.**
+
+- For an existing policy, copy only the displayed `wallet.policy.limits` object
+  and edit the fields you want to change. Omitting `x402` or `agentRegistry`
+  removes that permission. See [renewing an expired policy](wallet-usage.md#expired-policy).
+- For a first policy, copy [wallet-policy.example.json](wallet-policy.example.json)
+  and set your own limits. Its empty recipient allowlist permits no autonomous transfers.
+
+The command displays the proposed limits for confirmation and requires the
+administration passphrase (or establishes one on first setup). Type `SINGLE ACTIVE INSTANCE`
+only after disabling any other copies. Any other reply cancels activation.
+The wallet file, including policy and account metadata, must fit within 64 KiB.
+Setup, policy changes and backups reserve space for the restored wallet’s disabled
+state and OS credential storage, even when the source uses a file key. If the policy
+is too large, shorten the allowlists and try again.
 All amounts are integer raw token units: `1000000` is one unit of a 6-decimal token.
 Token keys are `native` or pinned contract addresses. ERC-20 transfers need selector
 `0xa9059cbb` under the token's `targets` entry; swaps additionally need the exact
@@ -228,8 +285,8 @@ router/token selectors and either explicit `trustedRpcOrigins` or two
 administrator-attested independently operated RPC origins. Add the gas token to
 the token limits too.
 
-Saving policy through the CLI can re-enable a disabled wallet while an operation
-owns a nonce. Use this path when a pending operation blocks the backup that
+Saving with `wallet policy configure` enables signing even if the wallet was
+disabled. Use this path when a pending operation blocks the backup that
 guided setup requires. Review the exact limits and pending records before
 authorizing the change. To re-enable solely for recovery, use a policy that
 grants only the intended ongoing permissions; terminal replacement is reviewed
@@ -255,8 +312,9 @@ Capability approval compares the previous complete configuration to the currentl
 configured proposal. When the only change is the Agent Registry, it derives the
 previous one by removing the registry; otherwise pass it with `--previous`. It verifies all proposed pins/handshake before
 unlocking, requires the administration factor and unchanged displayed review,
-rejects pending signatures and any immutable identity change, and preserves all
-history and consumed spend. The journal records an approved manifest before the
+rejects operations holding the main account nonce and any immutable identity change,
+and preserves all history and consumed spend. Unresolved x402 payments use separate
+nonce lanes. They remain reserved and can still settle after approval. The journal records an approved manifest before the
 envelope activates it; interrupted updates remain retryable. Unsigned approvals
 are cancelled and policy is disabled until reviewed again.
 
@@ -392,6 +450,9 @@ file. Restore reads the backup as any regular file of at most 24 MiB, whatever
 its owner or permissions, since a copy from another computer rarely keeps them;
 its encryption protects it. Restore refuses any existing wallet evidence, rechecks the network, uses
 new local wrapping custody and the atomic creation protocol, and starts disabled.
+Restore writes the stop marker and authenticated history before the staged keystore.
+If an interrupted restore left a keystore without valid history, the wallet keeps
+the staged files for recovery. Use the original backup in an empty profile.
 Unsigned approvals are cancelled while preserving request IDs. Re-enable requires
 acknowledging that source copies are disabled or destroyed and reconciling history
 and the on-chain nonce. Cross-machine duplicate use cannot be prevented.

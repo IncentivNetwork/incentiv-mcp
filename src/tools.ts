@@ -1,3 +1,4 @@
+import { operationLogRange } from "./userop-receipt.js";
 import { z } from "zod";
 import { setTimeout as sleep } from "node:timers/promises";
 import { publicErrorMessage, publicServiceUrl } from "./public-output.js";
@@ -6,6 +7,7 @@ import { NetworkError, networkStatusFields, verifyNetwork } from "./network.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   createPublicClient,
+  decodeFunctionData,
   encodeFunctionData,
   formatTransactionReceipt,
   formatUnits,
@@ -26,6 +28,7 @@ import type { Ctx, TokenInfo } from "./context.js";
 import { NATIVE, TokenSymbolError } from "./context.js";
 import { isTransportFailure } from "./agent-registry.js";
 import {
+  accountAbi,
   bulkBalanceReaderAbi,
   erc20Abi,
   paymasterAbi,
@@ -113,22 +116,27 @@ async function tokenBalance(ctx: Pick<Ctx, "client">, token: TokenInfo, account:
 }
 
 /** Check each call against TransferGate, as the account will. */
-async function gateCheck(ctx: Ctx, calls: Call[], screening: WormholeScreening) {
+async function gateCheck(ctx: Ctx, account: Address, callData: Hex, screening: WormholeScreening) {
+  // Inspect the final batch, including the exact gas payment prepended during estimation.
+  const batch = decodeFunctionData({ abi: accountAbi, data: callData });
+  if (batch.functionName !== "executeBatch") throw new Error("Expected a smart-account batch");
+  const [targets, values, payloads] = batch.args;
   const out = [];
-  for (const call of calls) {
+  for (const [i, target] of targets.entries()) {
     try {
       const r = await ctx.client.readContract({
         address: ctx.config.manifest.contracts.transferGate.address,
         abi: transferGateAbi,
         functionName: "checkApproval",
-        args: [call.to, call.value, call.data],
+        account,
+        args: [target, values[i], payloads[i]],
       });
       const reason = TRANSFER_GATE_REASONS[Number(r.reject)] ?? `UNKNOWN(${r.reject})`;
-      out.push({ target: call.to, result: reason, ok: reason === "APPROVED" });
+      out.push({ target, result: reason, ok: reason === "APPROVED" });
     } catch (e) {
       const report = screening.report();
       const message = report.text(publicErrorMessage(e), "result");
-      out.push(report.output({ target: call.to, result: `check failed: ${message}`, ok: false }));
+      out.push(report.output({ target, result: `check failed: ${message}`, ok: false }));
     }
   }
   return out;
@@ -195,7 +203,9 @@ async function buildSwapPlan(ctx: Ctx, args: SwapArgs, routeSymbol: (token: Toke
   if (amountOut === 0n) {
     return { error: `No liquidity for ${route.description} at the ${feeTier / 10_000}% fee tier. The quote is zero, so this swap cannot execute. Try another route, fee tier, or amount.` };
   }
-  const minOut = route.kind === "wrap" || route.kind === "unwrap" ? amountOut : (amountOut * (10_000n - slippageBps)) / 10_000n;
+  // Round the required output up to a whole base unit so slippage never exceeds the requested cap.
+  const minOut = route.kind === "wrap" || route.kind === "unwrap" ? amountOut
+    : (amountOut * (10_000n - slippageBps) + 9_999n) / 10_000n;
   const gasToken = args.gas_token ? await ctx.resolveToken(args.gas_token) : undefined;
   const calls = buildSwapCalls(ctx, tokenIn, tokenOut, route, amountIn, minOut, account, true);
   return { account, tokenIn, tokenOut, amountIn, amountOut, minOut, route, slippageBps, gasToken, calls };
@@ -509,7 +519,9 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           continue;
         }
         const human = Number(formatUnits(bal, info.decimals));
-        const price = holding?.price && holding.price > 0 ? holding.price : info.price;
+        // A current holding supersedes the catalog, including a zero or missing exchange rate.
+        const catalog = holding ? undefined : ctx.catalogPrice(address);
+        const price = holding?.price ?? catalog?.price;
         const usd = price === undefined ? undefined : human * price;
         const valueUsd = usd !== undefined && Number.isFinite(usd) ? usd : undefined;
         if (valueUsd !== undefined) {
@@ -525,6 +537,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           balance: formatUnits(bal, info.decimals),
           raw: bal.toString(),
           price_usd: price,
+          catalog_price_fetched_at_ms: catalog?.fetchedAt,
           value_usd: valueUsd === undefined ? undefined : Number(valueUsd.toFixed(2)),
         }, ["token", "name"]));
       }
@@ -736,6 +749,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
       const account = args.address ? ctx.resolveAccount(args.address) : undefined;
       const maxAdditionalTokens = 24;
       const configuredTokens = Object.values(cfg.manifest.canonicalTokens).map(pin => pin.address);
+      const walletTokens = new Set([...configuredTokens, cfg.manifest.contracts.wcent.address].map(a => a.toLowerCase()));
       const sample = { callGasLimit: 350_000n, verificationGasLimit: 400_000n, preVerificationGas: 60_000n };
       const controller = new AbortController();
       const deadline = AbortSignal.timeout(45_000);
@@ -783,6 +797,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         return {
           token: cfg.identity.nativeSymbol,
           method: "native (no paymaster)",
+          wallet_supported: true,
           estimated_cost: `${formatUnits(cost, 18)} ${cfg.identity.nativeSymbol} (max)`,
           balance: balance !== undefined ? formatUnits(balance, 18) : undefined,
           balance_available: account ? balance !== undefined : undefined,
@@ -850,6 +865,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
             token: displaySymbol(token, report, "token"),
             address: token.address,
             method: "Unified Token Paymaster",
+            wallet_supported: walletTokens.has(token.address.toLowerCase()),
             estimated_cost: `${formatUnits(amount, token.decimals)} ${displaySymbol(token, report, "estimated_cost")}`,
             balance: balance !== undefined ? formatUnits(balance, token.decimals) : undefined,
             balance_available: account ? balance !== undefined : undefined,
@@ -868,7 +884,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
         native_pricing_available: native !== undefined,
         token_pricing_available: pricing !== undefined,
         temporarily_unavailable: temporarilyUnavailable,
-        note: "Estimates assume a typical single-transfer user operation. Explorer discovery samples one page. A missing token may be outside the sample. Pass gas_token to send_transfer, send_swap or link_agent to use one.",
+        note: "Estimates assume a typical single-transfer user operation. Explorer discovery samples one page. A missing token may be outside the sample. Only wallet_supported options are recognized by send_transfer, send_swap and link_agent. Policy and balance checks still apply. Other priced tokens can be used with unsigned builders.",
         options,
       });
     }),
@@ -930,20 +946,24 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     "get_transaction",
     {
       title: "Get transaction",
-      description: "Look up a transaction by hash, including its user operations and token transfers.",
+      description: "Look up a transaction by hash, including up to 100 user operations and 100 token transfers. Check user_operations_available and transfers_available before interpreting empty lists, and user_operations_truncated and transfers_truncated for additional results.",
       inputSchema: { hash: z.string().describe("Transaction hash (0x...)") },
       annotations: { readOnlyHint: true },
     },
     wrap(async (args: { hash: string }) => {
       const [tx, userops, transfers] = await Promise.all([
         ctx.indexer.getTransaction(args.hash),
-        ctx.indexer.transactionUserOperations(args.hash).catch(() => ({ items: [] })),
-        ctx.indexer.transactionTransfers(args.hash).catch(() => ({ items: [] })),
+        ctx.indexer.transactionUserOperations(args.hash).catch(() => undefined),
+        ctx.indexer.transactionTransfers(args.hash).catch(() => undefined),
       ]);
       return ok({
         transaction: screenTx(tx),
-        user_operations: userops.items.map(screenOpSummary),
-        transfers: transfers.items.map(screenTransfer),
+        user_operations: userops?.items.map(screenOpSummary) ?? [],
+        user_operations_available: !!userops,
+        user_operations_truncated: userops?.truncated,
+        transfers: transfers?.items.map(screenTransfer) ?? [],
+        transfers_available: !!transfers,
+        transfers_truncated: transfers?.truncated,
         explorer: ctx.explorerTx(args.hash),
       });
     }),
@@ -953,16 +973,34 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     "get_user_operation",
     {
       title: "Get user operation",
-      description: "Look up an Incentiv user operation (AA transaction) by its hash, including resulting token transfers.",
+      description: "Look up an Incentiv user operation (AA transaction) by its hash, including token transfers between its EntryPoint log boundaries. If attribution fails, bundle_transfers covers the whole transaction.",
       inputSchema: { hash: z.string().describe("User operation hash (0x...)") },
       annotations: { readOnlyHint: true },
     },
     wrap(async (args: { hash: string }) => {
-      const [op, transfers] = await Promise.all([
-        ctx.indexer.getUserOperation(args.hash),
-        ctx.indexer.userOperationTransfers(args.hash).catch(() => ({ items: [] })),
+      const op = await ctx.indexer.getUserOperation(args.hash);
+      const summary = { user_operation: screenOp(op), explorer: ctx.explorerOp(args.hash) };
+      const tx = op.transactionHash;
+      if (typeof tx !== "string" || !/^0x[0-9a-f]{64}$/i.test(tx)) return ok({ ...summary, transfer_scope: "unavailable" });
+      const [page, receipt] = await Promise.all([
+        ctx.indexer.transactionTransfers(tx).catch(() => undefined),
+        ctx.client.getTransactionReceipt({ hash: tx as Hex }).catch(() => undefined),
       ]);
-      return ok({ user_operation: screenOp(op), transfers: transfers.items.map(screenTransfer), explorer: ctx.explorerOp(args.hash) });
+      if (!page) return ok({ ...summary, transfer_scope: "unavailable" });
+      const transfers = page.items.map(screenTransfer);
+      const range = receipt && receipt.transactionHash.toLowerCase() === tx.toLowerCase()
+        ? operationLogRange(receipt, cfg.identity.entryPoint.address, args.hash) : undefined;
+      const result = { ...summary, transfers_truncated: page.truncated };
+      if (!range || page.items.some(item => item.logIndex === undefined ||
+        typeof item.transactionHash !== "string" || item.transactionHash.toLowerCase() !== tx.toLowerCase() ||
+        (item.blockHash != null && (typeof item.blockHash !== "string" || item.blockHash.toLowerCase() !== receipt?.blockHash?.toLowerCase())) ||
+        (item.blockNumber !== undefined && String(item.blockNumber) !== String(receipt?.blockNumber)))) {
+        return ok({ ...result, transfer_scope: "bundle", bundle_transfers: transfers });
+      }
+      return ok({ ...result, transfer_scope: "operation", transfers: transfers.filter((_, i) => {
+        const index = page.items[i].logIndex!;
+        return range.start < index && index < range.end;
+      }) });
     }),
   );
 
@@ -1114,13 +1152,13 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     report: WormholeReport,
     deploy?: { owner?: Address; salt?: bigint },
   ): Promise<ToolResult> => {
-    const gate = await gateCheck(ctx, calls, screening);
     let prepared;
     try {
       prepared = await buildUserOpUnsigned(ctx, { account, calls, gasToken, ...deploy });
     } catch (e) {
       return err(`Could not build the operation: ${describeEstimationError(e)}`);
     }
+    const gate = await gateCheck(ctx, prepared.op.sender, prepared.op.callData, screening);
     const deploysAccount = !!prepared.op.factory;
     return ok(report.output({
       ...extra,
@@ -1282,7 +1320,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
     {
       title: "Build a plain transaction (unsigned)",
       description:
-        "Construct an UNSIGNED EIP-1559 transaction for a plain EOA (nonce, gas, fees, chainId all filled). Returns it for the caller to sign with their own key and submit via broadcast_transaction. Native CENT gas only; no paymaster or batching. Use build_transfer/build_swap for smart-account (paymaster/batched) operations.",
+        "Construct an UNSIGNED EIP-1559 transaction for a plain EOA (nonce, gas, fees, chainId all filled). The nonce comes after transactions pending at the RPC, so it queues behind a stuck transaction and does not replace it. Returns it for the caller to sign with their own key and submit via broadcast_transaction. Native CENT gas only; no paymaster or batching. Use build_transfer/build_swap for smart-account (paymaster/batched) operations.",
       inputSchema: {
         from: z.string().describe("Sender EOA address (0x...)"),
         to: z.string().describe("Target address (0x...)"),

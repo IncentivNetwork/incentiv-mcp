@@ -12,6 +12,8 @@ import { WALLET_TOOL_NAMES as WALLET_TOOLS, X402_TOOL_NAMES as X402_TOOLS } from
  * registered tools. Served as an MCP resource and as a local HTML page.
  */
 
+const walletStatus = "For an expired policy, get_agent_wallet reports policy_expired unless signing is disabled. In that case wallet_disabled takes priority. Check next_action for renewal instructions. Saving a renewed policy enables signing.";
+
 /** Grouping follows the tool naming. */
 const GROUPS: { title: string; blurb: string; match: (t: ToolDoc) => boolean }[] = [
   {
@@ -26,12 +28,12 @@ const GROUPS: { title: string; blurb: string; match: (t: ToolDoc) => boolean }[]
   },
   {
     title: "Accounts & balances",
-    blurb: "Any address, EOA or smart account. Balances are always read on-chain.",
+    blurb: "For any EOA or smart account, get_portfolio reads balances and token decimals at the same block. If decimals are unavailable, use raw as an amount in base units. The USD subtotal excludes the native coin and tokens without a price.",
     match: (t) => ["get_account", "get_smart_account", "get_portfolio", "get_account_activity", "get_transactions", "get_transfers"].includes(t.name),
   },
   {
     title: "Market data",
-    blurb: "The token registry, DEX quotes, and what it costs to transact.",
+    blurb: "The token registry, DEX quotes, and what it costs to transact. For wallet transfers, swaps and agent links, choose a get_gas_payment_options result with wallet_supported: true. Policy and balance checks still apply.",
     match: (t) => ["list_assets", "get_asset", "get_swap_quote", "get_gas_payment_options", "get_network_status"].includes(t.name),
   },
   {
@@ -103,17 +105,18 @@ export function renderMarkdown(cfg: Config, tools: ToolDoc[]): string {
     `## How writing works`,
     ``,
     `Configure policy once in your own terminal. Permitted transfers and swaps then execute automatically within those limits. New and restored wallets start disabled. \`wallet disable\` stops new signing and rebroadcast.`,
+    walletStatus,
     `Wallet sends require a stable request UUID. They enforce policy, validate locally, journal before submission, and retry identical signed bytes. Never ask the user for passwords in chat; the administration passphrase never enters MCP.`,
     ``,
     `For a smart-account UserOperation from \`build_transfer\`, \`build_swap\`${cfg.manifest.bridge.enabled ? " or `build_bridge_transfer_out`" : ""}, sign the 32 bytes of \`sign_hash\` as an EIP-191 personal message with the account owner key. Submit the operation and signature with \`broadcast_user_operation\`. If the bundler returns an unexpected hash or leaves submission uncertain, check the expected operation hash from the error before retrying. By default submission and canonical EntryPoint confirmation across the configured RPCs share a 45-second budget. Use \`wait: false\` to return after submission. \`get_user_operation\` looks up the hash in the explorer, which can lag the chain.`,
     ``,
-    `For \`build_transaction\`${cfg.manifest.bridge.enabled ? " or `build_bridge_transfer`" : ""}, sign each returned EIP-1559 transaction with the source EOA key and send its raw bytes with \`broadcast_transaction\`. A node refusal covers only that attempt. If the signed transaction could be decoded, the result includes its hash. An earlier send of the same bytes may be mined, so check the hash before replacing and keep the same nonce.`,
+    `For \`build_transaction\`${cfg.manifest.bridge.enabled ? " or `build_bridge_transfer`" : ""}, sign each returned EIP-1559 transaction with the source EOA key and send its raw bytes with \`broadcast_transaction\`. A node refusal covers only that attempt. If the signed transaction could be decoded, the result includes its hash. An earlier send of the same bytes may be mined, so check the hash before replacing and keep the same nonce. \`build_transaction\` takes the nonce after transactions pending at the RPC, so it queues behind a stuck transaction rather than replacing it.`,
     ``,
     `A smart-account address can receive funds before deployment. When building the account's first UserOperation, supply the owner so the operation can deploy the account.`,
     ``,
     `## x402 payments`,
     ``,
-    `x402 requires Incentiv Mainnet and a configured USDC token. Enable it in setup through **review permissions**. Inspect a resource with \`get_x402_payment_requirements\` before calling \`pay_x402_resource\`. An unpaid POST can still have side effects. Use \`get_agent_operation\` to check settlement before paying again. Cancelling before the request is written stops that attempt. A seller that already received a signed payment can still settle it after cancellation or wallet disable. See the [x402 guide](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/docs/x402.md) for retry and cancellation.`,
+    `x402 requires Incentiv Mainnet and a configured USDC token. Enable it in \`incentiv-mcp setup\` through **review permissions**. When discovery shows \`dynamic_price: true\`, the listed price is only the last quote paid. Check your exact request with \`get_x402_payment_requirements\` before calling \`pay_x402_resource\`. An unpaid POST can still have side effects. Use \`get_agent_operation\` to check settlement before paying again. Cancelling before the request is written stops that attempt. A seller that already received a signed payment can still settle it after cancellation or wallet disable. See the [x402 guide](https://github.com/IncentivNetwork/incentiv-mcp/blob/main/docs/x402.md) for retry and cancellation.`,
     ``,
     ...(cfg.manifest.bridge.enabled ? [
       `## Bridge`,
@@ -140,7 +143,8 @@ export function renderMarkdown(cfg: Config, tools: ToolDoc[]): string {
     ``,
     `- RPC \`${publicServiceUrl(cfg.endpoints.rpcUrls[0])}\` — live state and contract reads`,
     `- Bundler \`${publicServiceUrl(cfg.endpoints.bundlerUrl)}\` — ERC-4337 estimation and submission`,
-    `- Explorer API \`${publicServiceUrl(cfg.endpoints.explorerApiUrl)}\` — indexed history and user operations`,
+    `- Explorer API \`${publicServiceUrl(cfg.endpoints.explorerApiUrl)}\` — token discovery, labels, USD prices and indexed history`,
+    `- x402 discovery uses the facilitator (default \`x402.incentiv.io\`). The wallet sends quote requests and payments to the seller.`,
   );
   return lines.join("\n");
 }
@@ -307,7 +311,7 @@ ${cfg.manifest.bridge.enabled ? `<section>
   <h2>${chainTools.length} chain tools.</h2>
   <p class="intro">Expand a tool to see its description and arguments. Optional arguments are labeled. Token arguments accept a symbol (<code>USDC</code>), a contract address, or <code>${esc(cfg.identity.nativeSymbol)}</code> for the native coin.</p>
   ${toolHtml}
-  <aside class="local-tools"><h3>${WALLET_TOOLS.length + X402_TOOLS.length} wallet tools.</h3><p>These tools operate on the wallet on this computer, including paying for x402 resources, and are available only in the local server.</p><p>${[...WALLET_TOOLS, ...X402_TOOLS].map(name => `<code>${name}</code>`).join(" · ")}</p><a href="#setup">Install and set up →</a></aside>
+  <aside class="local-tools"><h3>${WALLET_TOOLS.length + X402_TOOLS.length} wallet tools.</h3><p>These tools operate on the wallet on this computer, including paying for x402 resources, and are available only in the local server.</p><p>${esc(walletStatus)}</p><p>${[...WALLET_TOOLS, ...X402_TOOLS].map(name => `<code>${name}</code>`).join(" · ")}</p><a href="#setup">Install and set up →</a></aside>
 </section>
 
 ${cfg.manifest.bridge.enabled ? `<section>
@@ -331,7 +335,7 @@ ${cfg.manifest.bridge.enabled ? `<section>
     <div class="panel"><h3>The signer is an ordinary key</h3><p>Accounts are controlled by a standard EOA key, so an agent can hold and use it like any other Ethereum key. Passkeys are not used.</p></div>
     <div class="panel"><h3>Fees payable in any supported token</h3><p>Pass <code>gas_token</code> and the operation is built the way the Unified Token Paymaster requires, priced through the on-chain quoter with the paymaster's own validation maths.</p></div>
     <div class="panel"><h3>Compliance is surfaced before signing</h3><p>Every call in a built batch runs through the on-chain TransferGate, so a transfer that would be escrowed or blocked is reported while it is still free to abandon.</p></div>
-    <div class="panel"><h3>Balances are read on-chain</h3><p>The explorer only tells the server which tokens an address holds. Every number comes from a live contract call, so a lagging index cannot produce a wrong balance.</p></div>
+    <div class="panel"><h3>Balances are read on-chain</h3><p>Portfolio balances and token decimals come from the same block. If explorer discovery fails, the server still checks canonical tokens and WCENT. Other holdings may be missing.</p></div>
     <div class="panel"><h3>Swaps route themselves</h3><p>All pools pair against wrapped ${esc(cfg.identity.nativeSymbol)}, so swaps route through it automatically, wrap and unwrap the native coin on either side, and enforce your slippage.</p></div>
   </div>
 </section>
@@ -339,17 +343,17 @@ ${cfg.manifest.bridge.enabled ? `<section>
 <section>
   <p class="kicker">Sources &amp; limits</p>
   <h2>Where the data comes from</h2>
-  <p class="intro">Three Incentiv services, and no others.</p>
+  <p class="intro">The server uses these endpoints for chain data. For x402, it searches the facilitator’s catalog (default <code>x402.incentiv.io</code>) and sends quote requests and payments to the seller.</p>
 <pre><code>RPC        ${esc(publicServiceUrl(cfg.endpoints.rpcUrls[0]))}        <span class="c">live state, contract reads, gas</span>
 bundler    ${esc(publicServiceUrl(cfg.endpoints.bundlerUrl))}    <span class="c">ERC-4337 estimation and submission</span>
-explorer   ${esc(publicServiceUrl(cfg.endpoints.explorerApiUrl))} <span class="c">indexed history and user operations</span></code></pre>
+explorer   ${esc(publicServiceUrl(cfg.endpoints.explorerApiUrl))} <span class="c">token discovery, labels, USD prices and indexed history</span></code></pre>
   <h3 style="margin-top:26px">What it deliberately does not do</h3>
   <ul>
     <li><b>Chain builders return unsigned transactions.</b> Local wallet signing happens on this computer under the authenticated policy or with explicit terminal authorization.</li>
     <li><b>Building for an undeployed account needs its owner.</b> Pass <code>owner</code> and the operation deploys the account as it runs; without it the tools will not guess who controls an address.</li>
-    <li><b>No NFT tools.</b> NFT balances appear as raw amounts; there are no dedicated NFT read or transfer tools.</li>
+    <li><b>No NFT tools.</b> Portfolio discovery covers ERC-20 holdings. There are no dedicated NFT read or transfer tools.</li>
     ${cfg.manifest.bridge.enabled && cfg.manifest.bridge.note ? `<li>${esc(cfg.manifest.bridge.note)}</li>` : ""}
-    <li><b>USD prices are sparse.</b> The explorer reports no exchange rates for most tokens, so portfolio totals are omitted rather than shown as a misleading zero.</li>
+    <li><b>USD values cover priced tokens only.</b> The subtotal is omitted when no holdings can be valued or the sum exceeds the supported numeric range.</li>
   </ul>
 </section>
 

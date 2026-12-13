@@ -39,9 +39,11 @@ Local stdio loads wallet tools. `verifyWalletSession` gates each wallet session:
 To approve changed capabilities, keep the previous complete configuration, set
 `INCENTIV_NETWORK_CONFIG` to the proposal, and run `wallet capabilities approve
 --previous <previous-config.json>`. The CLI verifies the proposed network, compares
-both manifests, requires administration authentication and refuses pending signed
-operations or any immutable identity change. Approval preserves the account and
-history and disables policy until reviewed again. Ordinary startup never approves
+both manifests and requires administration authentication. Approval fails if the
+immutable identity changes or an operation still holds the main account nonce.
+Pending x402 payments use separate nonce lanes and keep their reservations across
+approval. Approval preserves the account and history and disables policy until
+reviewed again. Ordinary startup never approves
 a manifest. The previous file only authenticates the earlier approval, so it may
 still name a remote chain `incentiv`, which earlier releases accepted.
 ## Account derivation clarification

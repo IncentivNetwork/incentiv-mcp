@@ -149,7 +149,7 @@ test("implementation approval retains every nonce-owning state and reservation b
     }
     if (status === "submission_unknown") {
       const review = await service.review();
-      await service.configure(limits, password, false, digest(review.records));
+      await service.configure(limits, password, false, digest(review.records), true, [], review.activationDigest);
       const state = f.chain.state;
       f.chain.state = async () => ({ ...await state(), fees: { baseFeePerGas: 2n, maxFeePerGas: 2n, maxPriorityFeePerGas: 1n } });
       await assert.rejects(service.send("transfer", args(id)), { code: "validation_failed" });
@@ -172,6 +172,19 @@ test("implementation approval resumes both durable boundaries with the same wall
     await store.session(s => Journal.open(s));
     assert.equal((await approve(store)).approval, "already_current");
   });
+});
+
+test("oversized initial upgrade limits do not commit a journal or invalidate the review", async t => {
+  const f = await fixture(t, { config: previous, existing: true });
+  await f.store.createOrLoad();
+  const store = f.store.withConfig(MAINNET);
+  const review = await reviewImplementation(store, MAINNET);
+  const before = await snapshot(f.root);
+  const large = { ...limits, recipients: { mode: "allowlist", addresses: Array(1500).fill(limits.recipients.addresses[0]) } };
+  await assert.rejects(approveImplementation(store, MAINNET, password, digest(review), large), { code: "validation_failed" });
+  assert.deepEqual(await snapshot(f.root), before);
+  const updated = await approveImplementation(store, MAINNET, password, digest(review), limits);
+  assert.equal(updated.policy.enabled, false);
 });
 
 test("unconfigured legacy wallets require initial limits and a new administration password", async t => {

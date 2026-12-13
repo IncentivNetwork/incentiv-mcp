@@ -13,7 +13,8 @@ import { approveCapabilities, reviewCapabilities } from "../src/wallet/capabilit
 import { erc20Abi, swapRouterAbi, wcentAbi } from "../src/abi.ts";
 import { allowance, answer, linkGasWarning, MAX_POLICY_LIST, policySummary, promptAgentRegistry, promptPolicy, promptX402, setupTargets, technicalLimits, X402_MIN_USDC_GAS } from "../src/setup-policy.ts";
 import { connectionFor, clientConfigPath, mergeConnection, saveClientConfig, connectClient } from "../src/setup-client.ts";
-import { setupWallet, checkRuntime } from "../src/setup.ts";
+import { confirmSingleInstance } from "../src/wallet/cli.ts";
+import { setupWallet, setupNextSteps, checkRuntime } from "../src/setup.ts";
 import { parseWalletProfileArgs } from "../src/wallet-profile.ts";
 import { backupWallet, restoreWallet } from "../src/wallet/backup.ts";
 import { WalletStore } from "../src/wallet/store.ts";
@@ -327,6 +328,74 @@ if (!home.startsWith(path.join(root, "incentiv-codex-"))) {
   }
 });
 
+test("an expired policy directs setup to renewal and cannot be reactivated unchanged", async t => {
+  const f = await fixture(t);
+  const expired = { ...limits, expiresAt: 1 };
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: expired }));
+  const keep = interaction(["", "y"], "unused");
+  await assert.rejects(setupWallet(f.service, f.root, keep.io), { code: "policy_expired" });
+  assert.match(keep.questions[0], /\[2\]/);
+  assert.match(keep.output.join(" "), /has expired/);
+  assert.equal(keep.secrets.length, 0);
+  // configure also saves the policy field of a wallet test-transfer request, so the remedy names both JSON sources.
+  await assert.rejects(f.service.configure(expired, password, false, digest([])), { code: "policy_expired", message: /new policy's expiresAt.*wallet policy configure or wallet test-transfer.*milliseconds/ });
+  // A deadline written in seconds instead of milliseconds is in 1970, and the refusal says so.
+  await assert.rejects(f.service.configure({ ...limits, expiresAt: Math.floor(Date.now() / 1000) + 3600 }, password, false, digest([])),
+    { code: "policy_expired", message: /new policy's expiresAt.*milliseconds/ });
+  const renew = interaction(["", "", ...freshAnswers()], join(f.parent, "renew.json"));
+  assert.equal((await setupWallet(f.service, f.root, renew.io)).activated, true);
+  const renewed = (await f.service.review()).wallet;
+  assert.equal(renewed.policy.limits.expiresAt, undefined);
+  const restored = new WalletStore(MAINNET, { ...f.deps, root: join(f.parent, "restored-renewal") });
+  const backup = await restoreWallet(MAINNET, restored, join(f.parent, "renew.json"), Buffer.from(recoveryPassword));
+  assert.equal(backup.account, renewed.account);
+  assert.equal(backup.policy.enabled, false);
+  assert.deepEqual(backup.policy.limits, renewed.policy.limits);
+  assert.equal((await f.service.get()).reason, "operation_required_for_gas_estimate");
+});
+
+test("kept permissions that expire before ENABLE point setup at rebuilding them, not at editing a timestamp", async t => {
+  const f = await fixture(t);
+  let now = Date.now();
+  const expiresAt = now + 600_000;
+  t.mock.method(Date, "now", () => now);
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt } }));
+  const kept = interaction(["2", "y", "n", "y", "y", "ENABLE"], join(f.parent, "kept-expiring.json"));
+  const ask = kept.io.ask;
+  kept.io.ask = async label => {
+    if (label.startsWith("Type ENABLE")) now = expiresAt;
+    return ask(label);
+  };
+  await assert.rejects(setupWallet(f.service, f.root, kept.io), { code: "policy_expired", message: /not saved.*setup, rebuild permissions/ });
+  assert.equal((await f.service.review()).wallet.policy.limits.expiresAt, expiresAt);
+  assert.equal(f.submissions.length, 0);
+  // The backup survives, and rerunning setup with its defaults rebuilds permissions without the deadline.
+  await readFile(join(f.parent, "kept-expiring.json"));
+  const renew = interaction(["", "", ...freshAnswers()], join(f.parent, "kept-renew.json"));
+  assert.equal((await setupWallet(f.service, f.root, renew.io)).activated, true);
+  assert.equal((await f.service.review()).wallet.policy.limits.expiresAt, undefined);
+  assert.equal((await f.service.get()).reason, "operation_required_for_gas_estimate");
+});
+
+test("activation reports expiry during the final policy write instead of reporting success", async t => {
+  const f = await fixture(t);
+  let now = Date.now();
+  const expiresAt = now + 60_000;
+  t.mock.method(Date, "now", () => now);
+  const session = f.store.session.bind(f.store);
+  f.store.session = work => session(s => {
+    const save = s.savePolicy;
+    s.savePolicy = async policy => {
+      await save(policy);
+      now = expiresAt;
+    };
+    return work(s);
+  });
+  await assert.rejects(f.service.configure({ ...limits, expiresAt }, password, false, digest([])),
+    { code: "policy_expired", message: /saved.*expired/i });
+  assert.equal(f.submissions.length, 0);
+});
+
 test("fresh setup verifies a backup before activation, does not send, and repeat setup preserves the account", async t => {
   const f = await fixture(t, { existing: true }), out = join(f.parent, "setup-backup.json");
   const interaction1 = interaction(freshAnswers(), out);
@@ -344,6 +413,25 @@ test("fresh setup verifies a backup before activation, does not send, and repeat
   assert.equal(again.secrets.length, 0); assert.equal(f.submissions.length, 0);
 });
 
+test("setup cannot re-enable after a repeated disable during backup even if the marker disappears", async t => {
+  for (const createdByMcp of [false, true]) {
+    const f = await fixture(t, { existing: true });
+    if (createdByMcp) await f.store.createOrLoad();
+    const { io } = interaction(freshAnswers(), join(f.parent, "backup.json"));
+    const ask = io.ask;
+    io.ask = async label => {
+      if (label.startsWith("Encrypted backup path")) {
+        await f.store.disable();
+        await f.service.latchDisable();
+        for (const name of ["disabled", "disabled.pending"]) await rm(join(f.root, "wallet", name));
+      }
+      return ask(label);
+    };
+    await assert.rejects(setupWallet(f.service, f.root, io), { code: "approval_required" });
+    assert.equal((await f.service.review()).wallet.policy.enabled, false);
+  }
+});
+
 test("failed backup and interrupted activation leave new wallets disabled; resume keeps the same key", async t => {
   const f = await fixture(t, { existing: true });
   const broken = interaction(freshAnswers(), join(f.parent, "missing-parent", "backup.json"));
@@ -353,10 +441,16 @@ test("failed backup and interrupted activation leave new wallets disabled; resum
   const resumed = interaction(["", "y", "", "y", "y", ""], join(f.parent, "resumed.json"));
   const result = await setupWallet(f.service, f.root, resumed.io);
   assert.equal(result.account, before.account); assert.equal(result.activated, false);
+  const steps = setupNextSteps(result, "Incentiv", "work");
+  assert.doesNotMatch(steps, /fund this address|Send AMOUNT/);
+  assert.match(steps, /incentiv-mcp --wallet-profile work setup/);
+  assert.match(steps, /incentiv-mcp --wallet-profile work wallet disable/);
   assert.equal((await f.service.review()).wallet.policy.enabled, false);
   assert.equal(f.submissions.length, 0);
   const finish = interaction(["", "y", "", "y", "y", "ENABLE"], join(f.parent, "finished.json"));
-  assert.equal((await setupWallet(f.service, f.root, finish.io)).account, before.account);
+  const enabled = await setupWallet(f.service, f.root, finish.io);
+  assert.equal(enabled.account, before.account);
+  assert.match(setupNextSteps(enabled, "Incentiv", "default"), /fund this address on Incentiv/);
   assert.equal((await f.service.review()).wallet.policy.enabled, true);
 });
 
@@ -457,10 +551,22 @@ test("saving disabled policy preserves restored-copy acknowledgement and existin
   await service.configure(limits, password, false, digest(review.records), false);
   review = await service.review();
   await assert.rejects(service.configure(limits, password, false, digest(review.records)), { code: "policy_denied" });
-  await service.configure(limits, password, true, digest(review.records));
+  await service.configure(limits, password, true, digest(review.records), true, [], review.activationDigest);
   assert.equal((await service.review()).wallet.policy.enabled, true);
 });
 
+
+test("wallet status directs expired policies to renewal and preserves emergency stop priority", async t => {
+  const f = await fixture(t);
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt: 1 } }));
+  const expired = await f.service.get();
+  assert.equal(expired.reason, "policy_expired");
+  assert.match(expired.next_action, /wallet policy configure/);
+  await f.store.disable();
+  const disabled = await f.service.get();
+  assert.equal(disabled.reason, "wallet_disabled");
+  assert.match(disabled.next_action, /Renew/);
+});
 
 test("registry setup deduplicates parent addresses after case normalization", async () => {
   const parent = "0x16e43840d8D79896A389a3De85aB0B0210C05685";
@@ -618,4 +724,144 @@ test("the setup command prints why it refuses a configuration the server would n
     return true;
   });
   assert.deepEqual(await readdir(home), []);
+});
+
+test("reconnect persists a stop that arrives after setup's initial review", async t => {
+  const f = await fixture(t);
+  const review = f.service.review.bind(f.service);
+  f.service.review = async () => {
+    const snapshot = await review();
+    await f.store.disable();
+    return snapshot;
+  };
+  const { io, output } = interaction(["1"], "unused");
+  const reconnect = await setupWallet(f.service, f.root, io);
+  assert.equal(reconnect.activated, false);
+  const steps = setupNextSteps(reconnect, "Incentiv", "default");
+  assert.match(steps, /get_agent_wallet/);
+  assert.doesNotMatch(steps, /fund this address|Send AMOUNT/);
+  assert.match(output.join("\n"), /Signing is disabled/);
+  for (const name of ["disabled", "disabled.pending"]) await rm(join(f.root, "wallet", name));
+  assert.equal((await review()).wallet.policy.enabled, false);
+});
+
+test("setup carries a reviewed offline stop through first policy creation and backup", async t => {
+  const f = await fixture(t, { existing: true });
+  await f.store.createOrLoad();
+  await f.store.disable();
+  const { io } = interaction(freshAnswers(), join(f.parent, "first-backup.json"));
+  assert.equal((await setupWallet(f.service, f.root, io)).activated, true);
+  assert.equal(await f.store.session(s => s.disabled()), false);
+});
+
+test("an expired, emergency-disabled wallet reports the stop and requires reviewed renewal", async t => {
+  const f = await fixture(t);
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...limits, expiresAt: 1 } }));
+  const stale = await f.service.review();
+  await f.store.disable();
+  const status = await f.service.get();
+  assert.equal(status.reason, "wallet_disabled");
+  const reconnect = interaction(["1"], "unused");
+  await setupWallet(f.service, f.root, reconnect.io);
+  assert.match(reconnect.output.join(" "), /Signing is disabled/);
+  assert.match(reconnect.output.join(" "), /has expired/);
+  await assert.rejects(f.service.configure(limits, password, false, digest(stale.records), true, [], stale.activationDigest),
+    { code: "approval_required" });
+  const renew = interaction(["", "", ...freshAnswers()], join(f.parent, "renew-disabled.json"));
+  assert.equal((await setupWallet(f.service, f.root, renew.io)).activated, true);
+  assert.equal(await f.store.session(s => s.disabled()), false);
+  assert.equal((await f.service.get()).reason, "operation_required_for_gas_estimate");
+});
+
+for (const phase of ["reconciliation", "final write"]) {
+  test(`a stop takes precedence over expiry during ${phase} and survives marker loss`, async t => {
+    const f = await fixture(t);
+    const review = await f.service.review();
+    let now = Date.now();
+    const expiresAt = now + 60_000;
+    t.mock.method(Date, "now", () => now);
+    const stop = async () => {
+      await f.store.disable();
+      now = expiresAt;
+    };
+    if (phase === "reconciliation") {
+      const state = f.chain.state;
+      f.chain.state = async () => { await stop(); return state(); };
+    } else {
+      const session = f.store.session.bind(f.store);
+      f.store.session = work => session(s => {
+        const save = s.savePolicy;
+        s.savePolicy = async policy => {
+          await save(policy);
+          if (policy.enabled) await stop();
+        };
+        return work(s);
+      });
+    }
+    await assert.rejects(f.service.configure({ ...limits, expiresAt }, password, false, digest(review.records), true, [], review.activationDigest),
+      { code: phase === "reconciliation" ? "approval_required" : "wallet_locked" });
+    for (const name of ["disabled", "disabled.pending"]) await rm(join(f.root, "wallet", name));
+    const reopened = await fixture(t, { root: f.root, existing: true });
+    assert.equal((await reopened.service.get()).reason, "wallet_disabled");
+  });
+}
+
+test("a deadline reached while clearing reviewed stops leaves the saved policy disabled", async t => {
+  const f = await fixture(t);
+  await f.store.disable();
+  const review = await f.service.review();
+  let now = Date.now();
+  const expiresAt = now + 60_000;
+  t.mock.method(Date, "now", () => now);
+  const session = f.store.session.bind(f.store);
+  f.store.session = work => session(s => {
+    const clear = s.clearDisabled;
+    s.clearDisabled = async marker => { await clear(marker); now = expiresAt; };
+    return work(s);
+  });
+  await assert.rejects(f.service.configure({ ...limits, expiresAt }, password, false, digest(review.records), true, [], review.activationDigest),
+    { code: "policy_expired" });
+  const { service } = await fixture(t, { root: f.root, existing: true });
+  assert.equal((await service.get()).reason, "wallet_disabled");
+  assert.equal((await service.review()).wallet.policy.limits.expiresAt, undefined);
+});
+
+test("encrypted backups cannot use the wallet's emergency stop filenames", async t => {
+  const f = await fixture(t);
+  for (const name of ["disabled", "disabled.pending", "disabled.observed", "disabled.claimed"]) {
+    const path = join(f.root, "wallet", name);
+    await assert.rejects(backupWallet(MAINNET, f.store, path, password, Buffer.from(recoveryPassword)),
+      { code: "validation_failed" });
+    await assert.rejects(fsp.stat(path), { code: "ENOENT" });
+  }
+  const outside = join(f.parent, "disabled.claimed");
+  await backupWallet(MAINNET, f.store, outside, password, Buffer.from(recoveryPassword));
+  assert.ok((await readFile(outside)).length > 0);
+});
+
+test("oversized policies leave no creation evidence and preserve existing wallets and stops", async t => {
+  const addresses = Array.from({ length: 1500 }, (_, i) => "0x" + (i + 1).toString(16).padStart(40, "0"));
+  const oversized = { ...limits, recipients: { mode: "allowlist", addresses } };
+  const empty = await fixture(t, { existing: true });
+  const refusal = { code: "validation_failed", message: /64 KiB/ };
+  await assert.rejects(empty.store.initialize(oversized, password), refusal);
+  assert.deepEqual(await readdir(empty.root), []);
+  const f = await fixture(t);
+  for (const stopped of [false, true]) {
+    if (stopped) await f.store.disable();
+    const review = await f.service.review();
+    const file = join(f.root, "wallet", "wallet.json");
+    const before = await readFile(file);
+    await assert.rejects(f.service.configure(oversized, password, true, digest(review.records), true, [], review.activationDigest), refusal);
+    assert.deepEqual(await readFile(file), before);
+    assert.deepEqual(await f.service.review(), review);
+    assert.equal(await f.service.signingDisabled(), stopped);
+  }
+});
+
+test("policy configure requires explicit single-instance confirmation", async () => {
+  for (const reply of ["", "no", "cancel", "APPROVE"]) {
+    await assert.rejects(confirmSingleInstance(async () => reply), { code: "policy_denied" });
+  }
+  assert.equal(await confirmSingleInstance(async () => "SINGLE ACTIVE INSTANCE"), true);
 });

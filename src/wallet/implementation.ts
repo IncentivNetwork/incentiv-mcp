@@ -62,9 +62,7 @@ export function approveImplementation(store: WalletStore, config: Config, admini
     const prepared = await prepareImplementationUpgrade(config, session.envelope, journal.data, administration, initialLimits);
     // The old envelope accepts this authenticated lineage after an interrupted write.
     Object.assign(journal.data, prepared.journal);
-    await journal.save();
-    await session.checkpoint?.("implementation_journal_committed");
-    await session.savePolicy(prepared.policy);
+    await session.savePolicy(prepared.policy, { journal, checkpoint: "implementation_journal_committed" });
     await session.checkpoint?.("implementation_envelope_committed");
     await Journal.open(session);
     return { ...publicWallet(session.envelope), approval: "updated_policy_review_required" };
