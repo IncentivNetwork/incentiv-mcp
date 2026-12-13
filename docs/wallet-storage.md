@@ -274,13 +274,15 @@ incentiv-mcp wallet migrate [1]
 ```
 
 `wallet test-transfer` sends a real transfer with native gas after local review.
-It requires an already enabled wallet: it refuses an unconfigured, disabled,
-stopped or expired wallet before any review, and it ignores the optional `policy`
-field in older request files. The installed policy must already allow the
-transfer, since a funded test cannot approve exceptions; a transfer outside it is
-refused before you are asked to type SEND TEST. Existing automatic spending permissions remain active even
-if you cancel the test. To change those permissions, review them separately with
-`incentiv-mcp setup` or `incentiv-mcp wallet policy configure`.
+It requires an already enabled wallet and refuses an unconfigured, disabled,
+stopped or expired wallet before showing the transfer. Rerunning it for a
+finished request only shows the result. It ignores the optional `policy` field
+in older request files. The installed policy must already allow the transfer,
+since a funded test cannot approve exceptions. A transfer outside it is refused
+before you are asked to type SEND TEST. Existing automatic spending permissions
+remain active even if you cancel the test. To change those permissions, review
+them separately with `incentiv-mcp setup` or
+`incentiv-mcp wallet policy configure`.
 
 `wallet policy configure` displays the wallet and pending operations before
 asking for a JSON file path. **The file replaces all limits and permissions.**

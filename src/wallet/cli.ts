@@ -119,17 +119,24 @@ export async function testTransfer(service: WalletService, path: string, profile
   if (await service.signingDisabled()) {
     throw new WalletError("wallet_locked", "This wallet is disabled, and a test transfer cannot re-enable it. Review and re-enable it separately with incentiv-mcp setup or incentiv-mcp wallet policy configure. Re-enabling permits automatic spending within the policy limits.");
   }
-  if ("limits" in initial.wallet.policy && spendPolicyExpired(initial.wallet.policy.limits)) {
-    throw new WalletError("policy_expired", "Local wallet policy has expired, so a test transfer cannot run. Renew it with incentiv-mcp setup in your local terminal.");
-  }
-  console.error("Review one funded transfer with native gas. The wallet's existing permissions stay in effect, including automatic spending. Any policy in the request file is ignored.");
-  console.error(JSON.stringify(initial.wallet, null, 2));
-  // Preparation never signs or rebroadcasts, even if a previous approval is still valid.
+  // Preparation never signs or rebroadcasts, even if a previous approval is still valid. It returns a finished
+  // request even after the policy expired, and refuses a new review of an expired policy before any build.
   const input = { request_id: request.request_id, token: request.token, to: request.to, amount: request.amount, gas_token: "native" };
   const prepared = await service.send("transfer", input, true);
   if (terminal(prepared.status)) { console.error(walletResultJson(prepared, profile, 2)); return; }
   const review = await service.review(request.request_id), record = review.records[0];
+  // A signed request is returned without a policy check, but approve would refuse its retry after the prompts.
+  if ("limits" in review.wallet.policy && spendPolicyExpired(review.wallet.policy.limits)) {
+    throw new WalletError("policy_expired", "Local wallet policy has expired, so a test transfer cannot run. Renew it with incentiv-mcp setup in your local terminal, then rerun this command.");
+  }
   if (!record?.operation) throw new WalletError("approval_required", "No current operation is ready for review");
+  // Only a fresh review carries current reasons; approve checks a signed retry against the policy again.
+  const blocking = record.status === "approval_required" ? (record.reasons ?? []).filter(reason => reason !== "release_test_approval_required") : [];
+  if (blocking.length) {
+    throw new WalletError("policy_denied", `This transfer is outside the wallet's policy (${blocking.join(", ")}), and a funded test cannot approve exceptions. Change the request, or review the policy separately with incentiv-mcp setup or incentiv-mcp wallet policy configure.`);
+  }
+  console.error("Review one funded transfer with native gas. The wallet's existing permissions stay in effect, including automatic spending. Any policy in the request file is ignored.");
+  console.error(JSON.stringify(review.wallet, null, 2));
   const token = await service.chain.token(record.intent.token);
   const gas = BigInt(record.reservation.native ?? "0") - (record.intent.token === "native" ? BigInt(record.intent.amount) : 0n);
   console.error(JSON.stringify({
@@ -138,11 +145,6 @@ export async function testTransfer(service: WalletService, path: string, profile
     maximum_gas_cent: formatUnits(gas, 18), deploys_account: !!record.operation.factory,
     request_id: record.requestId, user_op_hash: record.userOpHash, status: record.status, reasons: record.reasons,
   }, null, 2));
-  // A funded test cannot approve exceptions, so do not ask for SEND TEST and the passphrase for one that approve would refuse.
-  const blocking = (record.reasons ?? []).filter(reason => reason !== "release_test_approval_required");
-  if (blocking.length || ("limits" in review.wallet.policy && spendPolicyExpired(review.wallet.policy.limits))) {
-    throw new WalletError("policy_denied", `This transfer is outside the wallet's policy (${blocking.join(", ") || "policy_expired"}), and a funded test cannot approve exceptions. Change the request, or review the policy separately with incentiv-mcp setup or incentiv-mcp wallet policy configure.`);
-  }
   console.error("The maximum includes deployment when needed. Actual gas may be lower. Approval expires in five minutes and cannot change the amount, recipient or gas fields.");
   if (await textPrompt("Type SEND TEST to authorize this exact transfer and maximum gas: ") !== "SEND TEST") throw new WalletError("policy_denied", "Action cancelled");
   const administration = await secretPrompt("Administration passphrase: ");
