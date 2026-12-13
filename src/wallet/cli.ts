@@ -173,6 +173,17 @@ async function clearX402Archive(service: WalletService, days = "90") {
 }
 
 /**
+ * Shown before approving a same-nonce replacement. Policy gas caps and daily budgets are not enforced on this locally
+ * reviewed rescue path, so the user must see that and the most it can spend on gas.
+ */
+export function replacementNotice(record: { replacement?: { maxGasCost: string; gasToken?: string; gasCharge?: string } }): string {
+  const candidate = record.replacement;
+  const cost = candidate ? ` This replacement can spend up to ${candidate.maxGasCost} wei of gas${candidate.gasToken ? `, paid as at most ${candidate.gasCharge} base units of ${candidate.gasToken}` : ""}.` : "";
+  return "The displayed replacement sends zero value to this account at the SAME nonce and uses the displayed gas token and payment (native gas up to maxGasCost, or gasToken/gasCharge for token gas). The original and every signed replacement can win. Until a receipt is verified, the wallet reserves, for each asset, the most any one candidate can spend."
+    + " Policy gas caps (maxGasCostWei, maxFeePerGas, maxGasUnits, gasPayment) and daily budgets do not apply to a replacement: its fee is the current network fee or 120% of the highest fee already signed for this nonce, whichever is higher." + cost;
+}
+
+/**
  * Emergency disable. The marker needs only the wallet directory, so a network configuration that no longer loads
  * never blocks it. Recording it in the authenticated policy, which can need the lock and a network check, keeps a
  * deleted marker from re-enabling the wallet.
@@ -181,6 +192,8 @@ async function disableWallet(profile: string): Promise<void> {
   let config: Config | undefined;
   try { config = loadConfig(); } catch { /* reported below, without echoing configuration contents */ }
   const store = localWalletStore(config ?? MAINNET, profile);
+  // Printed before any outcome: without --wallet-profile this stops the default wallet, not the one a server may use.
+  console.error(`Wallet profile: ${profile}; directory: ${walletProfile(profile).root}`);
   // A busy marker destination need not prevent a verified policy write.
   // Still report a failed publication: an in-flight signer may have missed it.
   let publicationFailure: { error: unknown } | undefined;
@@ -317,7 +330,7 @@ export async function runWalletCli(args: string[], profile = "default"): Promise
   }
   const id = approve ? args[1].toLowerCase() : resolveOperation ? args[2].toLowerCase() : undefined;
   const review = resolveOperation && replacing ? await service.reviewReplacement(id!, nativeGas) : await service.review(id, { forApproval: approve });
-  if (replacing) console.error("The displayed replacement sends zero value to this account at the SAME nonce and uses the displayed gas token and payment (native gas up to maxGasCost, or gasToken/gasCharge for token gas). The original and every signed replacement can win. Until a receipt is verified, the wallet reserves, for each asset, the most any one candidate can spend.");
+  if (replacing) console.error(replacementNotice(review.records[0]));
   console.error(walletResultJson(review, profile, 2));
   if (configure) console.error(SAME_USER_LIMIT);
   let limits;

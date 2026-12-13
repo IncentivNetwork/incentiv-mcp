@@ -650,7 +650,8 @@ export class WalletService {
         if (!record.deadline || record.deadline > now + MIN_SWAP_REMAINING_SECONDS) return;
         if (record.intent.kind === "link_agent") throw new WalletError("registry_approval_expired", "Portal approval expired or is too close to expiry. Obtain a fresh Portal approval and use a new request ID");
         if (retryingReview) await requireFreshReview(record, "The swap deadline passed or is too close");
-        throw new WalletError("validation_failed", "Operation deadline is too close. Nothing was signed");
+        // Also reached after signRaw: the signature is discarded before it is journaled or relayed.
+        throw new WalletError("validation_failed", "Operation deadline is too close. No signature was sent or recorded");
       };
       const refuseChangedAccount = async (record: OperationRecord): Promise<never> => {
         if (!retryingReview) throw new WalletError("validation_failed", journal.saved(record)
@@ -1917,6 +1918,8 @@ export class WalletService {
       const reason = !policy.configured ? "policy_not_configured" : disabled ? "wallet_disabled"
         : expired ? "policy_expired" : "operation_required_for_gas_estimate";
       const nextAction = !policy.configured ? "Run incentiv-mcp setup in your own terminal"
+        // A stop outranks expiry in reason, so guidance names it rather than steering the user into clearing it silently.
+        : disabled && expired ? "Signing is stopped (emergency stop or disabled) and the policy has expired. Renewing the expired policy in your terminal with incentiv-mcp wallet policy configure or incentiv-mcp setup re-enables signing, so do it only if you mean to resume signing."
         : expired ? "Renew the expired policy in your terminal with incentiv-mcp wallet policy configure or rebuild permissions with incentiv-mcp setup. Saving the renewed policy enables signing."
         : disabled ? "Run incentiv-mcp setup to review permissions, back up and re-enable"
         : "Provide a transfer or swap intent to check exact transfer-plus-gas readiness";
