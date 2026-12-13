@@ -10,21 +10,13 @@ permissions:
   contents: read
 
 jobs:
+  # The full platform matrix (Linux, macOS, Windows and native credential stores) must pass before publishing.
   test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-      - run: npm ci --ignore-scripts
-      - run: npm run ci
-      - run: npm run build
-      - run: npm run check:package
+    uses: ./.github/workflows/wallet-tests.yml
 
   publish:
     needs: test
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -40,9 +32,10 @@ jobs:
       - run: npm run build
       - name: Require the tag to match package.json
         run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
-      # Trusted publishing needs npm 11.5.1 or newer; Node 22 ships an older npm.
+      # Trusted publishing needs npm 11.5.1 or newer; Node 22 ships an older npm. Pin the exact version: this job
+      # can mint the publishing token, so it must not pick up whatever npm release is newest at publish time.
       - name: Upgrade npm for trusted publishing
-        run: npm install -g npm@11
+        run: npm install -g npm@11.21.3
       - name: Publish
         run: |
           version="$(node -p "require('./package.json').version")"
