@@ -371,7 +371,11 @@ until a day after it was first recorded or ten minutes after it was cancelled,
 whichever is later. A lapsed request is evaluated afresh on retry. Replacement
 review builds a zero-value self-transfer at the original nonce using the original operation’s gas token,
 or native gas with `--native-gas` when the token balance or paymaster cannot cover it;
-either original or replacement may win. For each asset, the wallet reserves the
+either original or replacement may win. Because you review it locally, a replacement is
+exempt from the policy gas caps (`maxGasCostWei`, `maxFeePerGas`, `maxGasUnits`,
+`gasPayment`) and daily budgets. Its fee is the current network fee or 120% of the
+highest fee already signed for that nonce, whichever is higher. The review prompt
+shows its maximum gas cost before you approve. For each asset, the wallet reserves the
 largest amount one candidate can spend until a verified receipt resolves the nonce. When the bundler no longer reports a receipt and the nonce
 has been used, the wallet searches EntryPoint events starting up to 128 blocks
 before the signing block. Disabling prevents either from being rebroadcast by this wallet; an x402 payment the seller holds can still settle after its seller deadline if its nonce has yet to be consumed.

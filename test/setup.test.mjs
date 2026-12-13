@@ -761,6 +761,10 @@ test("an expired, emergency-disabled wallet reports the stop and requires review
   await f.store.disable();
   const status = await f.service.get();
   assert.equal(status.reason, "wallet_disabled");
+  // Renewal clears the stop, so the guidance must say so rather than read like plain expiry.
+  assert.match(status.next_action, /Signing is stopped/);
+  assert.match(status.next_action, /wallet policy configure.*incentiv-mcp setup re-enables signing.*only if you mean to resume/);
+  assert.doesNotMatch(status.next_action, /Saving the renewed policy enables signing/);
   const reconnect = interaction(["1"], "unused");
   await setupWallet(f.service, f.root, reconnect.io);
   assert.match(reconnect.output.join(" "), /Signing is disabled/);

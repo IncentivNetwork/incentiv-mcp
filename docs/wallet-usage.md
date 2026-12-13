@@ -97,11 +97,11 @@ Replace the capitalized placeholders with your own choices. These prompts author
 
 > Send AMOUNT USDC to RECIPIENT and pay gas in USDC. Use a new request ID and check its status.
 
-Token-paid gas needs a nonzero gas allowance and sufficient daily budget in that token. Ask for `get_gas_payment_options` for a typical transfer estimate. For wallet transfers, swaps and agent links, choose an option with `wallet_supported: true`. Check your policy, balance and the live operation quote before proceeding. For `gas_token_unavailable`, choose a different gas token for a fresh operation. To replace a signed operation that still holds a nonce, follow [same-nonce recovery](wallet-storage.md#policy-and-recovery-commands) with the original request ID. Swaps need approved RPC trust, and both assets in your policy to run without exact-operation approval. Your AI app may ask for its own confirmation in addition to the wallet policy.
+Token-paid gas needs a nonzero gas allowance and sufficient daily budget in that token. Ask for `get_gas_payment_options` for a typical transfer estimate. For wallet transfers, swaps and agent links, choose an option with `wallet_supported: true`. Check your policy, balance and the live operation quote before proceeding. For `gas_token_unavailable`, choose a different gas token for a fresh operation. To replace a signed operation that still holds a nonce, follow [same-nonce recovery](wallet-storage.md#policy-and-recovery-commands) with the original request ID. Policy gas caps and daily budgets do not apply to a replacement you approve locally, so check the maximum gas cost it shows. Swaps need approved RPC trust, and both assets in your policy to run without exact-operation approval. Your AI app may ask for its own confirmation in addition to the wallet policy.
 
 #### Expired policy
 
-Check `reason` and `next_action` in `get_agent_wallet`. An enabled wallet with an expired policy reports `policy_expired`. If signing is also disabled, `wallet_disabled` takes priority and `next_action` still explains how to renew.
+Check `reason` and `next_action` in `get_agent_wallet`. An enabled wallet with an expired policy reports `policy_expired`. If signing is also disabled, `wallet_disabled` takes priority. `next_action` then says that signing is stopped and that renewing the policy re-enables signing.
 
 If a transfer or swap returns `policy_expired`, the wallet stops approval, signing and submission of the original operation. `wallet approve` cannot override expiry. For x402 payments, policy expiry is reported as `policy_denied`.
 
