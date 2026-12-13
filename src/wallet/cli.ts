@@ -128,6 +128,9 @@ export async function testTransfer(service: WalletService, path: string, profile
   if (!record?.operation) throw new WalletError("approval_required", "No current operation is ready for review");
   // Approve can only retry a funded test it signed itself, not an operation the agent signed or is replacing.
   const retry = (record.status === "signed" || record.status === "submission_unknown") && !!record.approval?.liveTest;
+  if (record.status !== "approval_required" && !retry && record.approval?.liveTest) {
+    throw new WalletError("operation_pending", `This funded test was already sent and is ${record.status}. Check it with get_agent_operation, or settle it with incentiv-mcp wallet operation resolve ${record.requestId}.`);
+  }
   if (record.status !== "approval_required" && !retry) {
     throw new WalletError("operation_pending", `This request ID already has an operation in status ${record.status} that a funded test cannot approve. Check it with get_agent_operation, or settle it with incentiv-mcp wallet operation resolve ${record.requestId}.`);
   }
@@ -152,7 +155,9 @@ export async function testTransfer(service: WalletService, path: string, profile
     network_id: review.wallet.network_id, from: review.wallet.account, to: record.intent.to,
     amount: formatUnits(BigInt(record.intent.amount), token.decimals), token: token.symbol, token_address: record.intent.token,
     maximum_gas_cent: formatUnits(gas, 18), deploys_account: !!record.operation.factory,
-    request_id: record.requestId, user_op_hash: record.userOpHash, status: record.status, reasons: record.reasons,
+    request_id: record.requestId, user_op_hash: record.userOpHash, status: record.status,
+    // A signed retry's saved reasons can predate its approval; approve checks the policy again.
+    ...(record.status === "approval_required" ? { reasons: record.reasons } : {}),
   }, null, 2));
   console.error("The maximum includes deployment when needed. Actual gas may be lower. Approval expires in five minutes and cannot change the amount, recipient or gas fields.");
   if (await textPrompt("Type SEND TEST to authorize this exact transfer and maximum gas: ") !== "SEND TEST") throw new WalletError("policy_denied", "Action cancelled");

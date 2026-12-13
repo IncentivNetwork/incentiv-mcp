@@ -148,8 +148,9 @@ test("a funded approval that expires at the release gate after its nonce was use
   assert.equal(f.submissions.length, 0);
 });
 
-test("test-transfer cannot activate a wallet or clear a stop with a request-file policy", async t => {
+test("test-transfer cannot activate a wallet or clear a stop with a request-file policy", { timeout: 60_000 }, async t => {
   const f = await fixture(t, { existing: true });
+  const { prompts } = terminal(t, []);
   await f.store.createOrLoad();
   const { wallet } = await f.service.review();
   const path = join(f.parent, "request.json");
@@ -166,6 +167,7 @@ test("test-transfer cannot activate a wallet or clear a stop with a request-file
     }
     if (stopped) assert.deepEqual(await markers(), before);
   }
+  assert.equal(prompts.length, 0);
   assert.equal(f.builds(), 0);
   assert.equal(f.submissions.length, 0);
 });
@@ -206,7 +208,7 @@ async function requestFile(f, extra = {}) {
 }
 const policyDigest = f => f.store.session(async s => digest(s.envelope.policy));
 
-test("test-transfer refuses disabled, stopped and expired wallets before any build or prompt", async t => {
+test("test-transfer refuses disabled, stopped and expired wallets before any build or prompt", { timeout: 60_000 }, async t => {
   const cases = [
     ["disabled policy", f => f.store.session(s => s.savePolicy({ ...s.envelope.policy, enabled: false })), { code: "wallet_locked", message: /cannot re-enable.*incentiv-mcp setup/ }],
     ["emergency stop", f => f.store.disable(), { code: "wallet_locked", message: /cannot re-enable/ }],
@@ -231,7 +233,7 @@ test("test-transfer refuses disabled, stopped and expired wallets before any bui
   }
 });
 
-test("test-transfer refuses a transfer outside the installed policy before asking for SEND TEST", async t => {
+test("test-transfer refuses a transfer outside the installed policy before asking for SEND TEST", { timeout: 60_000 }, async t => {
   const f = await fixture(t, { releaseApproved: false });
   const { prompts, output } = terminal(t, []);
   // The request-file policy would allow any recipient, but only the installed allowlist applies.
@@ -242,7 +244,7 @@ test("test-transfer refuses a transfer outside the installed policy before askin
   assert.equal(f.submissions.length, 0);
 });
 
-test("cancelling test-transfer at SEND TEST reads no passphrase and changes no permission", async t => {
+test("cancelling test-transfer at SEND TEST reads no passphrase and changes no permission", { timeout: 60_000 }, async t => {
   const f = await fixture(t, { releaseApproved: false });
   const { prompts, output } = terminal(t, ["no\r"]);
   const { id, path } = await requestFile(f, { policy: { ...limits, recipients: { mode: "any" } } });
@@ -257,7 +259,7 @@ test("cancelling test-transfer at SEND TEST reads no passphrase and changes no p
   assert.equal(f.submissions.length, 0);
 });
 
-test("test-transfer sends after SEND TEST without changing the policy and zeroes the passphrase", async t => {
+test("test-transfer sends after SEND TEST without changing the policy and zeroes the passphrase", { timeout: 60_000 }, async t => {
   const f = await fixture(t, { releaseApproved: false });
   terminal(t, ["SEND TEST\r", `${password.toString()}\r`]);
   const { path } = await requestFile(f, { policy: { ...limits, recipients: { mode: "any" } } });
@@ -282,7 +284,7 @@ async function lostFundedTest(t) {
   return { f, id, path };
 }
 
-test("test-transfer retries a lapsed signed funded test even when its saved reasons are out of date", async t => {
+test("test-transfer retries a lapsed signed funded test even when its saved reasons are out of date", { timeout: 60_000 }, async t => {
   const { prompts, answers } = terminal(t, []);
   for (const reasons of [undefined, ["daily_limit"]]) {
     const { f, path } = await lostFundedTest(t);
@@ -300,7 +302,7 @@ test("test-transfer retries a lapsed signed funded test even when its saved reas
   }
 });
 
-test("test-transfer shows a finished request after the policy expired, and refuses an expired retry before prompting", async t => {
+test("test-transfer shows a finished request after the policy expired, and refuses an expired retry before prompting", { timeout: 60_000 }, async t => {
   const f = await fixture(t, { releaseApproved: false });
   const { id, path } = await requestFile(f);
   await f.service.send("transfer", { ...args(id), gas_token: "native" }, true);
@@ -319,7 +321,7 @@ test("test-transfer shows a finished request after the policy expired, and refus
   assert.equal(lost.f.submissions.length, 1);
 });
 
-test("test-transfer refuses a request ID the agent signed or the administrator approved, before prompting", async t => {
+test("test-transfer refuses a request ID the agent signed or the administrator approved, before prompting", { timeout: 60_000 }, async t => {
   const { prompts } = terminal(t, []);
   // Signed by the MCP server itself, response lost: approve can retry only a funded test it signed.
   const signed = await fixture(t), relay = signed.chain.relay, id = randomUUID();
@@ -347,7 +349,7 @@ test("test-transfer refuses a request ID the agent signed or the administrator a
   assert.equal(approved.submissions.length, 0);
 });
 
-test("test-transfer reviews a request ID whose wallet-approve approval the policy no longer covers", async t => {
+test("test-transfer reviews a request ID whose wallet-approve approval the policy no longer covers", { timeout: 60_000 }, async t => {
   const f = await fixture(t), id = randomUUID(), amount = "0.00000000000002";
   await f.service.send("transfer", { ...args(id), gas_token: "native", amount });
   await f.service.approve(id, password, digest((await f.service.review(id)).records[0]));
@@ -374,7 +376,7 @@ test("test-transfer names the operation before the expired policy when a funded 
   await assert.rejects(testTransfer(f.service, path, "default"), { code: "operation_pending", message: /wallet operation resolve/ });
 });
 
-test("test-transfer keeps the request file strict and bound to this wallet", async t => {
+test("test-transfer keeps the request file strict and bound to this wallet", { timeout: 60_000 }, async t => {
   const f = await fixture(t), { wallet } = await f.service.review(), id = randomUUID(), path = join(f.parent, "request.json");
   for (const extra of [{ policy: null }, { unexpected: 1 }]) {
     await writeFile(path, JSON.stringify({ ...args(id), account: wallet.account, network_id: wallet.network_id, ...extra }));
@@ -389,4 +391,15 @@ test("test-transfer keeps the request file strict and bound to this wallet", asy
   assert.equal(prompts.length, 1);
   assert.equal((await f.service.review(id)).records[0].requestId, id);
   assert.equal(f.builds(), 1);
+});
+
+test("an agent's approved retry still sends after test-transfer refuses its request ID", async t => {
+  const f = await fixture(t), id = randomUUID(), amount = "0.00000000000002";
+  await f.service.send("transfer", { ...args(id), gas_token: "native", amount });
+  await f.service.approve(id, password, digest((await f.service.review(id)).records[0]));
+  const { wallet } = await f.service.review(), path = join(f.parent, "request.json");
+  await writeFile(path, JSON.stringify({ ...args(id), amount, account: wallet.account, network_id: wallet.network_id }));
+  await assert.rejects(testTransfer(f.service, path, "default"), { code: "approval_required", message: /wallet approve/ });
+  assert.equal((await f.service.send("transfer", { ...args(id), gas_token: "native", amount })).status, "submitted");
+  assert.equal(f.submissions.length, 1);
 });

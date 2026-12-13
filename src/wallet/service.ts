@@ -784,9 +784,10 @@ export class WalletService {
         }
         if (!covers(freshBalances, journal, validated.spend, r)) throw new WalletError("policy_denied", "Balance changed before signing");
         if (prepareOnly || (!this.signingEnabled && !this.liveTestApproved(s, r))) {
-          // A local test review keeps the exceptions an administrator approved for the agent, so the agent's retry still matches them.
+          // A local test review keeps the exceptions an administrator approved for the agent unchanged, so the agent's retry still
+          // matches them even if the current assessment is narrower for now.
           const agentApproval = prepareOnly && r.approval && !r.approval.liveTest;
-          return await review(r, agentApproval ? finalAssessment : { reasons: ["release_test_approval_required"], dailyLimitAssets: [] });
+          return await review(r, agentApproval ? { reasons: r.reasons ?? [], dailyLimitAssets: r.reviewDailyLimitAssets ?? [] } : { reasons: ["release_test_approval_required"], dailyLimitAssets: [] });
         }
         await this.canSubmit(s, r);
         if (r.approval && r.approval.expiresAt <= Date.now()) await requireFreshReview(r, "Exact-operation approval expired");
