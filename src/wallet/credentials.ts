@@ -13,7 +13,8 @@ export interface CredentialStore {
 
 /** The subset of `@napi-rs/keyring`'s AsyncEntry used here. */
 export interface NativeEntry {
-  getSecret(signal?: AbortSignal): Promise<Uint8Array | undefined>;
+  // 2.1.0 returns Uint8Array or undefined, 2.1.2 declares number[] or null.
+  getSecret(signal?: AbortSignal): Promise<Uint8Array | number[] | undefined | null>;
   setSecret(secret: Uint8Array, signal?: AbortSignal): Promise<void>;
   deleteCredential(signal?: AbortSignal): Promise<boolean>;
 }

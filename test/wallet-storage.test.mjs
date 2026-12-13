@@ -599,3 +599,16 @@ test("tree verification still fails if a non-temporary wallet file disappears", 
     syncBuiltinESMExports();
   }
 });
+
+test("credential reads copy and wipe both keyring byte formats and accept both missing values", async () => {
+  for (const value of [new Uint8Array([7, 255]), [7, 255], undefined, null]) {
+    const store = boundedCredentials(() => ({ getSecret: async () => value }));
+    const bytes = await store.read("test");
+    if (value == null) assert.equal(bytes, undefined);
+    else {
+      assert.deepEqual(bytes, Buffer.from([7, 255]));
+      assert.deepEqual([...value], [0, 0]);
+      bytes.fill(0);
+    }
+  }
+});
