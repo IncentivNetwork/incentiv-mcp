@@ -29,7 +29,12 @@ Keychain, or Linux Secret Service. Linux explicitly requests Secret Service;
 there is no implicit fallback to the transient kernel keyring or a file.
 An unavailable or locked service returns `wallet_locked`. Each credential
 request times out after 20 seconds, for example when a Keychain prompt goes
-unanswered, so it cannot hold the wallet lock indefinitely.
+unanswered, so it cannot hold the wallet lock indefinitely. The exception is
+the first credential writes while a new or restored wallet is created: they
+wait for the prompt to be answered, since a timeout after the binding file is
+written would leave a binding without its keystore, which every retry refuses.
+In file-key mode, an unanswered prompt does not count as an unavailable
+service, so the OS binding check still runs.
 
 Setting `INCENTIV_ALLOW_FILE_KEY=1` explicitly selects file-key mode for a new
 wallet. An existing wallet keeps its recorded backend; this flag never migrates

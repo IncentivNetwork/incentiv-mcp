@@ -332,6 +332,55 @@ test("OS credential calls time out without holding the wallet, and a late write 
   assert.equal(await store.read("b"), undefined);
 });
 
+test("OS credential calls started together keep later calls refused until every one settles", async () => {
+  const settle = [];
+  const store = boundedCredentials(() => ({
+    getSecret: () => new Promise(resolve => settle.push(() => resolve(undefined))),
+    setSecret: async () => {}, deleteCredential: async () => false,
+  }), 50);
+  await Promise.all([store.read("a"), store.read("b")].map(call => assert.rejects(call, { code: "wallet_locked", message: /did not answer within/ })));
+  settle.pop()(); await new Promise(resolve => setImmediate(resolve));
+  await assert.rejects(store.read("a"), { code: "wallet_locked", message: /earlier request/ });
+  settle.pop()(); await new Promise(resolve => setImmediate(resolve));
+  await assert.rejects(store.read("a"), { code: "wallet_locked", message: /did not answer within/ });
+  settle.pop()(); await new Promise(resolve => setImmediate(resolve));
+});
+
+/** A store over a fake native entry that answers only after the 50 ms limit, like a prompt answered late. */
+async function slowCredentialFixture(t, { getSecret, setSecret }, allowFileKey = false) {
+  const parent = await mkdtemp(join(await realpath(tmpdir()), "incentiv-wallet-test-"));
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const root = join(parent, "state");
+  const credentials = boundedCredentials(name => ({ getSecret: () => getSecret(name), setSecret: (secret) => setSecret(name, secret), deleteCredential: async () => false }), 50);
+  return { root, store: () => new WalletStore(MAINNET, { root, allowFileKey, credentials: async () => credentials, lockTimeoutMs: 10_000, verify: async (cfg, wallet) => { if (wallet) assertWalletNetwork(cfg, wallet); } }) };
+}
+const late = (fn) => new Promise(resolve => setTimeout(() => resolve(fn()), 200));
+
+test("a credential prompt answered late during first creation does not leave a binding without its keystore", async t => {
+  const stored = new Map();
+  const f = await slowCredentialFixture(t, {
+    getSecret: async name => stored.has(name) ? new Uint8Array(stored.get(name)) : undefined,
+    setSecret: (name, secret) => { const copy = Buffer.from(secret); return late(() => { stored.set(name, copy); }); },
+  });
+  const first = await f.store().createOrLoad().catch(error => error);
+  // Only the promotion after the commit is bounded; it is safe to repeat, and the next session completes it.
+  if (!first.account) assert.equal(first.code, "wallet_locked");
+  await new Promise(resolve => setTimeout(resolve, 300));
+  const second = await f.store().createOrLoad();
+  assert.match(second.account, /^0x[0-9a-fA-F]{40}$/);
+  if (first.account) assert.equal(second.account, first.account);
+});
+
+test("file-key creation does not treat an unanswered OS prompt as an unavailable service", async t => {
+  const f = await slowCredentialFixture(t, {
+    getSecret: name => late(() => name === "wallet-binding-v1" ? new Uint8Array(Buffer.from("{}")) : undefined),
+    setSecret: async () => {},
+  }, true);
+  await assert.rejects(f.store().createOrLoad(), { code: "wallet_locked", message: /did not answer/ });
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.deepEqual(await readdir(f.root).catch(() => []), []);
+});
+
 test("wallet commits retry Windows rename sharing errors with a bounded backoff", async t => {
   const f = await fixture(t);
   const wallet = join(f.root, "wallet");
