@@ -25,13 +25,13 @@ export function parseWalletProfileArgs(input: string[]) {
   return { profile, args };
 }
 
-/** Qualify local instructions at the UI boundary. Preserve already qualified commands in the tool catalog. */
+/** Qualify local instructions at the UI boundary. Preserve already qualified commands, so applying it twice is harmless. */
 export function profileGuidance(text: string, profile: string): string {
   if (profile === "default") return text;
   const command = `incentiv-mcp --wallet-profile ${walletProfile(profile).name}`;
   return text.replace(
-    /\b(incentiv-mcp --wallet-profile [a-z0-9-]+ )?(?:incentiv-mcp )?(wallet (?:agent-consent revoke|operation resolve|policy configure|approve|x402 clear-(?:archive|bindings)|capabilities approve|upgrade-implementation|disable|test-transfer|doctor|recover|backup|restore|init))\b|\bincentiv-mcp (setup)\b|\b([Rr]erun|[Rr]un|with) setup\b/g,
-    (match, qualified, wallet, setup, verb) => qualified ? match : verb ? `${verb} ${command} setup` : `${command} ${wallet ?? setup}`,
+    /\b(incentiv-mcp --wallet-profile [a-z0-9-]+ setup)\b|\b(incentiv-mcp --wallet-profile [a-z0-9-]+ )?(?:incentiv-mcp )?(wallet (?:agent-consent revoke|operation resolve|policy configure|approve|x402 clear-(?:archive|bindings)|capabilities approve|upgrade-implementation|disable|test-transfer|doctor|recover|backup|restore|init))\b|\bincentiv-mcp (setup)\b|\b([Rr]erun|[Rr]un|with) setup\b/g,
+    (match, qualifiedSetup, qualified, wallet, setup, verb) => qualifiedSetup || qualified ? match : verb ? `${verb} ${command} setup` : `${command} ${wallet ?? setup}`,
   );
 }
 

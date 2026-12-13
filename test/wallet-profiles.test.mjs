@@ -112,4 +112,10 @@ test("bare setup instructions name the selected profile and qualification is ide
     assert.equal(profileGuidance(once, "fresh"), once);
     assert.equal(profileGuidance(text, "default"), text);
   }
+  // A profile named like a verb must not let the bare-setup rule match inside an already qualified command.
+  for (const profile of ["dry-run", "rerun", "with"]) {
+    const once = profileGuidance("Rerun setup, run incentiv-mcp setup, or run incentiv-mcp wallet disable.", profile);
+    assert.equal(once, `Rerun incentiv-mcp --wallet-profile ${profile} setup, run incentiv-mcp --wallet-profile ${profile} setup, or run incentiv-mcp --wallet-profile ${profile} wallet disable.`);
+    assert.equal(profileGuidance(once, profile), once);
+  }
 });
