@@ -914,7 +914,7 @@ export function registerPublicTools(server: McpServer, ctx: Ctx, screening = Wor
           body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_supportedEntryPoints", params: [] }),
           signal: probeSignal,
         });
-        const j = JSON.parse((await readBoundedBody(r, MAX_BUNDLER_RESPONSE_BYTES, probeSignal)).toString("utf8")) as { result?: string[] };
+        const j = JSON.parse(await readBoundedBody(r, MAX_BUNDLER_RESPONSE_BYTES, probeSignal)) as { result?: string[] };
         bundlerOk = Array.isArray(j.result) && j.result.some((e) => e.toLowerCase() === cfg.identity.entryPoint.address.toLowerCase());
       } catch {
         /* bundler unreachable */

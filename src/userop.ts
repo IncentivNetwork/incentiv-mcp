@@ -207,7 +207,7 @@ export async function bundlerRpc(ctx: Ctx, method: string, params: unknown[], si
   };
   let body: unknown;
   // An RPC answer is small; a larger body is unreadable rather than buffered until the timeout.
-  try { body = JSON.parse((await readBoundedBody(res, MAX_BUNDLER_RESPONSE_BYTES, requestSignal, "Bundler answer")).toString("utf8")); }
+  try { body = JSON.parse(await readBoundedBody(res, MAX_BUNDLER_RESPONSE_BYTES, requestSignal, "Bundler answer")); }
   catch { throw unreadable("Bundler answer is not valid JSON or exceeds the byte limit"); }
   if (!body || typeof body !== "object" || Array.isArray(body)) throw unreadable("Bundler answer is not an RPC response");
   if (("id" in body && body.id !== 1) || (sending && !("id" in body))) {

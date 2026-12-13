@@ -44,7 +44,7 @@ export const MAX_ERROR_BODY_BYTES = 16 * 1024;
  * Read a response body of at most `maxBytes`, so a broken or hostile endpoint cannot make the server buffer an
  * unbounded body until its timeout. Cancels the body when the limit is passed or the signal aborts.
  */
-export async function readBoundedBody(res: Response, maxBytes: number, signal?: AbortSignal, label = "Response"): Promise<Buffer> {
+export async function readBoundedBody(res: Response, maxBytes: number, signal?: AbortSignal, label = "Response"): Promise<string> {
   const reader = res.body?.getReader();
   if (!reader) throw new Error(`${label} has no body`);
   const chunks: Uint8Array[] = [];
@@ -68,7 +68,8 @@ export async function readBoundedBody(res: Response, maxBytes: number, signal?: 
     signal?.removeEventListener("abort", cancelBody);
     reader.releaseLock();
   }
-  return Buffer.concat(chunks, bytes);
+  // Match Response.json() and Response.text() when a UTF-8 byte order mark is present.
+  return new TextDecoder().decode(Buffer.concat(chunks, bytes));
 }
 
 /**
@@ -101,11 +102,11 @@ export class IndexerClient {
         throw new Error(`Explorer API ${path} returned HTTP ${res.status}`);
       }
       // Only the start of an error body is shown, so a larger one is dropped rather than buffered.
-      const detail = await readBoundedBody(res, MAX_ERROR_BODY_BYTES, requestSignal).then(b => `: ${b.toString("utf8").slice(0, 300)}`, () => "");
+      const detail = await readBoundedBody(res, MAX_ERROR_BODY_BYTES, requestSignal).then(b => `: ${b.slice(0, 300)}`, () => "");
       throw new Error(`Explorer API ${path} returned HTTP ${res.status}${detail}`);
     }
     const body = await readBoundedBody(res, maxBytes ?? MAX_EXPLORER_BYTES, requestSignal, "Explorer response");
-    return JSON.parse(body.toString("utf8")) as Rec;
+    return JSON.parse(body) as Rec;
   }
 
   /** Follow cursor pagination up to `max` items. */

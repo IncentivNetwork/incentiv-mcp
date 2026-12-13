@@ -1616,6 +1616,9 @@ test("explorer and bundler bodies are read up to a byte limit", async t => {
   // A page well above the paged-list limit still fits the default.
   reply = () => Response.json({ hash: "0x2", padding: "x".repeat(3 * 1024 * 1024) });
   assert.equal((await indexer.getTransaction(hash("11"))).hash, "0x2");
+  // Response.json() accepted a leading UTF-8 BOM before the bounded reader was introduced.
+  reply = () => new Response('\uFEFF{"hash":"0x3"}');
+  assert.equal((await indexer.getTransaction(hash("11"))).hash, "0x3");
   // An oversized bundler answer to a send says nothing about the operation, so submission stays uncertain.
   const { ctx } = context(), client = await connect(t, ctx);
   streamed = 0;
