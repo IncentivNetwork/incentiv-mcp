@@ -426,7 +426,7 @@ export class WalletStore {
       if (committed && await exists(staging)) throw new WalletError("wallet_recovery_required", "Both staged and committed wallets exist");
       const directory = committed ? target : staging;
       if (!await exists(directory) || !await exists(join(directory, "wallet.json"))) {
-        throw new WalletError("keystore_missing", "Wallet binding exists but its keystore is missing; refusing to regenerate it. An interrupted restore can be retried with wallet restore");
+        throw new WalletError("keystore_missing", `Wallet binding exists but its keystore is missing; refusing to regenerate it${binding.recovery ? "" : ". An interrupted restore can be retried with wallet restore"}`);
       }
       await verifyTree(directory);
       if (committed && !await exists(join(directory, "operations"))) throw new WalletError("wallet_recovery_required", "Committed wallet is incomplete");

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { MAINNET, canonicalJson, configurationId, withoutAgentRegistry } from "../src/config.ts";
 import { WalletStore, credentialNames } from "../src/wallet/store.ts";
@@ -307,7 +307,10 @@ test("an interrupted restore is never committed without its history and is eithe
           // A file binding without staging looks like a committed wallet whose directory is missing, so it is kept.
           const files = await tree(destination.root);
           await assert.rejects(restoreWallet(MAINNET, destination.store, out, password), { code: "wallet_recovery_required", message: /move wallet\.binding\.json/ });
-          return assert.deepEqual(await tree(destination.root), files);
+          assert.deepEqual(await tree(destination.root), files);
+          // Following the guidance: this profile never committed, so moving the binding aside lets the restore run.
+          await rename(join(destination.root, "wallet.binding.json"), join(destination.parent, "wallet.binding.aside.json"));
+          return restoredHistory(t, destination, source, out, id);
         }
         assert.equal(await exists(join(destination.root, "wallet")), false);
         return restoredHistory(t, destination, source, out, id);
@@ -384,6 +387,8 @@ test("a restore never discards committed wallets, recoverable initializations, o
   // An authenticated initialization keeps its own orphan recovery.
   const initialized = await creation(t, "pending_credential_written");
   await assert.rejects(initialized.interrupted.initialize(limits, password));
+  // Its load error does not point at wallet restore, which refuses it.
+  await assert.rejects(initialized.store.createOrLoad(), e => e.code === "keystore_missing" && !/wallet restore/.test(e.message));
   await refused(initialized, async () => assert.equal((await initialized.store.reviewOrphan()).status, "uncommitted_orphan"));
   // A staged keystore of another wallet may have been the only copy of its key.
   const other = await creation(t, "keystore_written");
