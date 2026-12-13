@@ -784,7 +784,10 @@ export class WalletService {
         }
         if (!covers(freshBalances, journal, validated.spend, r)) throw new WalletError("policy_denied", "Balance changed before signing");
         if (prepareOnly || (!this.signingEnabled && !this.liveTestApproved(s, r))) {
-          return await review(r, { reasons: ["release_test_approval_required"], dailyLimitAssets: [] });
+          // A local test review keeps the exceptions an administrator approved for the agent unchanged, so the agent's retry still
+          // matches them even if the current assessment is narrower for now.
+          const agentApproval = prepareOnly && r.approval && !r.approval.liveTest;
+          return await review(r, agentApproval ? { reasons: r.reasons ?? [], dailyLimitAssets: r.reviewDailyLimitAssets ?? [] } : { reasons: ["release_test_approval_required"], dailyLimitAssets: [] });
         }
         await this.canSubmit(s, r);
         if (r.approval && r.approval.expiresAt <= Date.now()) await requireFreshReview(r, "Exact-operation approval expired");
@@ -2875,12 +2878,9 @@ function assertSpendPolicyLive(limits: Limits, record?: OperationRecord, now = D
   throw new SpendPolicyExpiredError("policy_expired", `Local wallet policy has expired. Renew it with incentiv-mcp setup in your local terminal.${recovery}`);
 }
 
-/**
- * A policy being saved as enabled must not already be past its deadline. The wording points at the new limits,
- * not the stored policy. It names both JSON entry points (wallet policy configure and the test-transfer request) and covers setup too: permissions kept there can expire before ENABLE, and setup cannot edit expiresAt.
- */
+/** Permissions kept during setup can expire before the user confirms activation. */
 function assertNewDeadlineLive(limits: Limits) {
-  if (spendPolicyExpired(limits)) throw new SpendPolicyExpiredError("policy_expired", "The new policy's expiresAt has already passed, so it was not saved. In the policy JSON for wallet policy configure or wallet test-transfer, set expiresAt to a future Unix timestamp in milliseconds or remove it. With setup, rebuild permissions without a deadline.");
+  if (spendPolicyExpired(limits)) throw new SpendPolicyExpiredError("policy_expired", "The new policy's expiresAt has already passed, so it was not saved. In the policy JSON for wallet policy configure, set expiresAt to a future Unix timestamp in milliseconds or remove it. With setup, rebuild permissions without a deadline.");
 }
 
 /** Policy expiry is checked again at the last moment before a payment is signed or first leaves this computer. */
