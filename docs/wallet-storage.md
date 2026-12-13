@@ -281,8 +281,8 @@ optional `policy` field in older request files. The installed policy must
 already allow the transfer, since a funded test cannot approve exceptions. A new
 transfer outside it is refused before you are asked to type SEND TEST; use a new
 `request_id` for a changed transfer. A request ID that the agent already signed,
-or that was approved with `wallet approve`, is refused; a signed funded test from
-this command can be retried.
+or whose `wallet approve` approval still matches the policy, is refused; a signed
+funded test from this command can be retried.
 Existing automatic spending permissions remain active even if you cancel the
 test. To change those permissions, review them separately with
 `incentiv-mcp setup` or `incentiv-mcp wallet policy configure`.

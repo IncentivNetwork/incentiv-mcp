@@ -109,7 +109,7 @@ export async function testTransfer(service: WalletService, path: string, profile
     policy: limitsSchema.optional(),
   }).parse(JSON.parse(await readFile(resolve(path), "utf8")));
   request.request_id = request.request_id.toLowerCase();
-  const initial = await service.review(request.request_id), existing = initial.records[0];
+  const initial = await service.review();
   if (request.account.toLowerCase() !== initial.wallet.account.toLowerCase() || request.network_id !== initial.wallet.network_id) throw new WalletError("validation_failed", "Test request does not match this wallet and network");
   // A policy write here would enable unrelated MCP requests before SEND TEST, even on cancellation.
   if (!initial.wallet.policy.configured) {
@@ -119,25 +119,25 @@ export async function testTransfer(service: WalletService, path: string, profile
   if (await service.signingDisabled()) {
     throw new WalletError("wallet_locked", "This wallet is disabled, and a test transfer cannot re-enable it. Review and re-enable it separately with incentiv-mcp setup or incentiv-mcp wallet policy configure. Re-enabling permits automatic spending within the policy limits.");
   }
-  // Preparation would replace the reasons of a request the administrator approved for the agent, and approve would refuse it.
-  if (existing?.approval && !existing.approval.liveTest && !terminal(existing.status)) {
-    throw new WalletError("approval_required", "This request ID belongs to an agent request approved with incentiv-mcp wallet approve, so a funded test cannot use it. Use a new request_id in the request file.");
-  }
   // Preparation never signs or rebroadcasts, even if a previous approval is still valid. It returns a finished
   // request even after the policy expired, and refuses a new review of an expired policy before any build.
   const input = { request_id: request.request_id, token: request.token, to: request.to, amount: request.amount, gas_token: "native" };
   const prepared = await service.send("transfer", input, true);
   if (terminal(prepared.status)) { console.error(walletResultJson(prepared, profile, 2)); return; }
   const review = await service.review(request.request_id), record = review.records[0];
-  // A signed request is returned without a policy check, but approve would refuse its retry after the prompts.
-  if ("limits" in review.wallet.policy && spendPolicyExpired(review.wallet.policy.limits)) {
-    throw new WalletError("policy_expired", "Local wallet policy has expired, so a test transfer cannot run. Renew it with incentiv-mcp setup in your local terminal, then rerun this command.");
-  }
   if (!record?.operation) throw new WalletError("approval_required", "No current operation is ready for review");
   // Approve can only retry a funded test it signed itself, not an operation the agent signed or is replacing.
   const retry = (record.status === "signed" || record.status === "submission_unknown") && !!record.approval?.liveTest;
   if (record.status !== "approval_required" && !retry) {
     throw new WalletError("operation_pending", `This request ID already has an operation in status ${record.status} that a funded test cannot approve. Check it with get_agent_operation, or settle it with incentiv-mcp wallet operation resolve ${record.requestId}.`);
+  }
+  // Preparation drops an approval the current policy no longer covers; one still in effect is the agent's.
+  if (record.approval && !record.approval.liveTest) {
+    throw new WalletError("approval_required", "This request ID belongs to an agent request approved with incentiv-mcp wallet approve, so a funded test cannot use it. Use a new request_id in the request file.");
+  }
+  // A signed request is returned without a policy check, but approve would refuse its retry after the prompts.
+  if ("limits" in review.wallet.policy && spendPolicyExpired(review.wallet.policy.limits)) {
+    throw new WalletError("policy_expired", "Local wallet policy has expired, so a test transfer cannot run. Renew it with incentiv-mcp setup in your local terminal, then rerun this command.");
   }
   // Only a fresh review carries current reasons; approve checks a signed retry against the policy again.
   const blocking = record.status === "approval_required" ? (record.reasons ?? []).filter(reason => reason !== "release_test_approval_required") : [];

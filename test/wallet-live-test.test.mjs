@@ -184,9 +184,10 @@ function terminal(t, answers) {
   const prompts = [], output = [];
   t.mock.method(process.stderr, "write", (chunk, ...rest) => {
     const text = String(chunk);
-    if (/Type SEND TEST|passphrase: $/.test(text)) {
+    // Every prompt ends in ": ", so a regressed prompt such as SETUP is answered and fails the test instead of stalling it.
+    if (/: $/.test(text)) {
       prompts.push(text);
-      // An unexpected prompt gets Ctrl-C, which cancels SEND TEST and interrupts the passphrase prompt.
+      // An unexpected prompt gets Ctrl-C: readline rejects with an AbortError and the passphrase prompt is interrupted.
       const answer = answers.shift() ?? "\x03\r";
       setImmediate(() => stdin.write(answer));
     }
@@ -243,11 +244,12 @@ test("test-transfer refuses a transfer outside the installed policy before askin
 
 test("cancelling test-transfer at SEND TEST reads no passphrase and changes no permission", async t => {
   const f = await fixture(t, { releaseApproved: false });
-  const { prompts } = terminal(t, ["no\r"]);
+  const { prompts, output } = terminal(t, ["no\r"]);
   const { id, path } = await requestFile(f, { policy: { ...limits, recipients: { mode: "any" } } });
   const policy = await policyDigest(f);
   await assert.rejects(testTransfer(f.service, path, "default"), { code: "policy_denied", message: /cancelled/ });
   assert.equal(prompts.length, 1);
+  assert.match(output.join("\n"), /permissions stay in effect.*The policy in the request file is ignored/);
   const record = (await f.service.review(id)).records[0];
   assert.equal(record.status, "approval_required");
   assert.equal(record.approval, undefined);
@@ -338,9 +340,38 @@ test("test-transfer refuses a request ID the agent signed or the administrator a
   const { wallet: second } = await approved.service.review();
   await writeFile(request, JSON.stringify({ ...args(other), amount, account: second.account, network_id: second.network_id }));
   await assert.rejects(testTransfer(approved.service, request, "default"), { code: "approval_required", message: /wallet approve.*new request_id/ });
-  assert.deepEqual((await approved.service.review(other)).records[0].reasons, before.reasons);
+  const after = (await approved.service.review(other)).records[0];
+  assert.deepEqual(after.reasons, before.reasons);
+  assert.ok(after.approval && !after.approval.liveTest);
   assert.equal(prompts.length, 0);
   assert.equal(approved.submissions.length, 0);
+});
+
+test("test-transfer reviews a request ID whose wallet-approve approval the policy no longer covers", async t => {
+  const f = await fixture(t), id = randomUUID(), amount = "0.00000000000002";
+  await f.service.send("transfer", { ...args(id), gas_token: "native", amount });
+  await f.service.approve(id, password, digest((await f.service.review(id)).records[0]));
+  // The administrator widens the policy, so the amount needs no exception and preparation drops the old approval.
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...s.envelope.policy.limits, tokens: { native: { ...s.envelope.policy.limits.tokens.native, perTransaction: "100000" } } } }));
+  const { wallet } = await f.service.review(), path = join(f.parent, "request.json");
+  await writeFile(path, JSON.stringify({ ...args(id), amount, account: wallet.account, network_id: wallet.network_id }));
+  const { prompts } = terminal(t, ["no\r"]);
+  await assert.rejects(testTransfer(f.service, path, "default"), { code: "policy_denied", message: /cancelled/ });
+  assert.equal(prompts.length, 1);
+  const record = (await f.service.review(id)).records[0];
+  assert.equal(record.approval, undefined);
+  assert.deepEqual(record.reasons, ["release_test_approval_required"]);
+});
+
+test("test-transfer names the operation before the expired policy when a funded test can never approve it", async t => {
+  const f = await fixture(t), relay = f.chain.relay, id = randomUUID();
+  f.chain.relay = async wire => { await relay(wire); throw new Error("lost response"); };
+  assert.equal((await f.service.send("transfer", { ...args(id), gas_token: "native" })).status, "submission_unknown");
+  f.chain.relay = relay;
+  await f.store.session(s => s.savePolicy({ ...s.envelope.policy, limits: { ...s.envelope.policy.limits, expiresAt: Date.now() - 1000 } }));
+  const { wallet } = await f.service.review(), path = join(f.parent, "request.json");
+  await writeFile(path, JSON.stringify({ ...args(id), account: wallet.account, network_id: wallet.network_id }));
+  await assert.rejects(testTransfer(f.service, path, "default"), { code: "operation_pending", message: /wallet operation resolve/ });
 });
 
 test("test-transfer keeps the request file strict and bound to this wallet", async t => {
