@@ -513,6 +513,28 @@ test("a wallet that approved older registry pins keeps working and approves new 
   assert.equal((await f.service.registryStatus()).deployed, false);
 });
 
+test("a wallet that approved the 0.4.0 and 0.5.0 registry pins approves the admin-unlink implementation", async t => {
+  // The pins those releases shipped, before the Safe upgraded the registry on 2026-12-01.
+  const released = structuredClone(MAINNET), base = withoutAgentRegistry(MAINNET), code = "capability_manifest_unapproved";
+  released.manifest.agentRegistry.implementation = { address: "0xCdffb4A784ed210a374AFa33f1eA6936C6e78c0D", codeHash: "0x464364fc2fac82b2fb733c67242e5d4185d3013705f8625e80ecf44554e0c6b3" };
+  released.manifest.manifestId = configurationId(released.manifest, "manifestId");
+  assert.equal(released.manifest.manifestId, "0xcc40a96885c8334a3a7e9c704d6ef350873a8e8c20b9b7408ddaaf2fb1f264de");
+  assert.equal(withoutAgentRegistry(released).manifest.manifestId, base.manifest.manifestId);
+  const old = await fixture(t, { config: released });
+  const f = await fixture(t, { root: old.root, existing: true, config: MAINNET });
+  const approval = () => f.store.session(async s => [s.envelope.approvedCapabilityManifestId, s.envelope.registryFreeManifestId]);
+  assert.deepEqual(await approval(), [released.manifest.manifestId, base.manifest.manifestId]);
+  await assert.rejects(f.service.registryStatus(), { code });
+  // Other wallet use does not wait for the approval.
+  assert.equal((await f.service.send("transfer", transfer(randomUUID()))).status, "submitted");
+  f.setReceipt({ success: true, actualGasCost: 200n, transactionHash: `0x${"33".repeat(32)}` });
+  await f.service.review();
+  const review = await reviewCapabilities(f.store, base, MAINNET);
+  assert.match(review.note, /previously approved different Agent Registry pins/);
+  await approveCapabilities(f.store, base, MAINNET, password, digest(review));
+  assert.deepEqual(await approval(), [MAINNET.manifest.manifestId, base.manifest.manifestId]);
+});
+
 test("a registry request signed under older pins names the replacement that clears it after a pin update", async t => {
   const next = structuredClone(MAINNET), id = randomUUID(), replace = new RegExp(`wallet operation resolve ${id} --replace`);
   next.manifest.agentRegistry.implementation.codeHash = `0x${"12".repeat(32)}`;
@@ -779,7 +801,7 @@ test("a link retried near its deadline gets recovery guidance instead of a tampe
 });
 
 test("registry errors produce bounded actionable codes without forwarding raw revert data", () => {
-  for (const [errorName, args, expected] of [["NotLinked", [agent], "registry_link_changed"], ["SelfLink", [], "registry_ineligible"], ["InvalidAgentSignature", [], "registry_agent_signature_invalid"], ["InvalidParentSignature", [], "registry_approval_invalid"], ["SignatureExpired", [1n], "registry_approval_expired"], ["AgentLimitReached", [parent, 5n], "registry_limit_reached"]]) {
+  for (const [errorName, args, expected] of [["NotLinked", [agent], "registry_link_changed"], ["UnlinkDisabled", [], "registry_unlink_unsupported"], ["SelfLink", [], "registry_ineligible"], ["InvalidAgentSignature", [], "registry_agent_signature_invalid"], ["InvalidParentSignature", [], "registry_approval_invalid"], ["SignatureExpired", [1n], "registry_approval_expired"], ["AgentLimitReached", [parent, 5n], "registry_limit_reached"]]) {
     assert.equal(registryRevertCode(encodeErrorResult({ abi: agentRegistryAbi, errorName, args })), expected);
   }
   assert.equal(registryRevertCode("0x1234"), undefined);
