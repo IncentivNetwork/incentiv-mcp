@@ -2,7 +2,7 @@
 
 The mainnet proxy is `0x1Be49e07439A4c3B1B95E1A9ba1031f477306012`, chain ID 24101. This integration supports two flows. In the Portal-submitted flow, the agent signs its own `AgentLink` consent for one parent and Portal sends `link` from the parent's account. In the agent-submitted flow, Portal signs parent consent and the local agent smart account sends `link` in an ERC-4337 v0.7 operation. No parent key enters MCP in either flow.
 
-**Connections are permanent.** Once an agent is linked, neither MCP nor Portal offers a way to disconnect it: MCP has no unlink tool and refuses unlink requests (`registry_unlink_unsupported`), and Portal has no disconnect action. The registry contract itself still has `unlink()` and `unlinkAgent()`, so this is a product rule, not an on-chain guarantee. Because a link uses up one of the parent's agent slots for good, confirm the parent address before signing.
+**Connections are permanent.** Once an agent is linked, neither MCP nor Portal offers a way to disconnect it: MCP has no unlink tool and refuses unlink requests (`registry_unlink_unsupported`), and Portal has no disconnect action. Since the registry's admin-unlink upgrade on 2026-12-01, the contract enforces this as well: `unlink()` and `unlinkAgent()` revert `UnlinkDisabled`, and only the governance Safe can remove a link, with `adminUnlink`. A link uses up one of the parent's agent slots until the Safe removes it, so confirm the parent address before signing. A mistaken link or a lost agent key goes to Incentiv support.
 
 ## Connect from Portal
 
@@ -48,14 +48,18 @@ Setup can authorize selected Portal parent smart-account addresses. The same par
 
 Encrypted backups preserve the metadata of issued consents, including the parent, nonce and deadline, without the signature. When a policy change removes a parent with outstanding tracked consent, setup and `wallet policy configure` warn that the consent can still be used. See [expiry and cancellation](#expiry-and-cancellation) to revoke it.
 
-After updating, run:
+Version 0.5.1 pins the registry implementation `0xD8F2876F56Ce9B61FE6bFEfd0F9336D7c3b81a43` installed on 2026-12-01. Versions 0.4.0 and 0.5.0 pin the earlier implementation, so their registry tools return `registry_verification_failed`. The upgrade leaves the proxy, signing domain, consent nonces and Portal link parameters unchanged. Existing links and unexpired Portal approvals with current nonces remain valid.
+
+After updating, wallets that approved the old pins can still transfer, swap, reconcile operations and make backups. Registry tools report `capability_manifest_unapproved` until you approve the new pins.
+
+**Before approving, finish any unsigned requests you want to keep.** Changing the manifest cancels requests in `preparing` or `approval_required` and disables wallet signing until you review and re-enable your policy. Run both commands in order.
 
 ```sh
 incentiv-mcp wallet capabilities approve
 incentiv-mcp setup
 ```
 
-Transfers, swaps, reconciliation, backups and pending-operation commands keep working until you do; only the registry tools report `capability_manifest_unapproved`. Saving a policy or restoring a backup never approves the registry. The command derives the previous manifest by removing the registry from the active configuration. With a custom network that changes anything else, pass `--previous /absolute/path/previous-config.json`.
+Saving a policy or restoring a backup never approves the registry. The approval command derives the previous manifest by removing the registry from the active configuration. With a custom network that changes anything else, pass `--previous /absolute/path/previous-config.json`.
 
 Approval preserves wallet identity, addresses, keys and journal history. **Keep a verified encrypted backup and use the build that last wrote the wallet or backup, or a newer compatible build.** Releases before 0.4.0 cannot open a registry-approved wallet and may reject wallets created or used with 0.4.0 even without registry approval. Version 0.4.0 can also reject journal fields written by 0.5.0, including consent and revocation records.
 

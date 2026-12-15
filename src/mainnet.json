@@ -358,15 +358,15 @@
       },
       "note": "SOL to Solana is listed only; non-EVM recipients are not supported."
     },
-    "manifestId": "0xcc40a96885c8334a3a7e9c704d6ef350873a8e8c20b9b7408ddaaf2fb1f264de",
+    "manifestId": "0x47684bdddf855d5ec64c4cf1c7a7c9b96e6981670b54486fcda2892f472e0717",
     "agentRegistry": {
       "proxy": {
         "address": "0x1Be49e07439A4c3B1B95E1A9ba1031f477306012",
         "codeHash": "0x4d78afc4fac1f8c56b5da7c159488ee7ad9546625faa0490b7c1b7bf156e9d1e"
       },
       "implementation": {
-        "address": "0xCdffb4A784ed210a374AFa33f1eA6936C6e78c0D",
-        "codeHash": "0x464364fc2fac82b2fb733c67242e5d4185d3013705f8625e80ecf44554e0c6b3"
+        "address": "0xD8F2876F56Ce9B61FE6bFEfd0F9336D7c3b81a43",
+        "codeHash": "0xfa781ec96c3df91c06bf2b66fb3fff78ee60cfa3d85165e98f927dd040a0a9d3"
       }
     }
   },
