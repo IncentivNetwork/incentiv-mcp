@@ -48,16 +48,18 @@ Setup can authorize selected Portal parent smart-account addresses. The same par
 
 Encrypted backups preserve the metadata of issued consents, including the parent, nonce and deadline, without the signature. When a policy change removes a parent with outstanding tracked consent, setup and `wallet policy configure` warn that the consent can still be used. See [expiry and cancellation](#expiry-and-cancellation) to revoke it.
 
-After updating, run:
+Version 0.5.1 pins the registry implementation `0xD8F2876F56Ce9B61FE6bFEfd0F9336D7c3b81a43` installed on 2026-12-01. Versions 0.4.0 and 0.5.0 pin the earlier implementation, so their registry tools return `registry_verification_failed`. The upgrade leaves the proxy, signing domain, consent nonces and Portal link parameters unchanged. Existing links and unexpired Portal approvals with current nonces remain valid.
+
+After updating, wallets that approved the old pins can still transfer, swap, reconcile operations and make backups. Registry tools report `capability_manifest_unapproved` until you approve the new pins.
+
+**Before approving, finish any unsigned requests you want to keep.** Changing the manifest cancels requests in `preparing` or `approval_required` and disables wallet signing until you review and re-enable your policy. Run both commands in order.
 
 ```sh
 incentiv-mcp wallet capabilities approve
 incentiv-mcp setup
 ```
 
-Transfers, swaps, reconciliation, backups and pending-operation commands keep working until you do; only the registry tools report `capability_manifest_unapproved`. Saving a policy or restoring a backup never approves the registry. The command derives the previous manifest by removing the registry from the active configuration. With a custom network that changes anything else, pass `--previous /absolute/path/previous-config.json`.
-
-Version 0.5.1 pins the registry implementation `0xD8F2876F56Ce9B61FE6bFEfd0F9336D7c3b81a43`, which the Safe upgraded the proxy to on 2026-12-01. Versions 0.4.0 and 0.5.0 pin the earlier implementation, so their registry tools return `registry_verification_failed`. After updating to 0.5.1, run `incentiv-mcp wallet capabilities approve` once; the review notes that different Agent Registry pins were approved before. The proxy, signing domain, consent nonces and Portal link parameters are unchanged, so a Portal approval or link that is still valid keeps working. A registry request the wallet signed under the earlier pins is cleared as described below before approval.
+Saving a policy or restoring a backup never approves the registry. The approval command derives the previous manifest by removing the registry from the active configuration. With a custom network that changes anything else, pass `--previous /absolute/path/previous-config.json`.
 
 Approval preserves wallet identity, addresses, keys and journal history. **Keep a verified encrypted backup and use the build that last wrote the wallet or backup, or a newer compatible build.** Releases before 0.4.0 cannot open a registry-approved wallet and may reject wallets created or used with 0.4.0 even without registry approval. Version 0.4.0 can also reject journal fields written by 0.5.0, including consent and revocation records.
 

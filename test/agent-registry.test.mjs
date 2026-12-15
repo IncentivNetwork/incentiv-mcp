@@ -529,10 +529,16 @@ test("a wallet that approved the 0.4.0 and 0.5.0 registry pins approves the admi
   assert.equal((await f.service.send("transfer", transfer(randomUUID()))).status, "submitted");
   f.setReceipt({ success: true, actualGasCost: 200n, transactionHash: `0x${"33".repeat(32)}` });
   await f.service.review();
+  const pending = randomUUID();
+  assert.equal((await f.service.send("transfer", { ...transfer(pending), to: agent })).status, "approval_required");
   const review = await reviewCapabilities(f.store, base, MAINNET);
   assert.match(review.note, /previously approved different Agent Registry pins/);
   await approveCapabilities(f.store, base, MAINNET, password, digest(review));
   assert.deepEqual(await approval(), [MAINNET.manifest.manifestId, base.manifest.manifestId]);
+  assert.equal((await f.service.operation(pending)).status, "cancelled");
+  await f.store.session(async s => assert.equal(s.envelope.policy.enabled, false));
+  f.chain.clients.splice(0, f.chain.clients.length);
+  assert.equal((await f.service.registryStatus()).deployed, false);
 });
 
 test("a registry request signed under older pins names the replacement that clears it after a pin update", async t => {
