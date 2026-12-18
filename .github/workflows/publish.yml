@@ -15,6 +15,7 @@ jobs:
     uses: ./.github/workflows/wallet-tests.yml
 
   publish:
+    environment: npm
     needs: test
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
